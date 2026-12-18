@@ -4,6 +4,7 @@
 
 **Existing repository:** `kiarolabs-learning-ai`.
 
+- [30 December 2026 UAT Readiness Target](UAT_TARGET_2026-12-30.md): dated milestones, demo acceptance and daily status discipline.
 - [Production Non-Interference Contract](PRODUCTION_NON_INTERFERENCE_CONTRACT.md): mandatory zero-impact development boundary.
 - [Dual-Role AI MVP Baseline (approved product design)](DUAL_ROLE_AI_MVP_BASELINE.md): Student Coach and Teacher Assistant; permissions, course draft workflows, exam PDF, UAT, release gates.
 - [Open-source teacher/admin skill reuse assessment](TEACHER_ADMIN_SKILLS_REUSE.md): candidates, priorities, prohibitions, licence diligence.
