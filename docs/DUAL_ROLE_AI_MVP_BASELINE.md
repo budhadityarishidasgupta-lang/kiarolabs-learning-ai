@@ -1,4 +1,6 @@
 # KIAROLABS — DUAL-ROLE AI MVP BASELINE
+
+> **Higher-priority production safeguard:** [PRODUCTION_NON_INTERFERENCE_CONTRACT.md](PRODUCTION_NON_INTERFERENCE_CONTRACT.md) prohibits changes to production code, DB, frontend, deployment and live services throughout AI development; this product baseline does not override that restriction.
 **Version:** 1.0  
 **Decision date:** 2026-12-18  
 **Status:** PRODUCT DESIGN APPROVED; REAL-TIME RUNTIME AND ADMIN WRITES NOT YET AUTHORISED  
