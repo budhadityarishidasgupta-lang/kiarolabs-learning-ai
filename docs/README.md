@@ -1,7 +1,10 @@
 # Kiarolabs AI — Design Baselines
 
+> **LOCKED PRODUCTION FREEZE:** All AI work must follow [Production Non-Interference Contract](PRODUCTION_NON_INTERFERENCE_CONTRACT.md). No production code, database, deployments, frontend changes or live tests.
+
 **Existing repository:** `kiarolabs-learning-ai`.
 
+- [Production Non-Interference Contract](PRODUCTION_NON_INTERFERENCE_CONTRACT.md): mandatory zero-impact development boundary.
 - [Dual-Role AI MVP Baseline (approved product design)](DUAL_ROLE_AI_MVP_BASELINE.md): Student Coach and Teacher Assistant; permissions, course draft workflows, exam PDF, UAT, release gates.
 - [Open-source teacher/admin skill reuse assessment](TEACHER_ADMIN_SKILLS_REUSE.md): candidates, priorities, prohibitions, licence diligence.
 - [Student Coach technical foundation](AI_COACH_FOUNDATION.md): previous pre-build design and known issues.
