@@ -1,5 +1,7 @@
 # Kiarolabs Learning Intelligence Service
 
+> **AI development production freeze — LOCKED (2026-12-18):** Under no circumstances may the AI Coach or Teacher Assistant project modify, migrate, deploy, restyle or test against production code, database, services or frontend design. Work must stay in isolated development branches with offline tests and fixtures. Read the [Production Non-Interference Contract](docs/PRODUCTION_NON_INTERFERENCE_CONTRACT.md) before any AI work. Product approval is not deployment approval.
+
 This repository contains the **offline AI / analytics layer** for WordSprint.
 
 ## Hard Rules
