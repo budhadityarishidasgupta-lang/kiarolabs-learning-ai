@@ -17,7 +17,8 @@ from coach_foundation.uat_curriculum import CurriculumItem
 from coach_foundation.uat_student_context import _authorized_student_material
 
 _FALLBACK = "The coach is unavailable right now. Try working through the question one step at a time."
-_NUMERIC = re.compile(r"(?<![\w/])[-+]?\d+(?:\s*/\s*\d+|\.\d+)?(?![\w/])")
+_NUMERIC = re.compile(r"(?<![\w/])[-+]?(?:\d+(?:\s*/\s*\d+|\.\d+)?|\.\d+)(?![\w/])")
+_EXPONENT_NOTATION = re.compile(r"(?<![\w/])[-+]?(?:\d+(?:\.\d*)?|\.\d+)\s*e\s*[-+]?\s*\d+")
 _CHOICE_SELECTION = re.compile(
     r"\b(?:option|choice|answer|pick|choose|select|letter|go\s+with)\s*"
     r"(?:is\s+|the\s+|[:=-]\s*)*(?:[\[(]\s*)?[a-d]\b"
@@ -72,6 +73,11 @@ def _leaks_answer(subject: Subject, item: CurriculumItem, reply: CoachReply) -> 
                for char in combined):
             return True
         numeric = _normalized(combined).replace("⁄", "/").replace("∕", "/").replace("−", "-")
+        # Scientific notation is not part of this verified fraction lesson.
+        # Reject it without conversion: even a very large exponent must never
+        # cause an expensive arbitrary-precision allocation.
+        if _EXPONENT_NOTATION.search(numeric):
+            return True
         for match in _NUMERIC.finditer(numeric):
             try:
                 if Fraction(re.sub(r"\s+", "", match.group())) == expected:

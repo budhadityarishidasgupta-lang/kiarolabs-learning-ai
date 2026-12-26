@@ -122,6 +122,39 @@ class StudentReplyTests(unittest.TestCase):
             proposal = CoachReply(Mode.HINT, scope[2], text)
             self.assert_fallback(invoke(scope, provider=Mock(return_value=proposal), review=Mock(return_value=True)), scope)
 
+    def test_maths_scientific_and_leading_decimal_notations_fail_closed(self):
+        lesson = load_recovered_lesson(Subject.MATHS, "4")
+        scientific_cases = decimal_cases = 0
+        for item in lesson.items:
+            expected = Fraction(item.answer)
+            variants = []
+            if (10 * expected).denominator == 1:
+                encoded = str(int(10 * expected)) + "e-1"
+                self.assertEqual(Fraction(encoded), expected)
+                variants.extend((encoded, encoded.replace("e-", "E−"), encoded.replace("e-", " e - ")))
+                scientific_cases += 1
+            if 0 < expected < 1 and (100 * expected).denominator == 1:
+                encoded = "." + str(int(100 * expected)).zfill(2)
+                self.assertEqual(Fraction(encoded), expected)
+                variants.append(encoded)
+                decimal_cases += 1
+            for mode in (Mode.HINT, Mode.EXPLAIN):
+                scope = (lesson.subject, lesson.lesson_id, item.question_id, mode)
+                for text in variants:
+                    with self.subTest(question=item.question_id, mode=mode, form=text):
+                        review = Mock(return_value=True)
+                        proposal = CoachReply(mode, item.question_id, "Try " + text + ".")
+                        self.assert_fallback(invoke(scope, provider=Mock(return_value=proposal), review=review), scope)
+                        review.assert_not_called()
+        self.assertEqual(scientific_cases, 6)
+        self.assertEqual(decimal_cases, 1)
+        # Reject notation before any expensive conversion of an exponent.
+        scope = (Subject.MATHS, "4", lesson.items[0].question_id, Mode.HINT)
+        review = Mock(return_value=True)
+        proposal = CoachReply(scope[3], scope[2], "Try 1e" + "9" * 1000)
+        self.assert_fallback(invoke(scope, provider=Mock(return_value=proposal), review=review), scope)
+        review.assert_not_called()
+
     def test_vulgar_fraction_mixed_notation_denied_before_normalization(self):
         scope = (Subject.MATHS, "4", "FRAC_Q01", Mode.HINT)
         # 1 + 2/5 is the verified answer; NFKC on adjacent characters
