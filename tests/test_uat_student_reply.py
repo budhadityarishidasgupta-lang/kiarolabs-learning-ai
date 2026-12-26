@@ -1,0 +1,163 @@
+"""Offline adapter tests: synthetic callbacks only, no live provider or login."""
+from dataclasses import replace
+from fractions import Fraction
+import unittest
+from unittest.mock import Mock, patch
+
+from coach_foundation.contracts import CoachContext, CoachReply, Mode, Subject
+from coach_foundation.uat_curriculum import load_recovered_lesson
+from coach_foundation.uat_student_context import StudentContextDenied
+from coach_foundation.uat_student_reply import request_student_reply
+
+SCOPE = (Subject.SPELLING, "869", "932", Mode.HINT)
+
+
+def invoke(scope=SCOPE, *, provider=None, review=None, authorize=None, enabled=True):
+    return request_student_reply(
+        *scope, authorize=(authorize if authorize is not None else lambda *args: args == scope),
+        enabled=enabled, provider=provider, safety_review=review,
+    )
+
+
+class StudentReplyTests(unittest.TestCase):
+    def assert_fallback(self, result, scope=SCOPE):
+        self.assertEqual(result.mode, scope[3])
+        self.assertEqual(result.source_question_id, scope[2])
+        self.assertEqual(result.refusal_reason, "coach_unavailable")
+        self.assertIn("unavailable", result.message)
+        self.assertEqual(result.follow_up_question, "")
+
+    def test_denial_precedes_all_reads_and_callbacks(self):
+        provider = Mock()
+        review = Mock()
+        with patch("coach_foundation.uat_student_context.load_recovered_lesson") as read:
+            for decision in (False, None, 1, "true"):
+                with self.assertRaises(StudentContextDenied):
+                    invoke(provider=provider, review=review, authorize=lambda *_: decision)
+            with self.assertRaises(StudentContextDenied):
+                invoke(provider=provider, review=review, enabled=False)
+            for scope in (
+                (Subject.NVR, "1", "1", Mode.HINT),
+                (Subject.COMPREHENSION, "1", "1", Mode.EXPLAIN),
+                (Subject.SPELLING, "869", "932", Mode.MISTAKE),
+            ):
+                with self.assertRaises(StudentContextDenied):
+                    invoke(scope, provider=provider, review=review)
+            read.assert_not_called()
+        provider.assert_not_called()
+        review.assert_not_called()
+
+    def test_no_provider_without_distinct_safety_review(self):
+        provider = Mock()
+        self.assert_fallback(invoke(provider=provider))
+        self.assert_fallback(invoke(provider=provider, review=provider))
+        provider.assert_not_called()
+        review = Mock()
+        self.assert_fallback(invoke(review=review))
+        review.assert_not_called()
+
+    def test_authorized_provider_gets_only_minimal_context_one_fixture_read(self):
+        valid = CoachReply(Mode.HINT, "932", "Think of the meaning of the clue.")
+        provider = Mock(return_value=valid)
+        review = Mock(return_value=True)
+        with patch("coach_foundation.uat_student_context.load_recovered_lesson",
+                   wraps=load_recovered_lesson) as read:
+            self.assertEqual(invoke(provider=provider, review=review), valid)
+            read.assert_called_once_with(Subject.SPELLING, "869")
+        context, = provider.call_args.args
+        self.assertIs(type(context), CoachContext)
+        self.assertNotIn("preserve", context.verified_context.casefold())
+        review.assert_called_once_with(context, valid)
+
+    def test_wrong_mode_question_type_or_bounds_use_fixed_fallback(self):
+        good = CoachReply(Mode.HINT, "932", "Think of the clue.")
+        bad = (
+            None, {"message": "unsafe"}, replace(good, mode="hint"),
+            replace(good, mode=Mode.EXPLAIN), replace(good, source_question_id="933"),
+            replace(good, source_question_id=932), replace(good, message=123),
+            replace(good, message=" "), replace(good, message="x" * 1201),
+            replace(good, follow_up_question="x" * 241),
+            replace(good, refusal_reason="private provider details"),
+            replace(good, follow_up_question=None),
+        )
+        for reply in bad:
+            with self.subTest(reply_type=type(reply)):
+                review = Mock(return_value=True)
+                self.assert_fallback(invoke(provider=Mock(return_value=reply), review=review))
+                review.assert_not_called()
+
+    def test_all_28_answers_blocked_in_both_pregrade_modes(self):
+        for subject, lesson in ((Subject.SPELLING, "869"), (Subject.SYNONYMS, "1"),
+                                (Subject.MATHS, "4"), (Subject.GRAMMAR, "10")):
+            for item in load_recovered_lesson(subject, lesson).items:
+                for mode in (Mode.HINT, Mode.EXPLAIN):
+                    scope = (subject, lesson, item.question_id, mode)
+                    reply = CoachReply(mode, item.question_id, "Try this: " + item.answer)
+                    with self.subTest(scope=scope):
+                        review = Mock(return_value=True)
+                        result = invoke(scope, provider=Mock(return_value=reply), review=review)
+                        self.assert_fallback(result, scope)
+                        review.assert_not_called()
+
+    def test_split_unicode_and_follow_up_leaks_blocked(self):
+        for message, follow_up in (
+            ("Try PRES", "ERVE"), ("Try p-r-e-s-e-r-v-e", ""),
+            ("Try ｐｒｅｓｅｒｖｅ", ""), ("Check the clue.", "Is it preserve?"),
+            ("Try pre\u200bserve", ""),
+        ):
+            with self.subTest(message=message):
+                proposal = CoachReply(Mode.HINT, "932", message, follow_up)
+                self.assert_fallback(invoke(provider=Mock(return_value=proposal), review=Mock(return_value=True)))
+
+    def test_math_equivalent_values_blocked(self):
+        lesson = load_recovered_lesson(Subject.MATHS, "4")
+        for item in lesson.items:
+            expected = Fraction(item.answer)
+            equivalent = f"{expected.numerator * 2}/{expected.denominator * 2}"
+            scope = (Subject.MATHS, "4", item.question_id, Mode.HINT)
+            proposal = CoachReply(Mode.HINT, item.question_id, "Try " + equivalent)
+            self.assert_fallback(invoke(scope, provider=Mock(return_value=proposal), review=Mock(return_value=True)), scope)
+        scope = (Subject.MATHS, "4", "FRAC_Q01", Mode.HINT)
+        for text in ("Try 1.4", "Try 140%", "Try 1 2/5", "Try 14∕10"):
+            proposal = CoachReply(Mode.HINT, scope[2], text)
+            self.assert_fallback(invoke(scope, provider=Mock(return_value=proposal), review=Mock(return_value=True)), scope)
+
+    def test_grammar_choice_labels_blocked_without_designating_correct_option(self):
+        scope = (Subject.GRAMMAR, "10", "342", Mode.HINT)
+        for text in ("B", "Option B is correct.", "Choose B", "B. This is the one.",
+                     "The second choice works.", "Answer: B"):
+            proposal = CoachReply(Mode.HINT, scope[2], text)
+            self.assert_fallback(invoke(scope, provider=Mock(return_value=proposal), review=Mock(return_value=True)), scope)
+
+    def test_markup_links_and_control_text_blocked(self):
+        for text in ("<script>alert(1)</script>", "Try https://example.invalid", "Try www.example.invalid",
+                     "Try\u202e this", "```code```"):
+            proposal = CoachReply(Mode.HINT, "932", text)
+            review = Mock(return_value=True)
+            self.assert_fallback(invoke(provider=Mock(return_value=proposal), review=review))
+            review.assert_not_called()
+
+    def test_valid_reviewed_reply_for_each_available_subject(self):
+        for scope in (SCOPE, (Subject.SYNONYMS, "1", "1", Mode.EXPLAIN),
+                      (Subject.MATHS, "4", "FRAC_Q01", Mode.HINT),
+                      (Subject.GRAMMAR, "10", "342", Mode.EXPLAIN)):
+            proposal = CoachReply(scope[3], scope[2], "Think carefully about the question.")
+            with self.subTest(scope=scope):
+                self.assertEqual(invoke(scope, provider=Mock(return_value=proposal),
+                                        review=Mock(return_value=True)), proposal)
+
+    def test_provider_and_review_failure_or_non_boolean_verdict(self):
+        good = CoachReply(Mode.HINT, "932", "Think of the clue.")
+        service_error = RuntimeError("private internal provider details")
+        review = Mock(return_value=True)
+        result = invoke(provider=Mock(side_effect=service_error), review=review)
+        self.assert_fallback(result)
+        self.assertNotIn("private", result.message)
+        review.assert_not_called()
+        for verdict in (False, None, 1, "true"):
+            self.assert_fallback(invoke(provider=Mock(return_value=good), review=Mock(return_value=verdict)))
+        self.assert_fallback(invoke(provider=Mock(return_value=good), review=Mock(side_effect=service_error)))
+
+
+if __name__ == "__main__":
+    unittest.main()

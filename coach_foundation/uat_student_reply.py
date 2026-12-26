@@ -1,0 +1,135 @@
+"""Offline UAT student reply seam: no provider SDK, network, routes or storage.
+
+Dependencies are trusted-server-injected callables, not client or model input.
+The provider receives only one authorized, minimal question context. The
+internal source answer stays local for a conservative lexical/numeric guard.
+A distinct trusted safety adjudicator must affirm every proposed reply; its
+semantic correctness/safety and independence require external verification.
+This module is not a live runtime, token verifier or release authorization.
+"""
+from collections.abc import Callable
+from fractions import Fraction
+import re
+import unicodedata
+
+from coach_foundation.contracts import CoachContext, CoachReply, Mode, Subject, validate_reply
+from coach_foundation.uat_curriculum import CurriculumItem
+from coach_foundation.uat_student_context import _authorized_student_material
+
+_FALLBACK = "The coach is unavailable right now. Try working through the question one step at a time."
+_NUMERIC = re.compile(r"(?<![\w/])[-+]?\d+(?:\s*/\s*\d+|\.\d+)?(?![\w/])")
+_CHOICE_SELECTION = re.compile(
+    r"\b(?:option|choice|answer|pick|choose|select)\s*(?:is\s+|the\s+|[:=-]\s*)?[a-d]\b"
+    r"|\b[a-d]\s*(?:is\s+)?(?:correct|right)\b"
+    r"|\b(?:first|second|third|fourth|1st|2nd|3rd|4th)\s+(?:option|choice|answer)\b",
+    re.IGNORECASE,
+)
+
+
+def _fallback(context: CoachContext) -> CoachReply:
+    return CoachReply(context.mode, context.question_id, _FALLBACK,
+                      refusal_reason="coach_unavailable")
+
+
+def _normalized(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def _compact(text: str) -> str:
+    return "".join(char for char in _normalized(text) if char.isalnum())
+
+
+def _plain(text: str) -> bool:
+    # Plain text only; fail closed on controls, bidi/format characters,
+    # markup or external-link schemes. The eventual UI must render as text.
+    lowered = _normalized(text)
+    return (
+        all(char == "\n" or not unicodedata.category(char).startswith("C") for char in lowered)
+        and not any(marker in lowered for marker in ("<", ">", "http://", "https://", "www.", "```"))
+    )
+
+
+def _leaks_answer(subject: Subject, item: CurriculumItem, reply: CoachReply) -> bool:
+    # Include the follow-up in the same scan to catch split answer strings.
+    combined = reply.message + " " + reply.follow_up_question
+    answer = _compact(item.answer)
+    if not answer or answer in _compact(combined):
+        return True
+    if subject is Subject.MATHS:
+        # Exact equivalent fractions/decimals/integers from the recovered
+        # fraction lesson also count as disclosure (not a general maths parser).
+        try:
+            expected = Fraction(item.answer)
+        except (ValueError, ZeroDivisionError):
+            return True
+        numeric = _normalized(combined).replace("⁄", "/").replace("∕", "/").replace("−", "-")
+        for match in _NUMERIC.finditer(numeric):
+            try:
+                if Fraction(re.sub(r"\s+", "", match.group())) == expected:
+                    return True
+            except (ValueError, ZeroDivisionError):
+                return True
+        # Percent notation and mixed-number expressions are conservatively
+        # blocked until a separately reviewed symbolic safety gate exists.
+        if "%" in numeric or re.search(r"\b\d+\s+\d+\s*/\s*\d+", numeric):
+            return True
+    if subject is Subject.GRAMMAR:
+        normalized = _normalized(combined)
+        if re.fullmatch(r"[a-d][.)]?", normalized.strip()) or _CHOICE_SELECTION.search(normalized):
+            return True
+        # A leading choice letter or an explicit answer label is unsafe even
+        # when followed by extra text. Unmarked choices stay in the context.
+        if re.search(r"(?:^|\n)\s*[a-d][.):]\s", normalized):
+            return True
+    return False
+
+
+def _well_formed(context: CoachContext, reply: object) -> bool:
+    if type(reply) is not CoachReply or reply.mode is not context.mode:
+        return False
+    if type(reply.source_question_id) is not str or reply.source_question_id != context.question_id:
+        return False
+    if any(type(value) is not str for value in (reply.message, reply.follow_up_question, reply.refusal_reason)):
+        return False
+    # Reject oversized content before normalization or lexical scanning.
+    if len(reply.message) > 1200 or len(reply.follow_up_question) > 240 or reply.refusal_reason:
+        return False
+    # Provider refusals are never passed through; use the fixed neutral fallback.
+    if not _plain(reply.message) or not _plain(reply.follow_up_question):
+        return False
+    try:
+        validate_reply(context, reply)
+    except ValueError:
+        return False
+    return True
+
+
+def request_student_reply(
+    subject: Subject, lesson_id: str, question_id: str, mode: Mode,
+    *, authorize: Callable[[Subject, str, str, Mode], bool] | None = None,
+    enabled: bool = False,
+    provider: Callable[[CoachContext], CoachReply] | None = None,
+    safety_review: Callable[[CoachContext, CoachReply], bool] | None = None,
+) -> CoachReply:
+    """Authorize before reads or callbacks; accept only independently reviewed output.
+
+    No adapter is invoked without both trusted callbacks. Missing/failed/rejected
+    model results yield a fixed fallback, with no exception details or raw
+    provider text. MISTAKE and unsupported subjects remain denied by the context
+    boundary. The caller must enforce approved provider controls and timeouts;
+    no production or paid provider is configured here.
+    """
+    context, item = _authorized_student_material(
+        subject, lesson_id, question_id, mode, authorize=authorize, enabled=enabled,
+    )
+    if not callable(provider) or not callable(safety_review) or provider is safety_review:
+        return _fallback(context)
+    try:
+        reply = provider(context)
+        if not _well_formed(context, reply) or _leaks_answer(context.subject, item, reply):
+            return _fallback(context)
+        if safety_review(context, reply) is not True:
+            return _fallback(context)
+    except Exception:
+        return _fallback(context)
+    return reply

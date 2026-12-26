@@ -59,12 +59,12 @@ def _pregrade_text(subject: Subject, item: CurriculumItem) -> str:
     return "\n".join(lines)
 
 
-def build_authorized_student_context(
+def _authorized_student_material(
     subject: Subject, lesson_id: str, question_id: str, mode: Mode,
     *, authorize: Callable[[Subject, str, str, Mode], bool] | None = None,
     enabled: bool = False,
-) -> CoachContext:
-    """Get one authorized pre-grade context, never an entire answer-bearing lesson.
+) -> tuple[CoachContext, CurriculumItem]:
+    """Resolve one exact authorized fixture row for internal context and output checks.
 
     No authoritative grading integration has been verified; MISTAKE remains
     disabled. A successful authorization decision here is not UAT readiness.
@@ -93,4 +93,16 @@ def build_authorized_student_context(
     item = lesson.question(question_id)
     context = CoachContext(subject, lesson_id, question_id, mode, _pregrade_text(subject, item))
     validate_context(context)
+    return context, item
+
+
+def build_authorized_student_context(
+    subject: Subject, lesson_id: str, question_id: str, mode: Mode,
+    *, authorize: Callable[[Subject, str, str, Mode], bool] | None = None,
+    enabled: bool = False,
+) -> CoachContext:
+    """Public context builder: never return the internal answer-bearing item."""
+    context, _ = _authorized_student_material(
+        subject, lesson_id, question_id, mode, authorize=authorize, enabled=enabled,
+    )
     return context
