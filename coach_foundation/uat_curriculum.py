@@ -5,6 +5,7 @@ database repository. Results contain answer keys: keep them server-side, behind
 independently verified persona/lesson grants. No runtime entrypoint imports this
 module. Never use a caller-supplied filename or fall back to another subject.
 """
+import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,13 +17,17 @@ class FixtureError(ValueError):
     """Missing, mismatched, unsupported or malformed UAT fixture."""
 
 
-# Explicit mapping from the recovered source labels to the existing Subject enum.
+# Explicit subject, lesson and SHA-256 allowlist. Digests bind the exact raw
+# bytes of the founder-authorized 2026-12-26 recovery, independently matched
+# against GitHub at 523ad9b7df779516f98fc6f331a509a07a6fcc0b.
+# A matching source marker/schema alone is not provenance. Never regenerate
+# digests from an installed fixture at runtime; changes require approved review.
 # No source record for NVR or comprehension was recovered.
 _SNAPSHOTS = {
-    Subject.SPELLING: ("spelling", 869),
-    Subject.SYNONYMS: ("words", 1),
-    Subject.MATHS: ("math", 4),
-    Subject.GRAMMAR: ("grammar", 10),
+    Subject.SPELLING: ("spelling", 869, "dc5c864c3fbf1c6d0d0def95413522b368e42b67e484330545d19c74c80857b4"),
+    Subject.SYNONYMS: ("words", 1, "4e7e47159dfb0f2bd20380a5321c83ebcc0e678410b49451d67708da0cb16840"),
+    Subject.MATHS: ("math", 4, "7a4174611faf7de8cb421fa3d40e7e22f9e09555d67f879893659543e395c3c8"),
+    Subject.GRAMMAR: ("grammar", 10, "1ef3d6f66a139809c0585b9e1bf48a06144bfca631b3e665bcb80eff76f435ee"),
 }
 _SOURCE = "Founder-authorized read-only recovery 2026-12-26; offline only"
 _ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "uat" / "recovered"
@@ -92,13 +97,13 @@ def _decode(text: str):
         raise FixtureError("invalid fixture JSON") from exc
 
 
-def _snapshot(subject: Subject, lesson_id: str) -> tuple[str, int]:
+def _snapshot(subject: Subject, lesson_id: str) -> tuple[str, int, str]:
     if not isinstance(subject, Subject) or subject not in _SNAPSHOTS:
         raise FixtureError("subject has no approved recovered snapshot")
-    module, expected_id = _SNAPSHOTS[subject]
+    module, expected_id, digest = _SNAPSHOTS[subject]
     if not isinstance(lesson_id, str) or lesson_id != str(expected_id):
         raise FixtureError("lesson not authorized by recovered fixture inventory")
-    return module, expected_id
+    return module, expected_id, digest
 
 
 def _item(subject: Subject, row: object) -> CurriculumItem:
@@ -143,8 +148,13 @@ def _item(subject: Subject, row: object) -> CurriculumItem:
 
 
 def parse_recovered_lesson(subject: Subject, lesson_id: str, text: str) -> CurriculumLesson:
-    """Validate the exact recovered wrapper and normalize only its selected lesson."""
-    module, expected_id = _snapshot(subject, lesson_id)
+    """Pure structural parser, NOT an approval or integrity check.
+
+    Only load_recovered_lesson binds bytes to the approved digest. This function
+    remains available for offline schema/negative tests; do not use it as an
+    alternative input path for authorized curriculum consumers.
+    """
+    module, expected_id, _ = _snapshot(subject, lesson_id)
     outer = _decode(text)
     if (not isinstance(outer, dict) or outer.keys() != {"module", "lesson_id", "source", "raw"}
             or outer["module"] != module or type(outer["lesson_id"]) is not int
@@ -165,10 +175,18 @@ def parse_recovered_lesson(subject: Subject, lesson_id: str, text: str) -> Curri
 
 
 def load_recovered_lesson(subject: Subject, lesson_id: str) -> CurriculumLesson:
-    """Load one allowlisted fixture; no directory traversal or cross-subject reads."""
-    module, _ = _snapshot(subject, lesson_id)
+    """Read one subject-local fixture, checking exact bytes before any parsing."""
+    module, _, expected_digest = _snapshot(subject, lesson_id)
     try:
-        contents = (_ROOT / (module + ".json")).read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise FixtureError("approved fixture unavailable") from exc
+        raw = (_ROOT / (module + ".json")).read_bytes()
+    except OSError:
+        raise FixtureError("approved fixture unavailable") from None
+    if hashlib.sha256(raw).hexdigest() != expected_digest:
+        # Never disclose paths, raw records, answers or hashes via this error.
+        raise FixtureError("approved fixture integrity check failed")
+    # Parse the same bytes just verified, not a second file read.
+    try:
+        contents = raw.decode("utf-8")
+    except UnicodeError:
+        raise FixtureError("approved fixture unavailable") from None
     return parse_recovered_lesson(subject, lesson_id, contents)
