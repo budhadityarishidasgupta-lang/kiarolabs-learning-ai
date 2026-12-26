@@ -1,0 +1,5 @@
+# Founder authorization — 2026-12-26
+
+Founder explicitly approved isolated UAT real-time AI activation and one limited read-only recovery extraction of the previously selected curriculum lessons, preserving all production safety and governance policies. This is a narrow exception for isolated UAT only, not production activation or deployment approval. No new DB, production writes, personal data, additional spend or cross-app access. Persist recovered curriculum immediately as offline fixtures; no ingestion or schema changes.
+
+Read ENGINEERING_GOVERNANCE_POLICY.md and PRODUCTION_NON_INTERFERENCE_CONTRACT.md before each cycle. Sprint targets: Dec 26 governance and isolated authentication; Dec 27 curriculum and AI adapter; Dec 28 student coach and teacher/admin workspace; Dec 29 security/regression/UAT tests; Dec 30 verified isolated UAT handover. Dates are targets, not evidence. Verify isolation before executable changes. Record actual commits, tests, blockers and next task. Two unproductive cycles require root-cause analysis and safe recovery. No readiness claim without acceptance evidence.
