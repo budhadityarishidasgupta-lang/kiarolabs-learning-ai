@@ -1,0 +1,21 @@
+{
+  "module": "words",
+  "lesson_id": 1,
+  "lesson_title": "Starter Words",
+  "source": "Previously approved read-only curriculum extraction; offline snapshot, not an ingestion CSV",
+  "complete_for_selected_lesson": true,
+  "items": [
+    {
+      "word": "happy",
+      "correct_answer": "joyful",
+      "hint": "feeling good",
+      "example": "She felt joyful after winning"
+    },
+    {
+      "word": "big",
+      "correct_answer": "large",
+      "hint": "size related",
+      "example": "A large building"
+    }
+  ]
+}
