@@ -19,9 +19,11 @@ from coach_foundation.uat_student_context import _authorized_student_material
 _FALLBACK = "The coach is unavailable right now. Try working through the question one step at a time."
 _NUMERIC = re.compile(r"(?<![\w/])[-+]?\d+(?:\s*/\s*\d+|\.\d+)?(?![\w/])")
 _CHOICE_SELECTION = re.compile(
-    r"\b(?:option|choice|answer|pick|choose|select)\s*(?:is\s+|the\s+|[:=-]\s*)?[a-d]\b"
-    r"|\b[a-d]\s*(?:is\s+)?(?:correct|right)\b"
-    r"|\b(?:first|second|third|fourth|1st|2nd|3rd|4th)\s+(?:option|choice|answer)\b",
+    r"\b(?:option|choice|answer|pick|choose|select|letter|go\s+with)\s*"
+    r"(?:is\s+|the\s+|[:=-]\s*)*(?:[\[(]\s*)?[a-d]\b"
+    r"|\b[a-d]\s*(?:is\s+)?(?:correct|right|the\s+(?:one|correct\s+one|right\s+one))\b"
+    r"|\b(?:first|second|third|fourth|1st|2nd|3rd|4th)\s+(?:option|choice|answer|one)\b"
+    r"|[\[(]\s*[a-d]\s*[\])]",
     re.IGNORECASE,
 )
 
@@ -61,6 +63,13 @@ def _leaks_answer(subject: Subject, item: CurriculumItem, reply: CoachReply) -> 
         try:
             expected = Fraction(item.answer)
         except (ValueError, ZeroDivisionError):
+            return True
+        # Compatibility normalization concatenates adjacent whole and vulgar
+        # fraction digits (e.g. a mixed number becomes a different fraction).
+        # Reject these notation forms before normalization rather than letting
+        # an equivalent answer evade the exact rational comparison.
+        if any(unicodedata.name(char, "").startswith(("VULGAR FRACTION", "FRACTION NUMERATOR ONE"))
+               for char in combined):
             return True
         numeric = _normalized(combined).replace("⁄", "/").replace("∕", "/").replace("−", "-")
         for match in _NUMERIC.finditer(numeric):

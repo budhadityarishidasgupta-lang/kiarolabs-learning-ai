@@ -122,6 +122,30 @@ class StudentReplyTests(unittest.TestCase):
             proposal = CoachReply(Mode.HINT, scope[2], text)
             self.assert_fallback(invoke(scope, provider=Mock(return_value=proposal), review=Mock(return_value=True)), scope)
 
+    def test_vulgar_fraction_mixed_notation_denied_before_normalization(self):
+        scope = (Subject.MATHS, "4", "FRAC_Q01", Mode.HINT)
+        # 1 + 2/5 is the verified answer; NFKC on adjacent characters
+        # previously produced 12/5 rather than a mixed number.
+        for message, follow_up in (
+            ("Try 1⅖.", ""), ("Try 1", "⅖"), ("Try 1 ⅖.", ""),
+            ("Try 1\u2009⅖.", ""), ("Try 1 + ⅖.", ""),
+        ):
+            with self.subTest(message=message):
+                review = Mock(return_value=True)
+                proposal = CoachReply(scope[3], scope[2], message, follow_up)
+                self.assert_fallback(invoke(scope, provider=Mock(return_value=proposal), review=review), scope)
+                review.assert_not_called()
+
+    def test_grammar_disguised_choice_designation_denied_before_review(self):
+        scope = (Subject.GRAMMAR, "10", "342", Mode.HINT)
+        for text in ("The letter B.", "The answer is (B).", "Go with B.",
+                     "B is the one.", "The second one.", "Try [B]."):
+            with self.subTest(text=text):
+                review = Mock(return_value=True)
+                proposal = CoachReply(scope[3], scope[2], text)
+                self.assert_fallback(invoke(scope, provider=Mock(return_value=proposal), review=review), scope)
+                review.assert_not_called()
+
     def test_grammar_choice_labels_blocked_without_designating_correct_option(self):
         scope = (Subject.GRAMMAR, "10", "342", Mode.HINT)
         for text in ("B", "Option B is correct.", "Choose B", "B. This is the one.",
