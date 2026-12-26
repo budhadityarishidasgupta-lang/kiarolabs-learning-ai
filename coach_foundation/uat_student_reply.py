@@ -82,7 +82,10 @@ def _leaks_answer(subject: Subject, item: CurriculumItem, reply: CoachReply) -> 
         # blocked until a separately reviewed symbolic safety gate exists.
         if "%" in numeric or re.search(r"\b\d+\s+\d+\s*/\s*\d+", numeric):
             return True
-    if subject is Subject.GRAMMAR:
+    if item.options:
+        # Learners may see their MCQ choices even when they are deliberately
+        # omitted from the provider context (Maths). Block explicit choice
+        # designations for every approved MCQ, not just Grammar.
         normalized = _normalized(combined)
         if re.fullmatch(r"[a-d][.)]?", normalized.strip()) or _CHOICE_SELECTION.search(normalized):
             return True

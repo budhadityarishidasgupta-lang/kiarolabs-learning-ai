@@ -146,6 +146,29 @@ class StudentReplyTests(unittest.TestCase):
                 self.assert_fallback(invoke(scope, provider=Mock(return_value=proposal), review=review), scope)
                 review.assert_not_called()
 
+    def test_maths_choice_designations_denied_before_review_for_every_verified_question(self):
+        lesson = load_recovered_lesson(Subject.MATHS, "4")
+        for item in lesson.items:
+            index = item.options.index(item.answer)
+            letter = "ABCD"[index]
+            ordinal = ("first", "second", "third", "fourth")[index]
+            for mode in (Mode.HINT, Mode.EXPLAIN):
+                scope = (lesson.subject, lesson.lesson_id, item.question_id, mode)
+                for message, follow_up in (
+                    ("Choose option " + letter + ".", ""),
+                    ("The letter " + letter + ".", ""),
+                    (letter + ".", ""),
+                    ("The " + ordinal + " choice.", ""),
+                    ("Try [" + letter + "].", ""),
+                    ("Think carefully.", "Go with " + letter + "."),
+                    ("Answer: " + chr(ord(letter) + 0xFEE0), ""),
+                ):
+                    with self.subTest(question=item.question_id, mode=mode, form=message):
+                        review = Mock(return_value=True)
+                        proposal = CoachReply(mode, item.question_id, message, follow_up)
+                        self.assert_fallback(invoke(scope, provider=Mock(return_value=proposal), review=review), scope)
+                        review.assert_not_called()
+
     def test_grammar_choice_labels_blocked_without_designating_correct_option(self):
         scope = (Subject.GRAMMAR, "10", "342", Mode.HINT)
         for text in ("B", "Option B is correct.", "Choose B", "B. This is the one.",
