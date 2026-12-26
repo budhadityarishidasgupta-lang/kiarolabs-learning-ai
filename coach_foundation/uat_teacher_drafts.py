@@ -1,0 +1,183 @@
+"""Offline teacher-only review and exam draft of approved recovered fixtures.
+
+No authentication issuer, course/lesson mapping, runtime routing, model, SQL,
+storage, or publishing. The trusted-server verifier must independently
+authenticate the teacher and bind the exact subject/course/lesson/action.
+A TeacherRequest or VerifiedTeacherGrant supplied by a caller is not proof.
+"""
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from fractions import Fraction
+import re
+import unicodedata
+
+from coach_foundation.contracts import Subject
+from coach_foundation.teacher_gate import (
+    TeacherAccessDenied, TeacherAction, TeacherRequest, VerifiedTeacherGrant,
+    require_teacher_scope,
+)
+from coach_foundation.uat_curriculum import (
+    CurriculumItem, CurriculumLesson, FixtureError, load_recovered_lesson,
+)
+
+
+# No synthetic course-to-lesson mapping: the recovered records lack course IDs.
+# The callback is a trusted dependency, not an input accepted from a UI/model.
+VerifyCourseLesson = Callable[[TeacherRequest, str], bool]
+
+
+@dataclass(frozen=True)
+class CourseQualityReview:
+    subject: Subject
+    lesson_id: str
+    source: str
+    question_count: int
+    missing_hint_ids: tuple[str, ...]
+    literal_answer_in_hint_ids: tuple[str, ...]
+    mcq_key_position_counts: tuple[int, int, int, int]
+    limitations: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ExamDraft:
+    """Teacher-only preview. Export the two documents separately, never as UI JSON."""
+    subject: Subject
+    lesson_id: str
+    source: str
+    question_count: int
+    student_paper: str = field(repr=False)
+    teacher_answer_key: str = field(repr=False)
+    coverage: str
+    difficulty_status: str = "Not independently assessed"
+    review_status: str = "Draft only; independent teacher and print review required"
+
+
+def _authorized_lesson(
+    grant: VerifiedTeacherGrant, request: TeacherRequest, lesson_id: str,
+    expected_action: TeacherAction, *, enabled: bool,
+    verify_course_lesson: VerifyCourseLesson | None,
+) -> CurriculumLesson:
+    if enabled is not True:
+        raise TeacherAccessDenied("offline teacher draft disabled")
+    require_teacher_scope(grant, request)
+    if request.action is not expected_action or request.student_id is not None:
+        raise TeacherAccessDenied("exact course-level action required")
+    if type(lesson_id) is not str or not lesson_id or lesson_id != lesson_id.strip():
+        raise TeacherAccessDenied("exact lesson identifier required")
+    if not callable(verify_course_lesson):
+        raise TeacherAccessDenied("trusted course/lesson verifier required")
+    try:
+        verified = verify_course_lesson(request, lesson_id)
+    except Exception:
+        raise TeacherAccessDenied("course/lesson authorization unavailable") from None
+    if verified is not True:
+        raise TeacherAccessDenied("course/lesson not authorized")
+    # Only one subject-local, allowlisted snapshot is loaded, after authorization.
+    return load_recovered_lesson(Subject(request.subject), lesson_id)
+
+
+def _literal_answer_in_hint(item: CurriculumItem) -> bool:
+    if item.hint is None:
+        return False
+    answer = unicodedata.normalize("NFKC", item.answer).casefold()
+    hint = unicodedata.normalize("NFKC", item.hint).casefold()
+    return re.search(r"(?<!\w)" + re.escape(answer) + r"(?!\w)", hint) is not None
+
+
+def review_course_snapshot(
+    grant: VerifiedTeacherGrant, request: TeacherRequest, lesson_id: str,
+    *, enabled: bool = False,
+    verify_course_lesson: VerifyCourseLesson | None = None,
+) -> CourseQualityReview:
+    """Report source-grounded lesson observations, never a full-course diagnosis."""
+    lesson = _authorized_lesson(
+        grant, request, lesson_id, TeacherAction.COURSE_REVIEW,
+        enabled=enabled, verify_course_lesson=verify_course_lesson,
+    )
+    keys = [0, 0, 0, 0]
+    for item in lesson.items:
+        if item.options:
+            keys[item.options.index(item.answer)] += 1
+    return CourseQualityReview(
+        subject=lesson.subject, lesson_id=lesson.lesson_id, source=lesson.source,
+        question_count=len(lesson.items),
+        missing_hint_ids=tuple(item.question_id for item in lesson.items if item.hint is None),
+        literal_answer_in_hint_ids=tuple(
+            item.question_id for item in lesson.items if _literal_answer_in_hint(item)
+        ),
+        mcq_key_position_counts=tuple(keys),
+        limitations=(
+            "One recovered lesson only; no progress records or course-wide conclusions.",
+            "Missing hints and literal answer matches are review signals, not semantic verdicts.",
+            "Check answer-position balance, ambiguity, difficulty and pedagogy with a teacher.",
+            "Draft review only; no changes or publication.",
+        ),
+    )
+
+
+_FRACTION = r"[0-9]{1,6}/[0-9]{1,6}"
+_ADDITION = re.compile(rf"({_FRACTION}) \+ ({_FRACTION}) = \?")
+
+
+def _verified_fraction_key(item: CurriculumItem) -> int:
+    """Recalculate the sole correct option using the actual recovered question format."""
+    match = _ADDITION.fullmatch(item.source_text)
+    if not match or len(item.options) != 4 or any(
+        not re.fullmatch(_FRACTION, option) for option in item.options
+    ):
+        raise FixtureError("exam format lacks independent arithmetic verification")
+    left, right = match.groups()
+    if left.split("/")[1] != right.split("/")[1]:
+        raise FixtureError("unsupported exam coverage")
+    try:
+        correct = Fraction(left) + Fraction(right)
+        matches = [index for index, option in enumerate(item.options)
+                   if Fraction(option) == correct]
+    except (ValueError, ZeroDivisionError):
+        raise FixtureError("invalid fraction in exam question") from None
+    if len(matches) != 1 or item.options[matches[0]] != item.answer:
+        raise FixtureError("exam answer ambiguous or inconsistent with source")
+    return matches[0]
+
+
+def draft_fraction_exam(
+    grant: VerifiedTeacherGrant, request: TeacherRequest, lesson_id: str,
+    question_ids: tuple[str, ...], *, enabled: bool = False,
+    verify_course_lesson: VerifyCourseLesson | None = None,
+) -> ExamDraft:
+    """Printable plain-text draft, limited to verified maths MCQ content.
+
+    No fabricated spelling prompts, grammar answer validation, comprehension
+    passages or NVR diagrams. A final PDF and independent visual QC remain gates.
+    """
+    if (
+        type(question_ids) is not tuple or not 1 <= len(question_ids) <= 10
+        or any(type(q) is not str or not q or q != q.strip() for q in question_ids)
+        or len(set(question_ids)) != len(question_ids)
+    ):
+        raise FixtureError("select one to ten unique exact question identifiers")
+    if not isinstance(request, TeacherRequest) or request.subject != Subject.MATHS.value:
+        raise TeacherAccessDenied("only verified fraction exam format supported")
+    lesson = _authorized_lesson(
+        grant, request, lesson_id, TeacherAction.EXAM_DRAFT,
+        enabled=enabled, verify_course_lesson=verify_course_lesson,
+    )
+    # Resolve and validate the entire selection before rendering either document.
+    selected = tuple(lesson.question(q) for q in question_ids)
+    verified_keys = tuple(_verified_fraction_key(item) for item in selected)
+    paper = ["MATHS — FRACTIONS: DRAFT STUDENT PAPER", "",
+             "Choose one answer for each question.", ""]
+    key = ["MATHS — FRACTIONS: DRAFT TEACHER ANSWER KEY", "",
+           f"Lesson {lesson.lesson_id} | {lesson.source}", "",
+           "Review before use. Keep separate from the student paper.", ""]
+    for number, (item, index) in enumerate(zip(selected, verified_keys), 1):
+        paper.append(f"{number}. {item.source_text}")
+        paper.extend(f"   {letter}. {option}" for letter, option in zip("ABCD", item.options))
+        paper.append("")
+        key.append(f"{number}. {'ABCD'[index]} — {item.answer} | Source question {item.question_id}")
+    return ExamDraft(
+        subject=lesson.subject, lesson_id=lesson.lesson_id, source=lesson.source,
+        question_count=len(selected), student_paper="\n".join(paper),
+        teacher_answer_key="\n".join(key),
+        coverage="Addition of fractions with the same denominator",
+    )

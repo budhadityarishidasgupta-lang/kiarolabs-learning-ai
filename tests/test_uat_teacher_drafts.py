@@ -1,0 +1,201 @@
+"""Offline teacher draft tests using the approved recovered lesson samples."""
+from dataclasses import replace
+from fractions import Fraction
+import unittest
+from unittest.mock import patch
+
+from coach_foundation.contracts import Subject
+from coach_foundation.teacher_gate import (
+    TeacherAccessDenied, TeacherAction, TeacherRequest, VerifiedTeacherGrant,
+)
+from coach_foundation.uat_curriculum import FixtureError, load_recovered_lesson
+from coach_foundation.uat_teacher_drafts import (
+    draft_fraction_exam, review_course_snapshot,
+)
+
+
+def scope(subject="maths", action=TeacherAction.EXAM_DRAFT):
+    # Synthetic test grant only; no claim that these IDs exist.
+    return (
+        VerifiedTeacherGrant("teacher-a", subject, frozenset({"course-a"}),
+                             frozenset(), frozenset({action})),
+        TeacherRequest("teacher-a", subject, "course-a", action),
+    )
+
+
+LESSONS = {"maths": ("4", 10), "grammar": ("10", 7),
+           "spelling": ("869", 9), "synonyms": ("1", 2)}
+
+
+def verify(request, lesson_id):
+    return (
+        request.teacher_id == "teacher-a" and request.course_id == "course-a"
+        and request.subject in LESSONS and LESSONS[request.subject][0] == lesson_id
+    )
+
+
+class TeacherDraftTests(unittest.TestCase):
+    def setUp(self):
+        self.grant, self.request = scope()
+        self.ids = tuple(f"FRAC_Q{i:02d}" for i in range(1, 11))
+
+    def test_four_subject_reviews_match_approved_inventory(self):
+        for subject, (lesson_id, count) in LESSONS.items():
+            with self.subTest(subject=subject):
+                g, r = scope(subject, TeacherAction.COURSE_REVIEW)
+                report = review_course_snapshot(
+                    g, r, lesson_id, enabled=True, verify_course_lesson=verify,
+                )
+                self.assertEqual((report.subject.value, report.lesson_id, report.question_count),
+                                 (subject, lesson_id, count))
+                self.assertEqual(sum(report.mcq_key_position_counts),
+                                 count if subject in ("grammar", "maths") else 0)
+                self.assertEqual(len(report.missing_hint_ids), 7 if subject == "grammar" else 0)
+                self.assertIn("One recovered lesson only", report.limitations[0])
+                self.assertNotIn("correct_answer", repr(report))
+
+    def test_exact_key_position_counts_for_grammar(self):
+        g, r = scope("grammar", TeacherAction.COURSE_REVIEW)
+        report = review_course_snapshot(g, r, "10", enabled=True, verify_course_lesson=verify)
+        self.assertEqual(report.mcq_key_position_counts, (1, 6, 0, 0))
+        self.assertEqual(report.missing_hint_ids, ("342", "347", "357", "399", "441", "447", "448"))
+
+    def test_review_flags_literal_answer_in_hint_without_returning_hint(self):
+        lesson = load_recovered_lesson(Subject.SYNONYMS, "1")
+        item = replace(lesson.items[0], hint="Try JOYFUL.")
+        synthetic = replace(lesson, items=(item,))
+        g, r = scope("synonyms", TeacherAction.COURSE_REVIEW)
+        with patch("coach_foundation.uat_teacher_drafts.load_recovered_lesson", return_value=synthetic):
+            report = review_course_snapshot(g, r, "1", enabled=True, verify_course_lesson=verify)
+        self.assertEqual(report.literal_answer_in_hint_ids, (item.question_id,))
+        self.assertNotIn("JOYFUL", repr(report))
+
+    def test_default_disabled_and_missing_verifier_no_io(self):
+        with patch("coach_foundation.uat_teacher_drafts.load_recovered_lesson") as read:
+            for options in ({}, {"enabled": 1, "verify_course_lesson": verify},
+                            {"enabled": True}, {"enabled": True, "verify_course_lesson": None},
+                            {"enabled": True, "verify_course_lesson": lambda r, l: 1},
+                            {"enabled": True, "verify_course_lesson": lambda r, l: False}):
+                with self.subTest(options=options), self.assertRaises(TeacherAccessDenied):
+                    draft_fraction_exam(self.grant, self.request, "4", self.ids, **options)
+            read.assert_not_called()
+
+    def test_wrong_role_subject_course_and_action_never_read(self):
+        review_grant, review_request = scope("maths", TeacherAction.COURSE_REVIEW)
+        cases = (
+            (None, self.request, "4"),
+            (self.grant, replace(self.request, teacher_id="student-a"), "4"),
+            (self.grant, replace(self.request, teacher_id="admin-a"), "4"),
+            (self.grant, replace(self.request, course_id="other-course"), "4"),
+            (self.grant, replace(self.request, subject="grammar"), "4"),
+            (self.grant, replace(self.request, action=TeacherAction.COURSE_REVIEW), "4"),
+            (review_grant, review_request, "4"),
+            (self.grant, replace(self.request, student_id="student-a"), "4"),
+            (self.grant, self.request, "10"),
+        )
+        with patch("coach_foundation.uat_teacher_drafts.load_recovered_lesson") as read:
+            for g, r, lesson_id in cases:
+                with self.subTest(request=r), self.assertRaises(TeacherAccessDenied):
+                    draft_fraction_exam(g, r, lesson_id, self.ids, enabled=True, verify_course_lesson=verify)
+            read.assert_not_called()
+
+    def test_review_refuses_untrusted_course_binding_and_wrong_action(self):
+        g, r = scope("grammar", TeacherAction.COURSE_REVIEW)
+        with patch("coach_foundation.uat_teacher_drafts.load_recovered_lesson") as read:
+            for grant, request, lid, enabled, verifier in (
+                (g, r, "10", False, verify),
+                (g, r, "10", True, None),
+                (g, r, "4", True, verify),
+                (self.grant, self.request, "4", True, verify),
+                (g, replace(r, teacher_id="student-a"), "10", True, verify),
+                (g, replace(r, course_id="course-b"), "10", True, verify),
+            ):
+                with self.assertRaises(TeacherAccessDenied):
+                    review_course_snapshot(grant, request, lid, enabled=enabled, verify_course_lesson=verifier)
+            read.assert_not_called()
+
+    def test_verifier_exception_denied_without_source_or_error_details(self):
+        def broken(request, lesson):
+            raise RuntimeError("internal detail")
+        with patch("coach_foundation.uat_teacher_drafts.load_recovered_lesson") as read:
+            with self.assertRaisesRegex(TeacherAccessDenied, "^course/lesson authorization unavailable$"):
+                draft_fraction_exam(self.grant, self.request, "4", self.ids,
+                                    enabled=True, verify_course_lesson=broken)
+            read.assert_not_called()
+
+    def test_full_fraction_exam_has_exact_source_keys_and_separate_paper(self):
+        exam = draft_fraction_exam(self.grant, self.request, "4", self.ids,
+                                   enabled=True, verify_course_lesson=verify)
+        source = load_recovered_lesson(Subject.MATHS, "4")
+        self.assertEqual(exam.question_count, 10)
+        self.assertEqual(exam.subject, Subject.MATHS)
+        self.assertEqual(exam.difficulty_status, "Not independently assessed")
+        self.assertIn("Draft only", exam.review_status)
+        for number, item in enumerate(source.items, 1):
+            operands = item.source_text.removesuffix(" = ?").split(" + ")
+            expected = sum(map(Fraction, operands))
+            indices = [j for j, choice in enumerate(item.options) if Fraction(choice) == expected]
+            self.assertEqual(len(indices), 1)
+            key = "ABCD"[indices[0]]
+            self.assertIn(f"{number}. {item.source_text}\n", exam.student_paper)
+            self.assertIn(f"{number}. {key} — {item.answer} | Source question {item.question_id}", exam.teacher_answer_key)
+            self.assertNotIn(item.question_id, exam.student_paper)
+            self.assertNotIn(item.explanation, exam.student_paper)
+            self.assertNotIn(item.hint, exam.student_paper)
+        self.assertNotIn("ANSWER KEY", exam.student_paper)
+        self.assertNotIn("FRAC_Q01", repr(exam))
+
+    def test_selection_order_and_exact_single_file_read(self):
+        with patch("coach_foundation.uat_teacher_drafts.load_recovered_lesson",
+                   wraps=load_recovered_lesson) as read:
+            result = draft_fraction_exam(self.grant, self.request, "4",
+                                        (self.ids[3], self.ids[0]), enabled=True,
+                                        verify_course_lesson=verify)
+            read.assert_called_once_with(Subject.MATHS, "4")
+        self.assertEqual(result.question_count, 2)
+        self.assertIn("1. 6/7 + 3/7 = ?", result.student_paper)
+        self.assertIn("2. 3/5 + 4/5 = ?", result.student_paper)
+        self.assertNotIn("FRAC_Q02", result.teacher_answer_key)
+
+    def test_invalid_selection_or_other_subject_never_reads(self):
+        with patch("coach_foundation.uat_teacher_drafts.load_recovered_lesson") as read:
+            for selection in ((), ("FRAC_Q01", "FRAC_Q01"), ["FRAC_Q01"],
+                              (" ",), (1,), self.ids + ("extra",)):
+                with self.assertRaises(FixtureError):
+                    draft_fraction_exam(self.grant, self.request, "4", selection,
+                                        enabled=True, verify_course_lesson=verify)
+            for subject in ("spelling", "synonyms", "grammar", "nvr", "comprehension"):
+                g, r = scope(subject)
+                with self.assertRaises(TeacherAccessDenied):
+                    draft_fraction_exam(g, r, "4", self.ids, enabled=True, verify_course_lesson=verify)
+            read.assert_not_called()
+
+    def test_unknown_question_or_unknown_lesson_fails_closed(self):
+        with self.assertRaises(FixtureError):
+            draft_fraction_exam(self.grant, self.request, "4", ("unknown",),
+                                enabled=True, verify_course_lesson=verify)
+        with self.assertRaises(FixtureError):
+            draft_fraction_exam(self.grant, self.request, "10", self.ids,
+                                enabled=True, verify_course_lesson=lambda r, l: True)
+
+    def test_wrong_or_ambiguous_arithmetic_key_blocks_entire_draft(self):
+        lesson = load_recovered_lesson(Subject.MATHS, "4")
+        item = lesson.items[0]
+        bad_items = (
+            replace(item, answer=item.options[0]),
+            replace(item, options=("14/10", "7/5", "9/5", "7/25")),
+            replace(item, source_text="3/0 + 4/0 = ?"),
+            replace(item, source_text="3/5 + 4/7 = ?"),
+            replace(item, source_text="Unverified visual problem"),
+        )
+        for bad in bad_items:
+            with self.subTest(bad=bad), patch(
+                "coach_foundation.uat_teacher_drafts.load_recovered_lesson",
+                return_value=replace(lesson, items=(bad, *lesson.items[1:])),
+            ), self.assertRaises(FixtureError):
+                draft_fraction_exam(self.grant, self.request, "4", self.ids,
+                                    enabled=True, verify_course_lesson=verify)
+
+
+if __name__ == "__main__":
+    unittest.main()
