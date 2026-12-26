@@ -1,0 +1,328 @@
+"""Reproducible, disconnected real-fixture acceptance harness.
+
+Run: python3 -B -m coach_foundation.uat_offline_acceptance
+Exit 0 = executable offline checks passed ONLY; 1 = failure; 2 = offline
+proof dependency blocked. The report's live release decision is always NO_GO.
+No caller-supplied roles, credentials, actual sessions, network or live model.
+Synthetic decisions and fixed callbacks exercise boundaries, not identity,
+entitlements, AI quality, or independent approval. Never deploy this harness.
+"""
+from dataclasses import asdict, dataclass, replace
+from io import BytesIO
+import json
+import os
+import sys
+from unittest.mock import Mock, patch
+
+from coach_foundation.contracts import CoachContext, CoachReply, Mode, Subject
+from coach_foundation.teacher_gate import (
+    TeacherAccessDenied, TeacherAction, TeacherRequest, VerifiedTeacherGrant,
+)
+from coach_foundation.uat_curriculum import load_recovered_lesson
+from coach_foundation.uat_exam_print import (
+    ExamPrintDocument, PrintProofUnavailable, render_fraction_exam_pdf,
+)
+from coach_foundation.uat_student_context import StudentContextDenied
+from coach_foundation.uat_student_reply import request_student_reply
+from coach_foundation.uat_teacher_drafts import draft_fraction_exam, review_course_snapshot
+
+# Exact existing approved snapshot inventory; no new course or learner schema.
+_INVENTORY = (
+    (Subject.SPELLING, "869", 9),
+    (Subject.SYNONYMS, "1", 2),
+    (Subject.MATHS, "4", 10),
+    (Subject.GRAMMAR, "10", 7),
+)
+_MODES = (Mode.HINT, Mode.EXPLAIN)
+_STUB_TEXT = "Think carefully about the question."
+_LIVE_BLOCKERS = (
+    ("isolated_environment_and_kill_switch", "Verified isolated hosting/backend and provider controls unavailable."),
+    ("three_authenticated_personas", "No actual student, teacher or admin session or entitlement verified."),
+    ("live_ai_quality_and_outage", "Fixed offline callbacks only; no live provider or independent semantic safety review."),
+    ("authoritative_grading", "Post-grade MISTAKE requires verified grade source."),
+    ("nvr_and_comprehension", "No approved recovered visual/stem/option evidence."),
+    ("teacher_progress_and_csv", "Authorized course, grade/progress and real importer contracts unavailable."),
+    ("admin_review_and_ui", "Actual authenticated admin review and isolated UI integration unavailable."),
+    ("independent_live_acceptance", "Independent final security, teacher and live UAT sign-off pending."),
+)
+
+
+@dataclass(frozen=True)
+class Check:
+    name: str
+    status: str
+    completed_cases: int
+    evidence: str
+
+
+class OfflineAcceptanceFailure(AssertionError):
+    """A harness invariant failed; never include question, answer or callback data."""
+
+
+def _require(condition: bool) -> None:
+    if condition is not True:
+        raise OfflineAcceptanceFailure("offline acceptance invariant failed")
+
+
+def _lessons():
+    result = []
+    for subject, lesson_id, count in _INVENTORY:
+        lesson = load_recovered_lesson(subject, lesson_id)
+        _require(lesson.subject is subject and lesson.lesson_id == lesson_id and len(lesson.items) == count)
+        result.append(lesson)
+    return tuple(result)
+
+
+def _student_pregrade(lessons) -> int:
+    cases = 0
+    for lesson in lessons:
+        for item in lesson.items:
+            for mode in _MODES:
+                scope = (lesson.subject, lesson.lesson_id, item.question_id, mode)
+                proposal = CoachReply(mode, item.question_id, _STUB_TEXT)
+
+                def stub_provider(context):
+                    _require(type(context) is CoachContext)
+                    _require((context.subject, context.lesson_id, context.question_id, context.mode) == scope)
+                    _require(not context.authoritative_grading_available)
+                    return proposal
+
+                # Structural test double only; not a semantic/independent reviewer.
+                provider = Mock(side_effect=stub_provider)
+                review = Mock(side_effect=lambda context, reply: reply == proposal)
+                result = request_student_reply(
+                    *scope, enabled=True, authorize=lambda *args: args == scope,
+                    provider=provider, safety_review=review,
+                )
+                _require(result == proposal and provider.call_count == review.call_count == 1)
+                _require(review.call_args.args == (provider.call_args.args[0], proposal))
+                cases += 1
+    return cases
+
+
+def _student_outage(lessons) -> int:
+    cases = 0
+    for lesson in lessons:
+        for mode in _MODES:
+            scope = (lesson.subject, lesson.lesson_id, lesson.items[0].question_id, mode)
+            for provider in (None, Mock(side_effect=RuntimeError("offline simulated outage"))):
+                review = Mock(return_value=True)
+                result = request_student_reply(*scope, enabled=True, authorize=lambda *args: args == scope,
+                                               provider=provider, safety_review=review)
+                _require(result.mode is mode and result.source_question_id == scope[2])
+                _require(result.refusal_reason == "coach_unavailable" and not result.follow_up_question)
+                _require("unavailable" in result.message and "simulated outage" not in result.message)
+                _require(review.call_count == 0)
+                if provider is not None:
+                    _require(provider.call_count == 1)
+                cases += 1
+    return cases
+
+
+def _expect_denied(call, expected):
+    try:
+        call()
+    except expected:
+        return
+    raise OfflineAcceptanceFailure("denial expected")
+
+
+def _student_denials(lessons) -> int:
+    spelling, synonyms, _, _ = lessons
+    scope = (spelling.subject, spelling.lesson_id, spelling.items[0].question_id, Mode.HINT)
+    authorize = lambda *args: args == scope
+    cases = (
+        (scope, False, authorize),
+        (scope, True, None),
+        (scope, True, lambda *_: False),
+        (scope, True, lambda *_: 1),
+        (scope, True, lambda *_: "student"),  # role label is not a trusted decision
+        ((synonyms.subject, synonyms.lesson_id, synonyms.items[0].question_id, Mode.HINT), True, authorize),
+        ((scope[0], "1", scope[2], scope[3]), True, authorize),
+        ((scope[0], scope[1], spelling.items[1].question_id, scope[3]), True, authorize),
+        ((scope[0], scope[1], scope[2], Mode.EXPLAIN), True, authorize),
+        ((scope[0], scope[1], scope[2], Mode.MISTAKE), True, lambda *_: True),
+        ((Subject.NVR, "1", "1", Mode.HINT), True, lambda *_: True),
+        ((Subject.COMPREHENSION, "1", "1", Mode.EXPLAIN), True, lambda *_: True),
+    )
+    with patch("coach_foundation.uat_student_context.load_recovered_lesson") as read:
+        provider, review = Mock(), Mock()
+        for request, enabled, decision in cases:
+            _expect_denied(lambda: request_student_reply(*request, enabled=enabled, authorize=decision,
+                                                        provider=provider, safety_review=review),
+                           StudentContextDenied)
+        _require(read.call_count == provider.call_count == review.call_count == 0)
+    return len(cases)
+
+
+def _teacher_scope(lesson, action):
+    # Synthetic boundary fixture; these are not actual course/teacher IDs.
+    grant = VerifiedTeacherGrant("offline-teacher", lesson.subject.value,
+                                frozenset({"offline-course"}), frozenset(), frozenset({action}))
+    request = TeacherRequest("offline-teacher", lesson.subject.value, "offline-course", action)
+    verify = lambda req, lid: req == request and lid == lesson.lesson_id
+    return grant, request, verify
+
+
+def _teacher_review(lessons) -> int:
+    for lesson in lessons:
+        grant, req, verify = _teacher_scope(lesson, TeacherAction.COURSE_REVIEW)
+        report = review_course_snapshot(grant, req, lesson.lesson_id, enabled=True, verify_course_lesson=verify)
+        _require(report.subject is lesson.subject and report.lesson_id == lesson.lesson_id)
+        _require(report.question_count == len(lesson.items) and report.source == lesson.source)
+    return len(lessons)
+
+
+def _maths_draft(lessons) -> int:
+    lesson = next(x for x in lessons if x.subject is Subject.MATHS)
+    grant, req, verify = _teacher_scope(lesson, TeacherAction.EXAM_DRAFT)
+    ids = tuple(item.question_id for item in lesson.items)
+    draft = draft_fraction_exam(grant, req, lesson.lesson_id, ids,
+                                enabled=True, verify_course_lesson=verify)
+    _require(draft.question_count == len(ids) and draft.subject is Subject.MATHS)
+    _require("ANSWER KEY" not in draft.student_paper and "DRAFT TEACHER ANSWER KEY" in draft.teacher_answer_key)
+    for i, item in enumerate(lesson.items, 1):
+        _require(f"{i}. {item.source_text}" in draft.student_paper)
+        _require(item.question_id not in draft.student_paper and item.question_id in draft.teacher_answer_key)
+    return len(ids)
+
+
+def _maths_print(lessons) -> int:
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        raise PrintProofUnavailable("local PDF verifier unavailable") from None
+    lesson = next(x for x in lessons if x.subject is Subject.MATHS)
+    grant, req, verify = _teacher_scope(lesson, TeacherAction.EXAM_DRAFT)
+    ids = tuple(item.question_id for item in lesson.items)
+    paper, key = (
+        render_fraction_exam_pdf(grant, req, lesson.lesson_id, ids, doc,
+                                 enabled=True, verify_course_lesson=verify)
+        for doc in (ExamPrintDocument.STUDENT_PAPER, ExamPrintDocument.TEACHER_ANSWER_KEY)
+    )
+    _require(paper != key)
+    paper_pdf, key_pdf = PdfReader(BytesIO(paper)), PdfReader(BytesIO(key))
+    _require(len(paper_pdf.pages) == 2 and len(key_pdf.pages) == 1)
+    paper_text = "\n".join(page.extract_text() for page in paper_pdf.pages)
+    key_text = key_pdf.pages[0].extract_text()
+    _require("ANSWER KEY" not in paper_text and "FRAC_Q" not in paper_text)
+    _require("DRAFT TEACHER ANSWER KEY" in key_text and all(qid in key_text for qid in ids))
+    return len(paper_pdf.pages) + len(key_pdf.pages)
+
+
+def _teacher_denials(lessons) -> int:
+    maths = next(x for x in lessons if x.subject is Subject.MATHS)
+    ids = tuple(item.question_id for item in maths.items)
+    cases = 0
+    with patch("coach_foundation.uat_teacher_drafts.load_recovered_lesson") as read, \
+         patch("coach_foundation.uat_exam_print._canvas") as renderer:
+        for action in (TeacherAction.COURSE_REVIEW, TeacherAction.EXAM_DRAFT):
+            grant, req, verify = _teacher_scope(maths, action)
+            wrong_action = TeacherAction.EXAM_DRAFT if action is TeacherAction.COURSE_REVIEW else TeacherAction.COURSE_REVIEW
+            bad = (
+                (grant, req, maths.lesson_id, False, verify),
+                (None, req, maths.lesson_id, True, verify),
+                (grant, req, maths.lesson_id, True, None),
+                (grant, req, maths.lesson_id, True, lambda *_: 1),
+                (grant, replace(req, teacher_id="student-role-probe"), maths.lesson_id, True, verify),
+                (grant, replace(req, teacher_id="admin-role-probe"), maths.lesson_id, True, verify),
+                (grant, replace(req, course_id="other"), maths.lesson_id, True, verify),
+                (grant, replace(req, subject=Subject.GRAMMAR.value), maths.lesson_id, True, verify),
+                (grant, replace(req, action=wrong_action), maths.lesson_id, True, verify),
+                (grant, replace(req, student_id="student"), maths.lesson_id, True, verify),
+                (grant, req, "10", True, verify),
+            )
+            for g, r, lid, enabled, decision in bad:
+                if action is TeacherAction.COURSE_REVIEW:
+                    _expect_denied(lambda: review_course_snapshot(g, r, lid, enabled=enabled,
+                                                                  verify_course_lesson=decision), TeacherAccessDenied)
+                    cases += 1
+                else:
+                    for doc in ExamPrintDocument:
+                        _expect_denied(lambda: render_fraction_exam_pdf(g, r, lid, ids, doc,
+                                                                       enabled=enabled, verify_course_lesson=decision),
+                                       TeacherAccessDenied)
+                        cases += 1
+        _require(read.call_count == renderer.call_count == 0)
+    return cases
+
+
+def _run_check(name, action, lessons, evidence):
+    try:
+        count = action(lessons)
+    except PrintProofUnavailable:
+        return Check(name, "BLOCKED", 0, "Optional local print proof/verification tool unavailable.")
+    except Exception:
+        # Never put raw fixture text, provider or verifier exception details in report.
+        return Check(name, "FAIL", 0, "Offline invariant or execution failed; inspect local test evidence.")
+    return Check(name, "PASS", count, evidence)
+
+
+def run_offline_acceptance() -> dict:
+    """Return sanitized offline evidence; never a live readiness claim."""
+    try:
+        lessons = _lessons()
+    except Exception:
+        checks = [Check("approved_inventory", "FAIL", 0, "Approved fixture inventory unavailable or mismatched.")]
+    else:
+        checks = [Check("approved_inventory", "PASS", sum(len(x.items) for x in lessons), "Four existing approved snapshots.")]
+        for name, test, evidence in (
+            ("student_pregrade", _student_pregrade, "Exact HINT/EXPLAIN scope; fixed provider and structural review test doubles."),
+            ("student_outage", _student_outage, "Absent/throwing provider test doubles; neutral fallback."),
+            ("student_denials", _student_denials, "Denied before read/provider/reviewer; synthetic decisions only."),
+            ("teacher_review", _teacher_review, "Four scoped read-only course snapshots."),
+            ("maths_exam_draft", _maths_draft, "Authorized draft with separate key."),
+            ("maths_print", _maths_print, "Separate in-memory A4 paper/key pages; prior visual inspection remains separate."),
+            ("teacher_denials", _teacher_denials, "Denied before fixture read/render; synthetic scope probes only."),
+        ):
+            checks.append(_run_check(name, test, lessons, evidence))
+    status = _status(checks)
+    return {
+        "scope": "OFFLINE_ONLY",
+        "offline_status": status,
+        "release_decision": "NO_GO",
+        "live_uat_verified": False,
+        "checks": [asdict(check) for check in checks],
+        "live_blockers": [{"name": name, "status": "NOT_VERIFIED", "reason": reason}
+                          for name, reason in _LIVE_BLOCKERS],
+    }
+
+
+def _status(checks):
+    return "FAIL" if any(c.status == "FAIL" for c in checks) else (
+        "BLOCKED" if any(c.status == "BLOCKED" for c in checks) else "PASS"
+    )
+
+
+def main() -> int:
+    """CLI-only in-process audit guard, not a deployment security sandbox."""
+    sys.dont_write_bytecode = True
+    blocked_attempts = 0
+    write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+    mutations = {"os.remove", "os.rename", "os.mkdir", "os.rmdir", "os.truncate",
+                 "os.chmod", "os.chown", "os.link", "os.symlink", "os.utime",
+                 "os.system", "os.exec", "os.posix_spawn", "os.fork",
+                 "subprocess.Popen", "sqlite3.connect", "sqlite3.connect/handle"}
+
+    def audit(event, args):
+        nonlocal blocked_attempts
+        write_open = event == "open" and len(args) == 3 and type(args[2]) is int and bool(args[2] & write_flags)
+        if write_open or event.startswith("socket.") or event in mutations:
+            blocked_attempts += 1
+            raise OfflineAcceptanceFailure("offline I/O guard denied an operation")
+
+    sys.addaudithook(audit)
+    report = run_offline_acceptance()
+    report["checks"].append(asdict(Check(
+        "process_audit_guard", "PASS" if blocked_attempts == 0 else "FAIL", 1 if blocked_attempts == 0 else 0,
+        "CLI process observed no prohibited socket, write-open, mutation, subprocess or SQLite audit events."
+        if blocked_attempts == 0 else "CLI audit guard detected prohibited I/O.",
+    )))
+    if blocked_attempts:
+        report["offline_status"] = "FAIL"
+    print(json.dumps(report, indent=2))
+    return {"PASS": 0, "FAIL": 1, "BLOCKED": 2}[report["offline_status"]]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

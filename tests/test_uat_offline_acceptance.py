@@ -1,0 +1,125 @@
+"""Integration/report tests. No real identities, provider, or production endpoints."""
+import json
+from importlib.util import find_spec
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from coach_foundation.uat_exam_print import PrintProofUnavailable
+from coach_foundation.uat_offline_acceptance import run_offline_acceptance
+
+ROOT = Path(__file__).resolve().parents[1]
+MODULE = "coach_foundation.uat_offline_acceptance"
+PRINT_AVAILABLE = bool(find_spec("reportlab") and find_spec("pypdf"))
+COUNTS = {
+    "approved_inventory": 28, "student_pregrade": 56, "student_outage": 16,
+    "student_denials": 12, "teacher_review": 4, "maths_exam_draft": 10,
+    "maths_print": 3, "teacher_denials": 33,
+}
+
+
+class OfflineAcceptanceTests(unittest.TestCase):
+    def assert_no_live_claim(self, report):
+        self.assertEqual(report["scope"], "OFFLINE_ONLY")
+        self.assertEqual(report["release_decision"], "NO_GO")
+        self.assertIs(report["live_uat_verified"], False)
+        self.assertEqual(len(report["live_blockers"]), 8)
+        self.assertTrue(all(b["status"] == "NOT_VERIFIED" for b in report["live_blockers"]))
+        self.assertIn("three_authenticated_personas", {b["name"] for b in report["live_blockers"]})
+        serialized = json.dumps(report)
+        for marker in ("FRAC_Q01", "preserve", "offline-teacher", "offline-course",
+                       "Think carefully about the question.", "7/5"):
+            self.assertNotIn(marker, serialized)
+
+    def test_integration_report_counts_and_explicit_release_no_go(self):
+        report = run_offline_acceptance()
+        self.assert_no_live_claim(report)
+        self.assertEqual(report["offline_status"], "PASS" if PRINT_AVAILABLE else "BLOCKED")
+        checks = {c["name"]: c for c in report["checks"]}
+        self.assertEqual(set(checks), set(COUNTS))
+        for name, count in COUNTS.items():
+            expected = "PASS" if name != "maths_print" or PRINT_AVAILABLE else "BLOCKED"
+            self.assertEqual(checks[name]["status"], expected)
+            self.assertEqual(checks[name]["completed_cases"], count if expected == "PASS" else 0)
+
+    def test_missing_optional_renderer_reports_blocked_not_pass(self):
+        with patch(MODULE + "._maths_print", side_effect=PrintProofUnavailable("private path")):
+            report = run_offline_acceptance()
+        self.assert_no_live_claim(report)
+        self.assertEqual(report["offline_status"], "BLOCKED")
+        self.assertNotIn("private path", json.dumps(report))
+        self.assertEqual(next(c for c in report["checks"] if c["name"] == "maths_print")["status"], "BLOCKED")
+
+    def test_execution_failure_is_not_hidden_by_other_checks_or_blocker(self):
+        with patch(MODULE + "._student_pregrade", side_effect=RuntimeError("private internal details")), \
+             patch(MODULE + "._maths_print", side_effect=PrintProofUnavailable("private path")):
+            report = run_offline_acceptance()
+        self.assert_no_live_claim(report)
+        self.assertEqual(report["offline_status"], "FAIL")
+        statuses = {check["name"]: check["status"] for check in report["checks"]}
+        self.assertEqual(statuses["student_pregrade"], "FAIL")
+        self.assertEqual(statuses["maths_print"], "BLOCKED")
+        self.assertEqual(statuses["teacher_denials"], "PASS")
+        self.assertNotIn("private", json.dumps(report))
+
+    def test_missing_fixture_inventory_fails_without_exercising_other_paths(self):
+        with patch(MODULE + ".load_recovered_lesson", side_effect=ValueError("private fixture text")), \
+             patch(MODULE + "._student_pregrade") as student, patch(MODULE + "._maths_print") as print_proof:
+            report = run_offline_acceptance()
+        self.assert_no_live_claim(report)
+        self.assertEqual(report["offline_status"], "FAIL")
+        self.assertEqual([c["name"] for c in report["checks"]], ["approved_inventory"])
+        student.assert_not_called()
+        print_proof.assert_not_called()
+        self.assertNotIn("private", json.dumps(report))
+
+    def test_cli_audit_guard_and_exit_code(self):
+        run = subprocess.run([sys.executable, "-B", "-m", MODULE], cwd=ROOT,
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0 if PRINT_AVAILABLE else 2, run.stderr)
+        report = json.loads(run.stdout)
+        self.assert_no_live_claim(report)
+        guard = next(c for c in report["checks"] if c["name"] == "process_audit_guard")
+        self.assertEqual(guard["status"], "PASS")
+        self.assertEqual(guard["completed_cases"], 1)
+
+    def test_cli_guard_detects_even_caught_prohibited_operations(self):
+        # Attempt only local test file creation and socket construction. Audit
+        # hook must block both before side effect; never connect to any endpoint.
+        script = """
+import socket, sys
+import coach_foundation.uat_offline_acceptance as harness
+original = harness.run_offline_acceptance
+def injected():
+    result = original()
+    for operation in (lambda: open(sys.argv[1], "w"), lambda: socket.socket()):
+        try:
+            resource = operation()
+        except harness.OfflineAcceptanceFailure:
+            continue
+        else:
+            resource.close()
+            raise AssertionError("guard failed to block test operation")
+    return result
+harness.run_offline_acceptance = injected
+raise SystemExit(harness.main())
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory) / "must-not-exist"
+            run = subprocess.run([sys.executable, "-B", "-c", script, str(probe)],
+                                 cwd=ROOT, capture_output=True, text=True, timeout=30)
+            self.assertFalse(probe.exists())
+        self.assertEqual(run.returncode, 1, run.stderr)
+        report = json.loads(run.stdout)
+        self.assert_no_live_claim(report)
+        self.assertEqual(report["offline_status"], "FAIL")
+        guard = next(c for c in report["checks"] if c["name"] == "process_audit_guard")
+        self.assertEqual(guard["status"], "FAIL")
+        self.assertEqual(guard["completed_cases"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
