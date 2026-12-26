@@ -7,6 +7,8 @@ and authorising the user. Never populate a grant from model output.
 from dataclasses import dataclass
 from enum import Enum
 
+from coach_foundation.contracts import Subject
+
 
 class TeacherAction(str, Enum):
     PROGRESS_READ = "progress_read"
@@ -39,23 +41,46 @@ class TeacherAccessDenied(PermissionError):
     """A teacher's requested action exceeds a verified grant."""
 
 
+def _identifier(value: object) -> bool:
+    return type(value) is str and bool(value.strip()) and value == value.strip()
+
+
 def require_teacher_scope(grant: VerifiedTeacherGrant, request: TeacherRequest) -> None:
     """Check a single subject's scope with no data access or side effects.
 
     This is only a second-stage scope assertion. Production authentication,
     entitlement, ownership and grant issuing are out of scope.
     """
+    # Dataclass type annotations do not enforce types at runtime. In particular,
+    # membership on a string is a substring check, and a str Enum compares
+    # equal to its raw string value. Reject malformed grants before membership.
+    if not isinstance(grant, VerifiedTeacherGrant) or not isinstance(request, TeacherRequest):
+        raise TeacherAccessDenied("verified grant and typed request required")
+    if (
+        type(grant.course_ids) is not frozenset
+        or not all(_identifier(value) for value in grant.course_ids)
+        or type(grant.student_ids) is not frozenset
+        or not all(_identifier(value) for value in grant.student_ids)
+        or type(grant.allowed_actions) is not frozenset
+        or not all(isinstance(action, TeacherAction) for action in grant.allowed_actions)
+    ):
+        raise TeacherAccessDenied("malformed grant scope")
     if not isinstance(request.action, TeacherAction):
         raise TeacherAccessDenied("unsupported action")
-    if not grant.teacher_id or not request.teacher_id or grant.teacher_id != request.teacher_id:
+    if not _identifier(grant.teacher_id) or not _identifier(request.teacher_id) or grant.teacher_id != request.teacher_id:
         raise TeacherAccessDenied("teacher mismatch")
-    if not grant.subject or request.subject != grant.subject:
+    if (
+        type(grant.subject) is not str
+        or type(request.subject) is not str
+        or grant.subject not in {subject.value for subject in Subject}
+        or request.subject != grant.subject
+    ):
         raise TeacherAccessDenied("subject mismatch")
-    if not request.course_id or request.course_id not in grant.course_ids:
+    if not _identifier(request.course_id) or request.course_id not in grant.course_ids:
         raise TeacherAccessDenied("course not authorised")
     if request.action not in grant.allowed_actions:
         raise TeacherAccessDenied("action not authorised")
     if request.action == TeacherAction.PROGRESS_READ and not request.student_id:
         raise TeacherAccessDenied("student required for progress read")
-    if request.student_id is not None and (not request.student_id or request.student_id not in grant.student_ids):
+    if request.student_id is not None and (not _identifier(request.student_id) or request.student_id not in grant.student_ids):
         raise TeacherAccessDenied("student not authorised")
