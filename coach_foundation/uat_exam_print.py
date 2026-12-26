@@ -1,0 +1,180 @@
+"""Optional, disconnected local print proof of the approved Maths exam draft.
+
+The renderer is an opt-in developer tool using an already installed ReportLab.
+It is NOT a runtime dependency, endpoint, publishing flow or authentication
+issuer. Do not install dependencies or wire this into a deployment as part of
+the proof. Each call authenticates scope through the existing teacher draft
+boundary and produces exactly one document in memory; no storage or network.
+"""
+from enum import Enum
+from io import BytesIO
+import re
+
+from coach_foundation.teacher_gate import TeacherRequest, VerifiedTeacherGrant
+from coach_foundation.uat_curriculum import FixtureError
+from coach_foundation.uat_teacher_drafts import VerifyCourseLesson, draft_fraction_exam
+
+
+class ExamPrintDocument(Enum):
+    STUDENT_PAPER = "student_paper"
+    TEACHER_ANSWER_KEY = "teacher_answer_key"
+
+
+class PrintProofUnavailable(RuntimeError):
+    """The already approved local PDF renderer is unavailable."""
+
+
+_FRACTION = r"[0-9]{1,6}/[0-9]{1,6}"
+_STEM = rf"{_FRACTION} \+ {_FRACTION} = \?"
+_KEY = re.compile(rf"([0-9]+)\. ([ABCD]) — ({_FRACTION}) \| Source question (FRAC_Q[0-9]+)")
+
+
+def _paper_rows(paper: str, count: int) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    lines = paper.splitlines()
+    if lines[:4] != ["MATHS — FRACTIONS: DRAFT STUDENT PAPER", "",
+                     "Choose one answer for each question.", ""]:
+        raise FixtureError("unexpected student paper format")
+    # The existing draft is a fixed six-line block per question, final blank
+    # separator is represented by the end-of-string instead.
+    rows = lines[4:] + [""]
+    if len(rows) != count * 6:
+        raise FixtureError("student paper row count mismatch")
+    result = []
+    for i in range(count):
+        q, *choices, blank = rows[i * 6:(i + 1) * 6]
+        prefix = f"{i + 1}. "
+        if not q.startswith(prefix) or not re.fullmatch(_STEM, q[len(prefix):]) or blank:
+            raise FixtureError("unexpected student question format")
+        opts = []
+        for letter, line in zip("ABCD", choices, strict=True):
+            option_prefix = f"   {letter}. "
+            if not line.startswith(option_prefix) or not re.fullmatch(_FRACTION, line[len(option_prefix):]):
+                raise FixtureError("unexpected student choice format")
+            opts.append(line[len(option_prefix):])
+        result.append((q[len(prefix):], tuple(opts)))
+    return tuple(result)
+
+
+def _key_rows(text: str, count: int, lesson_id: str, source: str) -> tuple[tuple[str, str, str], ...]:
+    lines = text.splitlines()
+    if lines[:6] != ["MATHS — FRACTIONS: DRAFT TEACHER ANSWER KEY", "",
+                     f"Lesson {lesson_id} | {source}", "",
+                     "Review before use. Keep separate from the student paper.", ""]:
+        raise FixtureError("unexpected answer key format")
+    if len(lines[6:]) != count:
+        raise FixtureError("answer key row count mismatch")
+    result = []
+    for i, line in enumerate(lines[6:], 1):
+        match = _KEY.fullmatch(line)
+        if not match or match[1] != str(i):
+            raise FixtureError("unexpected answer key row")
+        result.append((match[2], match[3], match[4]))
+    if len({row[2] for row in result}) != count:
+        raise FixtureError("duplicate answer key source")
+    return tuple(result)
+
+
+def _canvas(output: BytesIO):
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfgen.canvas import Canvas
+    except ImportError:
+        raise PrintProofUnavailable("local ReportLab print-proof tool unavailable") from None
+    return Canvas(output, pagesize=A4, invariant=1, pageCompression=1), A4
+
+
+def _header(canvas, width: float, height: float, title: str, subtitle: str) -> None:
+    canvas.setFillColorRGB(0.10, 0.13, 0.18)
+    canvas.setFont("Helvetica-Bold", 21)
+    canvas.drawString(44, height - 52, "Maths - fractions")
+    canvas.setFont("Helvetica-Bold", 13)
+    canvas.drawString(44, height - 75, title)
+    canvas.setFont("Helvetica", 11)
+    canvas.drawString(44, height - 96, subtitle)
+    canvas.setStrokeColorRGB(0.65, 0.68, 0.72)
+    canvas.line(44, height - 109, width - 44, height - 109)
+
+
+def _footer(canvas, width: float, page: int, pages: int) -> None:
+    canvas.setStrokeColorRGB(0.65, 0.68, 0.72)
+    canvas.line(44, 44, width - 44, 44)
+    canvas.setFont("Helvetica", 10)
+    canvas.setFillColorRGB(0.25, 0.28, 0.30)
+    canvas.drawString(44, 29, "KiaroLabs | Offline UAT draft - review before use")
+    canvas.drawRightString(width - 44, 29, f"Page {page} of {pages}")
+
+
+def _render_paper(canvas, width: float, height: float, rows: tuple) -> None:
+    pages = (len(rows) + 4) // 5
+    for page in range(pages):
+        _header(canvas, width, height, "DRAFT STUDENT PAPER", "Choose one answer for each question.")
+        start = page * 5
+        for offset, (stem, options) in enumerate(rows[start:start + 5]):
+            y = height - 140 - 124 * offset
+            canvas.setFillColorRGB(0.10, 0.13, 0.18)
+            canvas.setFont("Helvetica-Bold", 12)
+            canvas.drawString(44, y, f"{start + offset + 1}.  {stem}")
+            canvas.setFont("Helvetica", 12)
+            for i, (letter, option) in enumerate(zip("ABCD", options, strict=True)):
+                canvas.drawString(66, y - 22 - 19 * i, f"{letter}.  {option}")
+        _footer(canvas, width, page + 1, pages)
+        canvas.showPage()
+
+
+def _render_key(canvas, width: float, height: float, rows: tuple, lesson_id: str, source: str) -> None:
+    _header(canvas, width, height, "DRAFT TEACHER ANSWER KEY", "Teacher review only. Keep separate from the student paper.")
+    canvas.setFillColorRGB(0.10, 0.13, 0.18)
+    canvas.setFont("Helvetica", 11)
+    canvas.drawString(44, height - 134, f"Lesson {lesson_id} | {source}")
+    canvas.drawString(44, height - 153, "Coverage: addition of fractions with the same denominator")
+    canvas.drawString(44, height - 172, "Difficulty not independently assessed.")
+    columns = (44, 126, 285)
+    y = height - 209
+    canvas.setFont("Helvetica-Bold", 11)
+    for x, label in zip(columns, ("Question", "Correct option", "Source question"), strict=True):
+        canvas.drawString(x, y, label)
+    canvas.line(44, y - 7, width - 44, y - 7)
+    canvas.setFont("Helvetica", 12)
+    for i, (letter, answer, source_id) in enumerate(rows, 1):
+        line_y = y - 28 - (i - 1) * 29
+        canvas.drawString(columns[0], line_y, str(i))
+        canvas.drawString(columns[1], line_y, f"{letter}.  {answer}")
+        canvas.drawString(columns[2], line_y, source_id)
+        canvas.setStrokeColorRGB(0.85, 0.87, 0.89)
+        canvas.line(44, line_y - 9, width - 44, line_y - 9)
+    _footer(canvas, width, 1, 1)
+    canvas.showPage()
+
+
+def render_fraction_exam_pdf(
+    grant: VerifiedTeacherGrant, request: TeacherRequest, lesson_id: str,
+    question_ids: tuple[str, ...], document: ExamPrintDocument, *,
+    enabled: bool = False, verify_course_lesson: VerifyCourseLesson | None = None,
+) -> bytes:
+    """Render a single authorized local draft PDF or fail closed.
+
+    The student paper is a teacher-authorized export, NOT a student endpoint.
+    Both document types require the exact verified teacher course/lesson scope.
+    The key is never passed to the student-paper renderer. Nothing is written
+    to disk by this function, and no document is returned on partial failure.
+    """
+    if type(document) is not ExamPrintDocument:
+        raise FixtureError("select exactly one print document")
+    draft = draft_fraction_exam(
+        grant, request, lesson_id, question_ids, enabled=enabled,
+        verify_course_lesson=verify_course_lesson,
+    )
+    if document is ExamPrintDocument.STUDENT_PAPER:
+        rows = _paper_rows(draft.student_paper, draft.question_count)
+    else:
+        rows = _key_rows(draft.teacher_answer_key, draft.question_count, draft.lesson_id, draft.source)
+    output = BytesIO()
+    canvas, (width, height) = _canvas(output)
+    if document is ExamPrintDocument.STUDENT_PAPER:
+        canvas.setTitle("KiaroLabs Maths - draft student paper")
+        _render_paper(canvas, width, height, rows)
+    else:
+        canvas.setTitle("KiaroLabs Maths - draft teacher answer key")
+        _render_key(canvas, width, height, rows, draft.lesson_id, draft.source)
+    canvas.save()
+    return output.getvalue()
