@@ -7,12 +7,14 @@ the proof. Each call authenticates scope through the existing teacher draft
 boundary and produces exactly one document in memory; no storage or network.
 """
 from enum import Enum
+from fractions import Fraction
 from io import BytesIO
 import re
 
+from coach_foundation.contracts import Subject
 from coach_foundation.teacher_gate import TeacherRequest, VerifiedTeacherGrant
 from coach_foundation.uat_curriculum import FixtureError
-from coach_foundation.uat_teacher_drafts import VerifyCourseLesson, draft_fraction_exam
+from coach_foundation.uat_teacher_drafts import ExamDraft, VerifyCourseLesson, draft_fraction_exam
 
 
 class ExamPrintDocument(Enum):
@@ -72,6 +74,36 @@ def _key_rows(text: str, count: int, lesson_id: str, source: str) -> tuple[tuple
     if len({row[2] for row in result}) != count:
         raise FixtureError("duplicate answer key source")
     return tuple(result)
+
+
+def _validate_draft(draft: ExamDraft, lesson_id: str, question_ids: tuple[str, ...]) -> tuple:
+    """Check that the two draft documents agree before rendering either one.
+
+    The upstream authorized draft binds approved source content; this check
+    guards against corrupted serialization or mismatched document selection.
+    It reads no additional fixture and never grants authorization.
+    """
+    if (type(draft) is not ExamDraft or draft.subject is not Subject.MATHS
+            or draft.lesson_id != lesson_id or type(draft.question_count) is not int
+            or draft.question_count != len(question_ids)):
+        raise FixtureError("print draft scope mismatch")
+    paper = _paper_rows(draft.student_paper, draft.question_count)
+    key = _key_rows(draft.teacher_answer_key, draft.question_count, draft.lesson_id, draft.source)
+    if tuple(row[2] for row in key) != question_ids:
+        raise FixtureError("answer key selection mismatch")
+    for (stem, options), (letter, answer, _) in zip(paper, key, strict=True):
+        left, right = stem.removesuffix(" = ?").split(" + ")
+        if left.split("/")[1] != right.split("/")[1]:
+            raise FixtureError("unsupported print question coverage")
+        try:
+            expected = Fraction(left) + Fraction(right)
+            matches = [i for i, option in enumerate(options) if Fraction(option) == expected]
+        except (ValueError, ZeroDivisionError):
+            raise FixtureError("invalid print fraction") from None
+        if (len(matches) != 1 or letter != "ABCD"[matches[0]]
+                or answer != options[matches[0]]):
+            raise FixtureError("print answer key does not match question")
+    return paper, key
 
 
 def _canvas(output: BytesIO):
@@ -164,17 +196,14 @@ def render_fraction_exam_pdf(
         grant, request, lesson_id, question_ids, enabled=enabled,
         verify_course_lesson=verify_course_lesson,
     )
-    if document is ExamPrintDocument.STUDENT_PAPER:
-        rows = _paper_rows(draft.student_paper, draft.question_count)
-    else:
-        rows = _key_rows(draft.teacher_answer_key, draft.question_count, draft.lesson_id, draft.source)
+    paper_rows, key_rows = _validate_draft(draft, lesson_id, question_ids)
     output = BytesIO()
     canvas, (width, height) = _canvas(output)
     if document is ExamPrintDocument.STUDENT_PAPER:
         canvas.setTitle("KiaroLabs Maths - draft student paper")
-        _render_paper(canvas, width, height, rows)
+        _render_paper(canvas, width, height, paper_rows)
     else:
         canvas.setTitle("KiaroLabs Maths - draft teacher answer key")
-        _render_key(canvas, width, height, rows, draft.lesson_id, draft.source)
+        _render_key(canvas, width, height, key_rows, draft.lesson_id, draft.source)
     canvas.save()
     return output.getvalue()

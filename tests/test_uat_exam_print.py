@@ -112,6 +112,56 @@ class PrintBoundaryTests(unittest.TestCase):
             renderer.assert_not_called()
 
 
+    def test_plausible_but_mismatched_draft_never_renders_either_document(self):
+        # Actual approved two-row selection; corrupt only serialized output,
+        # not the fixture or authorization. All fields retain plausible shape.
+        ids = IDS[:2]
+        draft = draft_fraction_exam(self.grant, self.request, "4", ids, enabled=True,
+                                    verify_course_lesson=verify)
+        lines = draft.teacher_answer_key.splitlines()
+        first_payload = lines[6].split(". ", 1)[1]
+        second_payload = lines[7].split(". ", 1)[1]
+        self.assertNotEqual(first_payload.split(" | ")[0], second_payload.split(" | ")[0])
+
+        def first_key(new_row):
+            return replace(draft, teacher_answer_key="\n".join(lines[:6] + [new_row, lines[7]]))
+
+        variants = (
+            replace(draft, teacher_answer_key="\n".join(lines[:6] + [
+                lines[6].replace(ids[0], ids[1]), lines[7].replace(ids[1], ids[0])])),
+            first_key(lines[6].replace(ids[0], IDS[2])),
+            first_key("1. " + second_payload.replace(ids[1], ids[0])),
+            first_key(lines[6].replace(first_payload[0], "ABCD"[("ABCD".index(first_payload[0])+1)%4], 1)),
+            replace(draft, subject=Subject.GRAMMAR),
+            replace(draft, lesson_id="unverified-lesson",
+                    teacher_answer_key=draft.teacher_answer_key.replace("Lesson 4 |", "Lesson unverified-lesson |")),
+            replace(draft, question_count=1),
+            replace(draft, student_paper=draft.student_paper.replace("3/5 + 4/5", "3/0 + 4/0", 1)),
+            replace(draft, student_paper=draft.student_paper.replace("3/5 + 4/5", "3/5 + 4/7", 1)),
+        )
+        self.assertNotEqual(variants[-1].student_paper, draft.student_paper)
+        self.assertNotEqual(variants[-2].student_paper, draft.student_paper)
+        for document in ExamPrintDocument:
+            for i, corrupt in enumerate(variants):
+                with self.subTest(document=document, variant=i), \
+                     patch("coach_foundation.uat_exam_print.draft_fraction_exam", return_value=corrupt), \
+                     patch("coach_foundation.uat_exam_print._canvas") as renderer:
+                    with self.assertRaises(FixtureError):
+                        render_fraction_exam_pdf(self.grant, self.request, "4", ids, document,
+                                                 enabled=True, verify_course_lesson=verify)
+                    renderer.assert_not_called()
+
+    def test_print_reads_exactly_one_authorized_snapshot(self):
+        for document in ExamPrintDocument:
+            with patch("coach_foundation.uat_teacher_drafts.load_recovered_lesson",
+                       wraps=load_recovered_lesson) as read, \
+                 patch("coach_foundation.uat_exam_print._canvas", side_effect=PrintProofUnavailable):
+                with self.assertRaises(PrintProofUnavailable):
+                    render_fraction_exam_pdf(self.grant, self.request, "4", IDS, document,
+                                             enabled=True, verify_course_lesson=verify)
+                read.assert_called_once_with(Subject.MATHS, "4")
+
+
 @unittest.skipUnless(find_spec("reportlab") and find_spec("pypdf"),
                      "Optional local print proof needs existing ReportLab and pypdf; not a verified print pass")
 class LocalPdfProofTests(unittest.TestCase):
