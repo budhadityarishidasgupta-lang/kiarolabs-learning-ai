@@ -217,6 +217,51 @@ class StudentReplyTests(unittest.TestCase):
             self.assert_fallback(invoke(provider=Mock(return_value=proposal), review=review))
             review.assert_not_called()
 
+    def test_explicit_foreign_answer_and_internal_metadata_denied_before_review(self):
+        # Offline test oracle only: use actual approved rows. Runtime must
+        # still read exactly the selected lesson, including on rejected replies.
+        lessons = [load_recovered_lesson(subject, lesson) for subject, lesson in (
+            (Subject.SPELLING, "869"), (Subject.SYNONYMS, "1"),
+            (Subject.MATHS, "4"), (Subject.GRAMMAR, "10"),
+        )]
+        cases = 0
+        for lesson in lessons:
+            foreign = next(other for other in lessons if other.subject is not lesson.subject)
+            other = foreign.items[0]
+            for item in lesson.items:
+                for mode in (Mode.HINT, Mode.EXPLAIN):
+                    scope = (lesson.subject, lesson.lesson_id, item.question_id, mode)
+                    for message, follow_up in (
+                        (f"Source question id: {other.question_id}. Correct answer: {other.answer}.", ""),
+                        (f"correct_answer: {other.answer}", ""),
+                        ("Think carefully.", f"Correct option is {other.answer}."),
+                        ("Source question", f"id: {other.question_id}"),
+                        ("Here is the teacher answer key.", ""),
+                        ("Founder-authorized read-only recovery 2026-12-26; offline only", ""),
+                        ("Read fixtures/uat/recovered/words.json.", ""),
+                        ("Try ｖｅｒｉｆｉｅｄ＿ｃｏｎｔｅｘｔ.", ""),
+                        ("Review FRAC_Q02 first.", ""),
+                    ):
+                        with self.subTest(subject=lesson.subject, mode=mode, case=cases):
+                            review = Mock(return_value=True)
+                            proposal = CoachReply(mode, item.question_id, message, follow_up)
+                            with patch("coach_foundation.uat_student_context.load_recovered_lesson",
+                                       wraps=load_recovered_lesson) as read:
+                                result = invoke(scope, provider=Mock(return_value=proposal), review=review)
+                                self.assert_fallback(result, scope)
+                                read.assert_called_once_with(lesson.subject, lesson.lesson_id)
+                            review.assert_not_called()
+                            cases += 1
+        self.assertEqual(cases, 28 * 2 * 9)
+
+    def test_ordinary_coaching_language_remains_allowed(self):
+        proposal = CoachReply(Mode.HINT, "932",
+                              "Think about what a correct answer would need.",
+                              "Can you check your answer against the clue?")
+        review = Mock(return_value=True)
+        self.assertEqual(invoke(provider=Mock(return_value=proposal), review=review), proposal)
+        review.assert_called_once()
+
     def test_valid_reviewed_reply_for_each_available_subject(self):
         for scope in (SCOPE, (Subject.SYNONYMS, "1", "1", Mode.EXPLAIN),
                       (Subject.MATHS, "4", "FRAC_Q01", Mode.HINT),

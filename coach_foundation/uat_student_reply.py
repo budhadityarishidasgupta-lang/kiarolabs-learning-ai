@@ -29,6 +29,34 @@ _CHOICE_SELECTION = re.compile(
 )
 
 
+# Restrict the *student-facing* text, not the structured internal envelope.
+# These field names and provenance markers are from the existing recovered
+# snapshot and CoachContext/CoachReply contracts; the fraction identifier
+# shape is from the approved Maths snapshot. Never load another subject's
+# answers to try to recognize them: that would violate context isolation.
+_INTERNAL_METADATA = re.compile(
+    r"\b(?:source[ _-]+)?(?:question|lesson|word|course|student|teacher)[ _-]+id\b"
+    r"|\b(?:correct_answer|correct_option|verified_context|lesson_content|"
+    r"example_sentence|asset_ref|geometry_schema)\b"
+    r"|\bcorrect[ -]+(?:answer|option)\s*(?:[:=]|is\b)"
+    r"|\b(?:teacher[ _-]+)?answer[ _-]+key\b"
+    r"|\bfrac_q\d{2}\b"
+    r"|founder[ -]+authorized read[ -]+only recovery"
+    r"|fixtures[\\/]uat[\\/]",
+    re.IGNORECASE,
+)
+
+
+def _contains_internal_metadata(reply: CoachReply) -> bool:
+    # Inspect both fields together, including labels split across the message
+    # and follow-up. Natural coaching language without a field/answer-key
+    # designation is still allowed. This is not a semantic foreign-answer
+    # classifier; independent review remains mandatory for ordinary prose.
+    return _INTERNAL_METADATA.search(_normalized(
+        reply.message + " " + reply.follow_up_question
+    )) is not None
+
+
 def _fallback(context: CoachContext) -> CoachReply:
     return CoachReply(context.mode, context.question_id, _FALLBACK,
                       refusal_reason="coach_unavailable")
@@ -144,7 +172,8 @@ def request_student_reply(
         return _fallback(context)
     try:
         reply = provider(context)
-        if not _well_formed(context, reply) or _leaks_answer(context.subject, item, reply):
+        if (not _well_formed(context, reply) or _contains_internal_metadata(reply)
+                or _leaks_answer(context.subject, item, reply)):
             return _fallback(context)
         if safety_review(context, reply) is not True:
             return _fallback(context)
