@@ -1,6 +1,10 @@
 """Offline teacher draft tests using the approved recovered lesson samples."""
 from dataclasses import replace
 from fractions import Fraction
+import csv
+import io
+import json
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -8,9 +12,9 @@ from coach_foundation.contracts import Subject
 from coach_foundation.teacher_gate import (
     TeacherAccessDenied, TeacherAction, TeacherRequest, VerifiedTeacherGrant,
 )
-from coach_foundation.uat_curriculum import FixtureError, load_recovered_lesson
+from coach_foundation.uat_curriculum import FixtureError, load_recovered_lesson, parse_recovered_lesson
 from coach_foundation.uat_teacher_drafts import (
-    draft_fraction_exam, review_course_snapshot,
+    draft_fraction_exam, draft_grammar_csv, review_course_snapshot,
 )
 
 
@@ -195,6 +199,110 @@ class TeacherDraftTests(unittest.TestCase):
             ), self.assertRaises(FixtureError):
                 draft_fraction_exam(self.grant, self.request, "4", self.ids,
                                     enabled=True, verify_course_lesson=verify)
+
+
+class GrammarCsvDraftTests(unittest.TestCase):
+    def setUp(self):
+        self.grant, self.request = scope("grammar", TeacherAction.LESSON_DRAFT)
+
+    def test_round_trip_exact_approved_fields_with_unresolved_metadata(self):
+        # Independent oracle: parse the raw, already approved fixture in tests;
+        # production draft must go through its digest-bound loader.
+        path = Path(__file__).resolve().parents[1] / "fixtures/uat/recovered/grammar.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        source = json.loads(raw["raw"]["text"])[0]["lesson_content"]
+        with patch("coach_foundation.uat_teacher_drafts.load_recovered_lesson",
+                   wraps=load_recovered_lesson) as read:
+            draft = draft_grammar_csv(self.grant, self.request, "10", enabled=True,
+                                      verify_course_lesson=verify)
+            read.assert_called_once_with(Subject.GRAMMAR, "10")
+        self.assertEqual((draft.subject, draft.lesson_id, draft.question_count),
+                         (Subject.GRAMMAR, "10", 7))
+        self.assertEqual(draft.source_question_ids, tuple(str(row["question_id"]) for row in source))
+        self.assertIs(draft.upload_allowed, False)
+        self.assertIn("INCOMPLETE DRAFT", draft.review_status)
+        reader = csv.DictReader(io.StringIO(draft.csv_text, newline=""), strict=True)
+        self.assertEqual(tuple(reader.fieldnames), (
+            "course_name", "lesson_code", "lesson_name", "sort_order", "question_type",
+            "question_text", "option_a", "option_b", "option_c", "option_d",
+            "correct_option", "explanation", "difficulty", "skill_tag", "source_ref",
+        ))
+        actual = list(reader)
+        self.assertEqual(len(actual), len(source))
+        self.assertEqual(draft.unresolved_columns,
+                         ("course_name", "lesson_code", "lesson_name", "sort_order", "source_ref"))
+        for row, original in zip(actual, source, strict=True):
+            self.assertTrue(all(row[field] == "" for field in draft.unresolved_columns))
+            # The inspected importer skips empty lesson_name rows; do not
+            # call it to prove this, since it opens a database connection.
+            self.assertFalse(row["lesson_name"])
+            for field in ("question_type", "question_text", "correct_option", "explanation", "skill_tag"):
+                self.assertEqual(row[field], original[field])
+            self.assertEqual([row["option_" + letter] for letter in "abcd"], original["options"])
+            self.assertEqual(row["difficulty"], str(original["difficulty"]))
+        self.assertEqual([row["difficulty"] for row in actual], ["1", "1", "1", "5", "1", "1", "5"])
+        self.assertNotIn(source[0]["explanation"], repr(draft))
+        self.assertNotIn("question_text", repr(draft))
+
+    def test_missing_role_action_subject_or_verification_denied_before_fixture_read(self):
+        read = "coach_foundation.uat_teacher_drafts.load_recovered_lesson"
+        with patch(read) as loader:
+            for grant, request, lid, enabled, verifier in (
+                (self.grant, self.request, "10", False, verify),
+                (self.grant, self.request, "10", 1, verify),
+                (None, self.request, "10", True, verify),
+                (self.grant, self.request, "10", True, None),
+                (self.grant, self.request, "10", True, lambda *_: 1),
+                (self.grant, self.request, "10", True, lambda *_: False),
+                (self.grant, replace(self.request, teacher_id="student-a"), "10", True, verify),
+                (self.grant, replace(self.request, teacher_id="admin-a"), "10", True, verify),
+                (self.grant, replace(self.request, student_id="student-a"), "10", True, verify),
+                (self.grant, replace(self.request, course_id="other-course"), "10", True, verify),
+                (self.grant, replace(self.request, action=TeacherAction.COURSE_REVIEW), "10", True, verify),
+                (self.grant, self.request, "869", True, verify),
+                (*scope("maths", TeacherAction.LESSON_DRAFT), "4", True, verify),
+            ):
+                with self.subTest(request=request, lesson=lid), self.assertRaises(TeacherAccessDenied):
+                    draft_grammar_csv(grant, request, lid, enabled=enabled, verify_course_lesson=verifier)
+            loader.assert_not_called()
+
+    def test_unknown_lesson_or_tampered_snapshot_denied(self):
+        with self.assertRaises(FixtureError):
+            draft_grammar_csv(self.grant, self.request, "bogus", enabled=True,
+                              verify_course_lesson=lambda *_: True)
+        with patch("pathlib.Path.read_bytes", return_value=b"unapproved"):
+            with self.assertRaisesRegex(FixtureError, "^approved fixture integrity check failed$"):
+                draft_grammar_csv(self.grant, self.request, "10", enabled=True,
+                                  verify_course_lesson=verify)
+
+    def test_parser_refuses_unverified_grammar_difficulty(self):
+        path = Path(__file__).resolve().parents[1] / "fixtures/uat/recovered/grammar.json"
+        for value in (None, True, "5", 0, -1):
+            outer = json.loads(path.read_text(encoding="utf-8"))
+            inner = json.loads(outer["raw"]["text"])
+            inner[0]["lesson_content"][0]["difficulty"] = value
+            outer["raw"]["text"] = json.dumps(inner)
+            with self.subTest(value=value), self.assertRaises(FixtureError):
+                parse_recovered_lesson(Subject.GRAMMAR, "10", json.dumps(outer))
+
+    def test_missing_difficulty_or_formula_prefix_or_collision_blocks_entire_draft(self):
+        lesson = load_recovered_lesson(Subject.GRAMMAR, "10")
+        first, second = lesson.items[:2]
+        bad = (
+            replace(first, grammar_difficulty=None),
+            replace(first, grammar_difficulty=True),
+            replace(first, explanation="=1+1"),
+            replace(first, source_text="  " + first.source_text),
+            replace(first, answer="unverified answer"),
+            replace(first, source_text=second.source_text.upper()),
+        )
+        for item in bad:
+            with self.subTest(item=item.question_id), patch(
+                "coach_foundation.uat_teacher_drafts.load_recovered_lesson",
+                return_value=replace(lesson, items=(item, *lesson.items[1:])),
+            ), self.assertRaises(FixtureError):
+                draft_grammar_csv(self.grant, self.request, "10", enabled=True,
+                                  verify_course_lesson=verify)
 
 
 if __name__ == "__main__":

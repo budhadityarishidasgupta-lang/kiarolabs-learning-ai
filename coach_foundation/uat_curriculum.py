@@ -50,6 +50,8 @@ class CurriculumItem:
     hint: str | None = field(repr=False)
     explanation: str | None = field(repr=False)
     example: str | None = field(repr=False)
+    # The recovered Grammar records carry an actual numeric difficulty.
+    grammar_difficulty: int | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -135,6 +137,8 @@ def _item(subject: Subject, row: object) -> CurriculumItem:
             raise FixtureError("unsupported grammar item type")
         question_id = _numeric_id(row["question_id"])
         stem, hint = _text(row["question_text"]), None
+        if type(row["difficulty"]) is not int or row["difficulty"] <= 0:
+            raise FixtureError("invalid recovered grammar difficulty")
     if len(options) != 4:
         raise FixtureError("exactly four choices required")
     choices = tuple(_text(choice) for choice in options)
@@ -144,7 +148,8 @@ def _item(subject: Subject, row: object) -> CurriculumItem:
     if not isinstance(key, str) or key not in ("A", "B", "C", "D"):
         raise FixtureError("invalid option answer key")
     return CurriculumItem(question_id, stem, choices, choices["ABCD".index(key)],
-                          hint, _text(row["explanation"]), None)
+                          hint, _text(row["explanation"]), None,
+                          row["difficulty"] if subject is Subject.GRAMMAR else None)
 
 
 def parse_recovered_lesson(subject: Subject, lesson_id: str, text: str) -> CurriculumLesson:

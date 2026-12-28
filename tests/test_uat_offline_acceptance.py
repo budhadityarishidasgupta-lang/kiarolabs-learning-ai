@@ -1,5 +1,8 @@
 """Integration/report tests. No real identities, provider, or production endpoints."""
+import csv
+import io
 import json
+from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
 import subprocess
@@ -17,7 +20,7 @@ PRINT_AVAILABLE = bool(find_spec("reportlab") and find_spec("pypdf"))
 COUNTS = {
     "approved_inventory": 28, "student_pregrade": 56, "student_outage": 16,
     "student_denials": 12, "teacher_review": 4, "maths_exam_draft": 10,
-    "maths_print": 3, "teacher_denials": 33,
+    "maths_print": 3, "teacher_denials": 33, "grammar_csv_preview": 7,
 }
 
 
@@ -76,6 +79,28 @@ class OfflineAcceptanceTests(unittest.TestCase):
             self.assert_no_live_claim(report)
             self.assertEqual(report["offline_status"], "FAIL")
             check = next(c for c in report["checks"] if c["name"] == "maths_print")
+            self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
+
+    def test_csv_wrong_key_or_guessed_mapping_is_not_a_pass(self):
+        from coach_foundation.uat_teacher_drafts import draft_grammar_csv
+        def corrupt(field, value):
+            def callback(*args, **kwargs):
+                draft = draft_grammar_csv(*args, **kwargs)
+                reader = csv.DictReader(io.StringIO(draft.csv_text), strict=True)
+                rows = list(reader)
+                rows[0][field] = value
+                out = io.StringIO(newline="")
+                writer = csv.DictWriter(out, fieldnames=reader.fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+                return replace(draft, csv_text=out.getvalue())
+            return callback
+        for field, value in (("correct_option", "D"), ("lesson_name", "unverified")):
+            with self.subTest(field=field), patch(MODULE + ".draft_grammar_csv", side_effect=corrupt(field, value)):
+                report = run_offline_acceptance()
+            self.assert_no_live_claim(report)
+            self.assertEqual(report["offline_status"], "FAIL")
+            check = next(c for c in report["checks"] if c["name"] == "grammar_csv_preview")
             self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
 
     def test_missing_optional_renderer_reports_blocked_not_pass(self):

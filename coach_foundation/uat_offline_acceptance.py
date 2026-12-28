@@ -8,7 +8,8 @@ Synthetic decisions and fixed callbacks exercise boundaries, not identity,
 entitlements, AI quality, or independent approval. Never deploy this harness.
 """
 from dataclasses import asdict, dataclass, replace
-from io import BytesIO
+from io import BytesIO, StringIO
+import csv
 import json
 import os
 import sys
@@ -24,7 +25,7 @@ from coach_foundation.uat_exam_print import (
 )
 from coach_foundation.uat_student_context import StudentContextDenied
 from coach_foundation.uat_student_reply import request_student_reply
-from coach_foundation.uat_teacher_drafts import draft_fraction_exam, review_course_snapshot
+from coach_foundation.uat_teacher_drafts import draft_fraction_exam, draft_grammar_csv, review_course_snapshot
 
 # Exact existing approved snapshot inventory; no new course or learner schema.
 _INVENTORY = (
@@ -41,7 +42,7 @@ _LIVE_BLOCKERS = (
     ("live_ai_quality_and_outage", "Fixed offline callbacks only; no live provider or independent semantic safety review."),
     ("authoritative_grading", "Post-grade MISTAKE requires verified grade source."),
     ("nvr_and_comprehension", "No approved recovered visual/stem/option evidence."),
-    ("teacher_progress_and_csv", "Authorized course, grade/progress and real importer contracts unavailable."),
+    ("teacher_progress_and_csv", "Authorized course, grade/progress and complete importer-safe mapping/dry-run unavailable."),
     ("admin_review_and_ui", "Actual authenticated admin review and isolated UI integration unavailable."),
     ("independent_live_acceptance", "Independent final security, teacher and live UAT sign-off pending."),
 )
@@ -187,6 +188,36 @@ def _maths_draft(lessons) -> int:
     return len(ids)
 
 
+def _grammar_csv_preview(lessons) -> int:
+    lesson = next(x for x in lessons if x.subject is Subject.GRAMMAR)
+    grant, req, verify = _teacher_scope(lesson, TeacherAction.LESSON_DRAFT)
+    draft = draft_grammar_csv(grant, req, lesson.lesson_id,
+                              enabled=True, verify_course_lesson=verify)
+    _require(draft.subject is Subject.GRAMMAR and draft.lesson_id == lesson.lesson_id
+             and draft.question_count == len(lesson.items) and draft.upload_allowed is False)
+    _require(draft.source_question_ids == tuple(item.question_id for item in lesson.items))
+    reader = csv.DictReader(StringIO(draft.csv_text, newline=""), strict=True)
+    # Independent reference header and explicit blocked mapping columns.
+    _require(tuple(reader.fieldnames) == (
+        "course_name", "lesson_code", "lesson_name", "sort_order", "question_type",
+        "question_text", "option_a", "option_b", "option_c", "option_d",
+        "correct_option", "explanation", "difficulty", "skill_tag", "source_ref",
+    ))
+    unresolved = ("course_name", "lesson_code", "lesson_name", "sort_order", "source_ref")
+    _require(draft.unresolved_columns == unresolved)
+    rows = list(reader)
+    _require(len(rows) == len(lesson.items))
+    for row, item in zip(rows, lesson.items, strict=True):
+        _require(all(row[field] == "" for field in unresolved))
+        _require(row["question_text"] == item.source_text and row["explanation"] == item.explanation
+                 and row["difficulty"] == str(item.grammar_difficulty)
+                 and row["question_type"] == "mcq" and row["skill_tag"] == "grammar")
+        _require(tuple(row["option_" + letter] for letter in "abcd") == item.options)
+        _require(row["correct_option"] in ("A", "B", "C", "D"))
+        _require(row["option_" + row["correct_option"].lower()] == item.answer)
+    return len(rows)
+
+
 def _maths_print(lessons) -> int:
     try:
         from pypdf import PdfReader
@@ -316,6 +347,7 @@ def run_offline_acceptance() -> dict:
             ("student_denials", _student_denials, 12, "Denied before read/provider/reviewer; synthetic decisions only."),
             ("teacher_review", _teacher_review, 4, "Four scoped read-only course snapshots."),
             ("maths_exam_draft", _maths_draft, 10, "Authorized draft with separate key."),
+            ("grammar_csv_preview", _grammar_csv_preview, 7, "Exact Grammar template round trip; incomplete mapping, upload disallowed; importer acceptance pending."),
             ("maths_print", _maths_print, 3, "Exact approved question/choice text and independently recalculated key in separate A4 PDFs; visual QC remains separate."),
             ("teacher_denials", _teacher_denials, 33, "Denied before fixture read/render; synthetic scope probes only."),
         ):

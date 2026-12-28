@@ -8,6 +8,8 @@ A TeacherRequest or VerifiedTeacherGrant supplied by a caller is not proof.
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from fractions import Fraction
+import csv
+import io
 import re
 import unicodedata
 
@@ -180,4 +182,96 @@ def draft_fraction_exam(
         question_count=len(selected), student_paper="\n".join(paper),
         teacher_answer_key="\n".join(key),
         coverage="Addition of fractions with the same denominator",
+    )
+
+
+# Exact existing GrammarSprint Admin download/upload header, verified at
+# growth-leap-studio 645f4fe0c9ab3fddc489dcb1459f3fca15983d81
+# src/pages/AdminGrammarUpload.tsx. The backend source at membership-service
+# 215117e78a219262aeb3d1e2abb1ed691b224a0e app/repositories/grammar_repository.py
+# import_grammar_csv_rows / _ensure_question consumes these fields. This is
+# a draft output representation, not a database schema or a second importer.
+_GRAMMAR_CSV_COLUMNS = (
+    "course_name", "lesson_code", "lesson_name", "sort_order", "question_type",
+    "question_text", "option_a", "option_b", "option_c", "option_d",
+    "correct_option", "explanation", "difficulty", "skill_tag", "source_ref",
+)
+_GRAMMAR_UNRESOLVED = (
+    "course_name", "lesson_code", "lesson_name", "sort_order", "source_ref",
+)
+
+
+@dataclass(frozen=True)
+class GrammarCsvDraft:
+    """Teacher-only offline draft; never an uploadable or published artifact."""
+    subject: Subject
+    lesson_id: str
+    question_count: int
+    source_question_ids: tuple[str, ...] = field(repr=False)
+    csv_text: str = field(repr=False)
+    unresolved_columns: tuple[str, ...] = _GRAMMAR_UNRESOLVED
+    upload_allowed: bool = field(default=False, init=False)
+    review_status: str = "INCOMPLETE DRAFT - trusted metadata and independent importer review required"
+
+
+def _grammar_csv_cell(value: object) -> str:
+    # Preserve the approved source exactly. The reference importer strips
+    # outer whitespace; don't silently change a source row to accommodate it.
+    # Refuse spreadsheet-formula prefixes rather than altering the lesson.
+    if (type(value) is not str or not value or value != value.strip()
+            or value.startswith(("=", "+", "-", "@"))
+            or any(unicodedata.category(char).startswith("C") and char != "\n"
+                   for char in value)):
+        raise FixtureError("grammar CSV content requires independent review")
+    return value
+
+
+def draft_grammar_csv(
+    grant: VerifiedTeacherGrant, request: TeacherRequest, lesson_id: str,
+    *, enabled: bool = False,
+    verify_course_lesson: VerifyCourseLesson | None = None,
+) -> GrammarCsvDraft:
+    """Export a non-importable preview of one authorized recovered Grammar lesson.
+
+    The snapshot does not contain actual course name, lesson code/name,
+    sort order or source_ref. Leave every missing field blank, including
+    lesson_name (the inspected importer skips rows without it). Never
+    substitute a template default or guess a mapping. The inspected importer
+    mutates data and can match question text at course scope, not necessarily
+    lesson scope; no importer invocation or safe-idempotency claim here.
+    """
+    if not isinstance(request, TeacherRequest) or request.subject != Subject.GRAMMAR.value:
+        raise TeacherAccessDenied("only verified grammar CSV draft supported")
+    lesson = _authorized_lesson(
+        grant, request, lesson_id, TeacherAction.LESSON_DRAFT,
+        enabled=enabled, verify_course_lesson=verify_course_lesson,
+    )
+    rows = []
+    stems = set()
+    for item in lesson.items:
+        stem = _grammar_csv_cell(item.source_text)
+        normalized_stem = stem.casefold()
+        if normalized_stem in stems:
+            # Do not silently deduplicate or overwrite even within one lesson.
+            raise FixtureError("grammar CSV question-text collision requires review")
+        stems.add(normalized_stem)
+        if (type(item.grammar_difficulty) is not int or item.grammar_difficulty <= 0
+                or len(item.options) != 4 or len(set(item.options)) != 4
+                or item.answer not in item.options):
+            raise FixtureError("grammar CSV source evidence incomplete")
+        options = tuple(_grammar_csv_cell(option) for option in item.options)
+        explanation = _grammar_csv_cell(item.explanation)
+        key = "ABCD"[options.index(item.answer)]
+        rows.append(("", "", "", "", "mcq", stem, *options, key,
+                     explanation, str(item.grammar_difficulty), "grammar", ""))
+    if not rows:
+        raise FixtureError("grammar CSV requires approved source rows")
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(_GRAMMAR_CSV_COLUMNS)
+    writer.writerows(rows)
+    return GrammarCsvDraft(
+        subject=lesson.subject, lesson_id=lesson.lesson_id, question_count=len(rows),
+        source_question_ids=tuple(item.question_id for item in lesson.items),
+        csv_text=buffer.getvalue(),
     )
