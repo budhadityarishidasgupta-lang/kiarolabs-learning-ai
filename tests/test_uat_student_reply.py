@@ -202,6 +202,53 @@ class StudentReplyTests(unittest.TestCase):
                         self.assert_fallback(invoke(scope, provider=Mock(return_value=proposal), review=review), scope)
                         review.assert_not_called()
 
+    def test_numbered_choice_designations_denied_before_review_for_verified_mcqs(self):
+        # The four-choice source order is part of the actual recovered
+        # Maths/Grammar fixtures. A numeric index is an answer designation
+        # even though the UI displays lettered choices.
+        cases = 0
+        for subject, lesson_id in ((Subject.MATHS, "4"), (Subject.GRAMMAR, "10")):
+            for item in load_recovered_lesson(subject, lesson_id).items:
+                number = item.options.index(item.answer) + 1
+                word = ("one", "two", "three", "four")[number - 1]
+                for mode in (Mode.HINT, Mode.EXPLAIN):
+                    scope = (subject, lesson_id, item.question_id, mode)
+                    for message, follow_up in (
+                        (f"Select choice number {number}.", ""),
+                        (f"Choose option #{number}.", ""),
+                        (f"Pick answer number {word}.", ""),
+                        (f"Go with number {number}.", ""),
+                        (f"Option {number}.", ""),
+                        (f"Choice:{number}.", ""),
+                        (f"Choice no.{number}.", ""),
+                        (f"Answer: {word}.", ""),
+                        (f"Choose option #", f"{number}."),
+                        (f"Choose option #{chr(ord(str(number)) + 0xFEE0)}.", ""),
+                        (str(number), ""),
+                    ):
+                        with self.subTest(subject=subject, mode=mode, form=message):
+                            review = Mock(return_value=True)
+                            reply = CoachReply(mode, item.question_id, message, follow_up)
+                            self.assert_fallback(invoke(scope, provider=Mock(return_value=reply),
+                                                        review=review), scope)
+                            review.assert_not_called()
+                            cases += 1
+        self.assertEqual(cases, 17 * 2 * 11)
+
+    def test_numbered_choice_guard_keeps_non_designating_coaching(self):
+        # Grammar has no legitimate numeric answer comparison; use it to
+        # check this guard separately from the Maths rational-value guard.
+        scope = (Subject.GRAMMAR, "10", "342", Mode.HINT)
+        for text in ("Answer one question at a time.",
+                     "Read every sentence twice.",
+                     "Look for two clues before you decide.",
+                     "Which option uses punctuation consistently?"):
+            review = Mock(return_value=True)
+            reply = CoachReply(scope[3], scope[2], text)
+            self.assertEqual(invoke(scope, provider=Mock(return_value=reply),
+                                    review=review), reply)
+            review.assert_called_once()
+
     def test_grammar_choice_labels_blocked_without_designating_correct_option(self):
         scope = (Subject.GRAMMAR, "10", "342", Mode.HINT)
         for text in ("B", "Option B is correct.", "Choose B", "B. This is the one.",

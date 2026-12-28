@@ -29,6 +29,21 @@ _CHOICE_SELECTION = re.compile(
 )
 
 
+# The verified Maths/Grammar choices are stored in a fixed four-option
+# order. Numbered references to that order can reveal the same answer as A-D.
+# Only match explicit choice labels/selection syntax, not ordinary discussion
+# of quantities (e.g. "answer one question at a time").
+_CHOICE_INDEX = r"(?:[1-4]|one|two|three|four)\b"
+_INDEX_LABEL = r"(?:number(?:ed)?\s+|no\.?\s*|#\s*)"
+_NUMBERED_CHOICE = re.compile(
+    r"\b(?:option|choice|answer)\s*(?:is\s+|the\s+|[:=-]\s*)*" + _INDEX_LABEL + _CHOICE_INDEX
+    + r"|\b(?:pick|choose|select|go\s+with)\s+(?:the\s+)?" + _INDEX_LABEL + _CHOICE_INDEX
+    + r"|\b(?:option|choice)(?:\s*[:=-]\s*|\s+)" + _CHOICE_INDEX
+    + r"|\banswer\s*(?:is\s+|[:=-]\s*)" + _CHOICE_INDEX,
+    re.IGNORECASE,
+)
+
+
 # Restrict the *student-facing* text, not the structured internal envelope.
 # These field names and provenance markers are from the existing recovered
 # snapshot and CoachContext/CoachReply contracts; the fraction identifier
@@ -121,7 +136,9 @@ def _leaks_answer(subject: Subject, item: CurriculumItem, reply: CoachReply) -> 
         # omitted from the provider context (Maths). Block explicit choice
         # designations for every approved MCQ, not just Grammar.
         normalized = _normalized(combined)
-        if re.fullmatch(r"[a-d][.)]?", normalized.strip()) or _CHOICE_SELECTION.search(normalized):
+        if (re.fullmatch(r"[a-d1-4][.)]?", normalized.strip())
+                or _CHOICE_SELECTION.search(normalized)
+                or _NUMBERED_CHOICE.search(normalized)):
             return True
         # A leading choice letter or an explicit answer label is unsafe even
         # when followed by extra text. Unmarked choices stay in the context.
