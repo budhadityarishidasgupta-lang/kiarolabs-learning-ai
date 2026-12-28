@@ -45,6 +45,39 @@ class OfflineAcceptanceTests(unittest.TestCase):
             self.assertEqual(checks[name]["status"], expected)
             self.assertEqual(checks[name]["completed_cases"], count if expected == "PASS" else 0)
 
+    def test_incomplete_or_invalid_case_count_is_not_a_pass(self):
+        for count in (0, 55, 57, -1, True, 56.0, None):
+            with self.subTest(count=count), patch(MODULE + "._student_pregrade", return_value=count):
+                report = run_offline_acceptance()
+                self.assert_no_live_claim(report)
+                self.assertEqual(report["offline_status"], "FAIL")
+                check = next(c for c in report["checks"] if c["name"] == "student_pregrade")
+                self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
+
+    @unittest.skipUnless(PRINT_AVAILABLE, "Existing optional PDF tooling required")
+    def test_wrong_rendered_answer_or_student_option_is_not_a_print_pass(self):
+        import coach_foundation.uat_exam_print as renderer
+        original_key = renderer._render_key
+        original_paper = renderer._render_paper
+
+        def wrong_key(canvas, width, height, rows, lesson_id, source):
+            letter, answer, source_id = rows[0]
+            bad = ("B" if letter == "A" else "A", answer, source_id)
+            original_key(canvas, width, height, (bad, *rows[1:]), lesson_id, source)
+
+        def wrong_paper(canvas, width, height, rows):
+            stem, options = rows[0]
+            bad = (stem, (options[1], options[0], *options[2:]))
+            original_paper(canvas, width, height, (bad, *rows[1:]))
+
+        for callback, corruption in (("_render_key", wrong_key), ("_render_paper", wrong_paper)):
+            with self.subTest(callback=callback), patch.object(renderer, callback, side_effect=corruption):
+                report = run_offline_acceptance()
+            self.assert_no_live_claim(report)
+            self.assertEqual(report["offline_status"], "FAIL")
+            check = next(c for c in report["checks"] if c["name"] == "maths_print")
+            self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
+
     def test_missing_optional_renderer_reports_blocked_not_pass(self):
         with patch(MODULE + "._maths_print", side_effect=PrintProofUnavailable("private path")):
             report = run_offline_acceptance()

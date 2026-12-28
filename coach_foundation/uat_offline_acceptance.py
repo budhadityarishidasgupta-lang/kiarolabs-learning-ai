@@ -203,10 +203,51 @@ def _maths_print(lessons) -> int:
     _require(paper != key)
     paper_pdf, key_pdf = PdfReader(BytesIO(paper)), PdfReader(BytesIO(key))
     _require(len(paper_pdf.pages) == 2 and len(key_pdf.pages) == 1)
-    paper_text = "\n".join(page.extract_text() for page in paper_pdf.pages)
-    key_text = key_pdf.pages[0].extract_text()
-    _require("ANSWER KEY" not in paper_text and "FRAC_Q" not in paper_text)
-    _require("DRAFT TEACHER ANSWER KEY" in key_text and all(qid in key_text for qid in ids))
+    # Verify actual rendered content, not merely page counts or the presence
+    # of source IDs. This independent integer-arithmetic check does not use
+    # the draft/renderer key recalculation. Layout/visual QC remains separate.
+    for pdf in (paper_pdf, key_pdf):
+        _require(not pdf.is_encrypted and not pdf.attachments)
+        for page in pdf.pages:
+            _require(abs(float(page.mediabox.width) - 595.28) < 0.1
+                     and abs(float(page.mediabox.height) - 841.89) < 0.1
+                     and page.get("/Annots") is None)
+
+    def lines(page):
+        return [" ".join(line.split()) for line in page.extract_text().splitlines() if line.strip()]
+
+    footer = "KiaroLabs | Offline UAT draft - review before use"
+    for page_number, page in enumerate(paper_pdf.pages, 1):
+        expected = ["Maths - fractions", "DRAFT STUDENT PAPER", "Choose one answer for each question."]
+        start = (page_number - 1) * 5
+        for number, item in enumerate(lesson.items[start:start + 5], start + 1):
+            expected.append(f"{number}. {item.source_text}")
+            expected.extend(f"{letter}. {option}" for letter, option in zip("ABCD", item.options, strict=True))
+        expected.extend((footer, f"Page {page_number} of 2"))
+        _require(lines(page) == expected)
+
+    expected_key = ["Maths - fractions", "DRAFT TEACHER ANSWER KEY",
+                    "Teacher review only. Keep separate from the student paper.",
+                    f"Lesson {lesson.lesson_id} | {lesson.source}",
+                    "Coverage: addition of fractions with the same denominator",
+                    "Difficulty not independently assessed.",
+                    "Question", "Correct option", "Source question"]
+    for number, item in enumerate(lesson.items, 1):
+        left, right = item.source_text.removesuffix(" = ?").split(" + ")
+        a, b = map(int, left.split("/"))
+        c, d = map(int, right.split("/"))
+        _require(b == d and b > 0)
+        matches = []
+        for i, option in enumerate(item.options):
+            n, m = map(int, option.split("/"))
+            _require(m > 0)
+            if n * b == (a + c) * m:
+                matches.append(i)
+        _require(len(matches) == 1 and item.options[matches[0]] == item.answer)
+        i = matches[0]
+        expected_key.extend((str(number), f"{'ABCD'[i]}. {item.options[i]}", item.question_id))
+    expected_key.extend((footer, "Page 1 of 1"))
+    _require(lines(key_pdf.pages[0]) == expected_key)
     return len(paper_pdf.pages) + len(key_pdf.pages)
 
 
@@ -247,9 +288,12 @@ def _teacher_denials(lessons) -> int:
     return cases
 
 
-def _run_check(name, action, lessons, evidence):
+def _run_check(name, action, lessons, expected_count, evidence):
     try:
         count = action(lessons)
+        # A check that silently returns early or reports a malformed count is
+        # not a pass, even if it raised no exception.
+        _require(type(count) is int and count == expected_count and count > 0)
     except PrintProofUnavailable:
         return Check(name, "BLOCKED", 0, "Optional local print proof/verification tool unavailable.")
     except Exception:
@@ -266,16 +310,16 @@ def run_offline_acceptance() -> dict:
         checks = [Check("approved_inventory", "FAIL", 0, "Approved fixture inventory unavailable or mismatched.")]
     else:
         checks = [Check("approved_inventory", "PASS", sum(len(x.items) for x in lessons), "Four existing approved snapshots.")]
-        for name, test, evidence in (
-            ("student_pregrade", _student_pregrade, "Exact HINT/EXPLAIN scope; fixed provider and structural review test doubles."),
-            ("student_outage", _student_outage, "Absent/throwing provider test doubles; neutral fallback."),
-            ("student_denials", _student_denials, "Denied before read/provider/reviewer; synthetic decisions only."),
-            ("teacher_review", _teacher_review, "Four scoped read-only course snapshots."),
-            ("maths_exam_draft", _maths_draft, "Authorized draft with separate key."),
-            ("maths_print", _maths_print, "Separate in-memory A4 paper/key pages; prior visual inspection remains separate."),
-            ("teacher_denials", _teacher_denials, "Denied before fixture read/render; synthetic scope probes only."),
+        for name, test, expected_count, evidence in (
+            ("student_pregrade", _student_pregrade, 56, "Exact HINT/EXPLAIN scope; fixed provider and structural review test doubles."),
+            ("student_outage", _student_outage, 16, "Absent/throwing provider test doubles; neutral fallback."),
+            ("student_denials", _student_denials, 12, "Denied before read/provider/reviewer; synthetic decisions only."),
+            ("teacher_review", _teacher_review, 4, "Four scoped read-only course snapshots."),
+            ("maths_exam_draft", _maths_draft, 10, "Authorized draft with separate key."),
+            ("maths_print", _maths_print, 3, "Exact approved question/choice text and independently recalculated key in separate A4 PDFs; visual QC remains separate."),
+            ("teacher_denials", _teacher_denials, 33, "Denied before fixture read/render; synthetic scope probes only."),
         ):
-            checks.append(_run_check(name, test, lessons, evidence))
+            checks.append(_run_check(name, test, lessons, expected_count, evidence))
     status = _status(checks)
     return {
         "scope": "OFFLINE_ONLY",
