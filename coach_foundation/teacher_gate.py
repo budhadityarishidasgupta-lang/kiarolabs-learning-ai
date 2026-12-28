@@ -20,7 +20,12 @@ class TeacherAction(str, Enum):
 
 @dataclass(frozen=True)
 class VerifiedTeacherGrant:
-    """Synthetic stand-in for an authorisation decision made by a trusted server."""
+    """Synthetic stand-in for an authorisation decision made by a trusted server.
+
+    For a student-bound request, the issuer must have verified the exact
+    course/student pair and issue a grant narrowed to that pair. Independent
+    sets alone cannot establish a relationship between courses and students.
+    """
     teacher_id: str
     subject: str
     course_ids: frozenset[str]
@@ -82,5 +87,13 @@ def require_teacher_scope(grant: VerifiedTeacherGrant, request: TeacherRequest) 
         raise TeacherAccessDenied("action not authorised")
     if request.action == TeacherAction.PROGRESS_READ and not request.student_id:
         raise TeacherAccessDenied("student required for progress read")
-    if request.student_id is not None and (not _identifier(request.student_id) or request.student_id not in grant.student_ids):
-        raise TeacherAccessDenied("student not authorised")
+    if request.student_id is not None:
+        if not _identifier(request.student_id) or request.student_id not in grant.student_ids:
+            raise TeacherAccessDenied("student not authorised")
+        # Independent sets are not an entitlement relation. Accepting their
+        # Cartesian product could expose another course's student progress.
+        # Until the actual relationship contract is verified, require the
+        # trusted issuer to narrow a student-bound grant to this exact pair.
+        # Course-level requests without a student retain their existing scope.
+        if len(grant.course_ids) != 1 or len(grant.student_ids) != 1:
+            raise TeacherAccessDenied("exact course/student grant required")

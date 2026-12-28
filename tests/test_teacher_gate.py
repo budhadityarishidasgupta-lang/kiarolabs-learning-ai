@@ -62,6 +62,42 @@ class TeacherGateTests(unittest.TestCase):
             require_teacher_scope(grant(course_ids=frozenset()), req())
 
 
+    def test_student_bound_grant_cannot_authorize_cartesian_product(self):
+        for courses, students in (
+            ({"course-a", "course-b"}, {"student-a", "student-b"}),
+            ({"course-a", "course-b"}, {"student-a"}),
+            ({"course-a"}, {"student-a", "student-b"}),
+        ):
+            broad = grant(course_ids=frozenset(courses), student_ids=frozenset(students))
+            for course in courses:
+                for student in students:
+                    with self.subTest(course=course, student=student, courses=courses, students=students):
+                        with self.assertRaisesRegex(TeacherAccessDenied, "^exact course/student grant required$"):
+                            require_teacher_scope(broad, req(course_id=course, student_id=student))
+
+    def test_exact_independently_verified_pairs_preserve_student_access(self):
+        # Synthetic issuer decisions for two distinct pairs, not proof of
+        # actual course membership or an identity system.
+        for course, student, other in (
+            ("course-a", "student-a", "student-b"),
+            ("course-b", "student-b", "student-a"),
+        ):
+            narrow = grant(course_ids=frozenset({course}), student_ids=frozenset({student}))
+            self.assertIsNone(require_teacher_scope(narrow, req(course_id=course, student_id=student)))
+            with self.assertRaises(TeacherAccessDenied):
+                require_teacher_scope(narrow, req(course_id=course, student_id=other))
+
+    def test_course_only_scope_remains_unchanged_but_student_bound_draft_is_narrow(self):
+        broad = grant(course_ids=frozenset({"course-a", "course-b"}),
+                      student_ids=frozenset({"student-a", "student-b"}))
+        for course in broad.course_ids:
+            self.assertIsNone(require_teacher_scope(
+                broad, req(course_id=course, action=TeacherAction.LESSON_DRAFT, student_id=None)
+            ))
+        with self.assertRaisesRegex(TeacherAccessDenied, "^exact course/student grant required$"):
+            require_teacher_scope(broad, req(action=TeacherAction.LESSON_DRAFT))
+        self.assertIsNone(require_teacher_scope(grant(), req(action=TeacherAction.LESSON_DRAFT)))
+
     def test_string_scopes_do_not_authorize_substrings(self):
         for malformed in (
             grant(course_ids="prefix-course-a-suffix"),
