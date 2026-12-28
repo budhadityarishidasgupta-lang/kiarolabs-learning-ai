@@ -42,7 +42,7 @@ class AuthorizedStudentContextTests(unittest.TestCase):
         with patch("coach_foundation.uat_student_context.load_recovered_lesson", side_effect=read):
             context = build_authorized_student_context(*SCOPE, authorize=verify, enabled=True)
             self.assertEqual((context.subject, context.lesson_id, context.question_id, context.mode), SCOPE)
-            self.assertEqual(events, [("verify", SCOPE), ("read", SCOPE[:2])])
+            self.assertEqual(events, [("verify", SCOPE), ("read", SCOPE[:2]), ("verify", SCOPE)])
             for denied in (
                 (Subject.MATHS, "4", "FRAC_Q01", Mode.HINT),
                 (Subject.SPELLING, "869", "933", Mode.HINT),
@@ -52,6 +52,25 @@ class AuthorizedStudentContextTests(unittest.TestCase):
                 with self.assertRaises(StudentContextDenied):
                     build_authorized_student_context(*denied, authorize=verify, enabled=True)
             self.assertEqual(sum(event[0] == "read" for event in events), 1)
+
+    def test_current_scope_required_at_direct_context_delivery(self):
+        for subject, lesson_id in (
+            (Subject.SPELLING, "869"), (Subject.SYNONYMS, "1"),
+            (Subject.MATHS, "4"), (Subject.GRAMMAR, "10"),
+        ):
+            lesson = load_recovered_lesson(subject, lesson_id)
+            for mode in (Mode.HINT, Mode.EXPLAIN):
+                scope = (subject, lesson_id, lesson.items[0].question_id, mode)
+                for denied in (False, None, 1, RuntimeError("private verifier error")):
+                    auth = Mock(side_effect=[True, denied])
+                    with self.subTest(scope=scope, denied=denied), patch(
+                        "coach_foundation.uat_student_context.load_recovered_lesson",
+                        wraps=load_recovered_lesson,
+                    ) as read, self.assertRaises(StudentContextDenied) as err:
+                        build_authorized_student_context(*scope, authorize=auth, enabled=True)
+                    self.assertNotIn("private verifier error", str(err.exception))
+                    self.assertEqual(auth.call_args_list, [unittest.mock.call(*scope)] * 2)
+                    read.assert_called_once_with(*scope[:2])
 
     def test_unsupported_and_ungraded_requests_fail_closed(self):
         verify = Mock(return_value=True)

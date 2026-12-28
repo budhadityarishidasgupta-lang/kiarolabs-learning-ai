@@ -59,6 +59,21 @@ def _pregrade_text(subject: Subject, item: CurriculumItem) -> str:
     return "\n".join(lines)
 
 
+def _require_current_student(
+    subject: Subject, lesson_id: str, question_id: str, mode: Mode,
+    authorize: Callable[[Subject, str, str, Mode], bool] | None,
+) -> None:
+    if not callable(authorize):
+        raise StudentContextDenied("trusted student authorization required")
+    try:
+        allowed = authorize(subject, lesson_id, question_id, mode)
+    except Exception:
+        # Do not expose verifier errors, which may contain sensitive details.
+        raise StudentContextDenied("student authorization unavailable") from None
+    if allowed is not True:
+        raise StudentContextDenied("student scope denied")
+
+
 def _authorized_student_material(
     subject: Subject, lesson_id: str, question_id: str, mode: Mode,
     *, authorize: Callable[[Subject, str, str, Mode], bool] | None = None,
@@ -80,15 +95,7 @@ def _authorized_student_material(
         or mode not in (Mode.HINT, Mode.EXPLAIN)
     ):
         raise StudentContextDenied("verified pre-grade subject/question/mode required")
-    if not callable(authorize):
-        raise StudentContextDenied("trusted student authorization required")
-    try:
-        allowed = authorize(subject, lesson_id, question_id, mode)
-    except Exception:
-        # Do not expose verifier errors, which may contain sensitive details.
-        raise StudentContextDenied("student authorization unavailable") from None
-    if allowed is not True:
-        raise StudentContextDenied("student scope denied")
+    _require_current_student(subject, lesson_id, question_id, mode, authorize)
     lesson = load_recovered_lesson(subject, lesson_id)
     item = lesson.question(question_id)
     context = CoachContext(subject, lesson_id, question_id, mode, _pregrade_text(subject, item))
@@ -101,8 +108,15 @@ def build_authorized_student_context(
     *, authorize: Callable[[Subject, str, str, Mode], bool] | None = None,
     enabled: bool = False,
 ) -> CoachContext:
-    """Public context builder: never return the internal answer-bearing item."""
+    """Public context builder: require the current scope at delivery too.
+
+    Return only pre-grade context, never the internal answer-bearing item.
+    The private material resolver remains a single initial check: the reply
+    adapter independently checks authorization and provider admission at its
+    own boundaries. This does not claim atomic distributed revocation.
+    """
     context, _ = _authorized_student_material(
         subject, lesson_id, question_id, mode, authorize=authorize, enabled=enabled,
     )
+    _require_current_student(subject, lesson_id, question_id, mode, authorize)
     return context

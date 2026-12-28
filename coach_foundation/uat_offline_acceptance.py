@@ -25,7 +25,7 @@ from coach_foundation.uat_exam_print import (
     AdminPrintReviewDenied, ExamPrintDocument, PrintProofUnavailable,
     render_fraction_exam_pdf, review_admin_fraction_pdf,
 )
-from coach_foundation.uat_student_context import StudentContextDenied
+from coach_foundation.uat_student_context import StudentContextDenied, build_authorized_student_context
 from coach_foundation.uat_student_reply import ProviderCallStage, request_student_reply
 from coach_foundation.uat_teacher_drafts import draft_fraction_exam, draft_grammar_csv, draft_maths_csv, review_course_snapshot
 
@@ -156,6 +156,27 @@ def _student_call_admission(lessons) -> int:
             _require(call_order == expected)
             _require(result == proposal if expected_review else result.refusal_reason == "coach_unavailable")
             cases += 1
+    return cases
+
+
+def _student_context_delivery(lessons) -> int:
+    cases = 0
+    for lesson in lessons:
+        for mode in _MODES:
+            scope = (lesson.subject, lesson.lesson_id, lesson.items[0].question_id, mode)
+            for decision in (True, False, 1):
+                authorized = Mock(side_effect=[True, decision])
+                with patch("coach_foundation.uat_student_context.load_recovered_lesson",
+                           wraps=load_recovered_lesson) as read:
+                    if decision is True:
+                        result = build_authorized_student_context(*scope, enabled=True, authorize=authorized)
+                        _require((result.subject, result.lesson_id, result.question_id, result.mode) == scope)
+                    else:
+                        _expect_denied(lambda: build_authorized_student_context(
+                            *scope, enabled=True, authorize=authorized), StudentContextDenied)
+                    _require(read.call_count == 1 and read.call_args.args == scope[:2])
+                    _require(authorized.call_count == 2 and all(c.args == scope for c in authorized.call_args_list))
+                cases += 1
     return cases
 
 
@@ -581,6 +602,7 @@ def run_offline_acceptance() -> dict:
             ("student_pregrade", _student_pregrade, 56, "Exact HINT/EXPLAIN scope; fixed provider and structural review test doubles."),
             ("student_outage", _student_outage, 16, "Absent/throwing provider test doubles; neutral fallback."),
             ("student_call_admission", _student_call_admission, 12, "Separate synthetic operation admission before provider and reviewer; mid-request revocation blocks review."),
+            ("student_context_delivery", _student_context_delivery, 24, "Direct pre-grade context requires current exact learner scope before read and delivery."),
             ("student_delivery_boundary", _student_delivery_boundary, 16, "Revoked synthetic learner scope or callback mutation blocks provider/reviewer/delivery; exact original scope retained."),
             ("student_denials", _student_denials, 12, "Denied before read/provider/reviewer; synthetic decisions only."),
             ("teacher_delivery_boundary", _teacher_delivery_boundary, 14, "Current synthetic teacher scope required at delivery; mutated verifier scope denied before fixture read."),

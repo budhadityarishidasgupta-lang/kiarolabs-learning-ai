@@ -19,7 +19,7 @@ MODULE = "coach_foundation.uat_offline_acceptance"
 PRINT_AVAILABLE = bool(find_spec("reportlab") and find_spec("pypdf"))
 COUNTS = {
     "approved_inventory": 28, "student_pregrade": 56, "student_outage": 16,
-    "student_denials": 12, "student_call_admission": 12, "student_delivery_boundary": 16, "teacher_review": 4, "teacher_delivery_boundary": 14, "maths_exam_draft": 10,
+    "student_denials": 12, "student_call_admission": 12, "student_delivery_boundary": 16, "student_context_delivery": 24, "teacher_review": 4, "teacher_delivery_boundary": 14, "maths_exam_draft": 10,
     "maths_print": 3, "teacher_denials": 33, "grammar_csv_preview": 7, "maths_csv_preview": 10, "admin_csv_review": 18, "admin_print_review": 18,
 }
 
@@ -205,6 +205,23 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.assert_no_live_claim(report)
         self.assertEqual(report["offline_status"], "FAIL")
         check = next(c for c in report["checks"] if c["name"] == "student_delivery_boundary")
+        self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
+
+    def test_direct_context_delivery_bypass_fails_acceptance(self):
+        from coach_foundation.uat_student_context import build_authorized_student_context
+        def bypass(*args, **kwargs):
+            authorize = kwargs.get("authorize")
+            if authorize is not None:
+                def ignore_denial(*scope):
+                    authorize(*scope)
+                    return True
+                kwargs["authorize"] = ignore_denial
+            return build_authorized_student_context(*args, **kwargs)
+        with patch(MODULE + ".build_authorized_student_context", side_effect=bypass):
+            report = run_offline_acceptance()
+        self.assert_no_live_claim(report)
+        self.assertEqual(report["offline_status"], "FAIL")
+        check = next(c for c in report["checks"] if c["name"] == "student_context_delivery")
         self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
 
     def test_teacher_delivery_bypass_is_not_an_offline_acceptance_pass(self):
