@@ -1,0 +1,403 @@
+--- a/src/lib/auth.ts
++++ b/src/lib/auth.ts
+@@ -1,20 +1,28 @@
+ const PRIMARY_TOKEN_KEY = "access_token";
+ const LEGACY_TOKEN_KEYS = ["kiarolabs_token", "token"] as const;
+ 
++// Invalidate outstanding identity checks whenever the active session changes.
++let sessionRevision = 0;
++export function getSessionRevision(): number { return sessionRevision; }
++
+ export function storeToken(token: string) {
++  sessionRevision++;
+   localStorage.setItem(PRIMARY_TOKEN_KEY, token);
+   LEGACY_TOKEN_KEYS.forEach((key) => localStorage.setItem(key, token));
+ }
+ 
+ export function getToken(): string | null {
+-  return (
+-    localStorage.getItem(PRIMARY_TOKEN_KEY) ??
+-    LEGACY_TOKEN_KEYS.map((key) => localStorage.getItem(key)).find(Boolean) ??
+-    null
+-  );
++  try {
++    return (
++      localStorage.getItem(PRIMARY_TOKEN_KEY) ??
++      LEGACY_TOKEN_KEYS.map((key) => localStorage.getItem(key)).find(Boolean) ??
++      null
++    );
++  } catch { return null; }
+ }
+ 
+ export function logout() {
++  sessionRevision++;
+   localStorage.removeItem(PRIMARY_TOKEN_KEY);
+   LEGACY_TOKEN_KEYS.forEach((key) => localStorage.removeItem(key));
+   try { localStorage.removeItem("kiarolabs_user_email"); } catch {}
+--- a/src/lib/access.ts
++++ b/src/lib/access.ts
+@@ -1,13 +1,89 @@
+-/**
+- * UAT Test User Access Bypass
+- * 
+- * Grants full access to test user (rishi@test.com) without backend changes.
+- * Easy to remove later — just delete this file and its imports.
+- */
++import { getSessionRevision, getToken, logout, storeToken } from "@/lib/auth";
+ 
+-const TEST_USER_EMAIL = "rishi@test.com";
++// UAT: cached email and role are display hints, not authority to grant admin access.
++// A fresh server identity response must be bound to the exact active session.
+ const EMAIL_KEY = "kiarolabs_user_email";
+ const ROLE_KEY = "kiarolabs_user_role";
++type PersonaRole = "student" | "teacher" | "admin";
++type PersonaIdentity = { email: string; role: PersonaRole };
++type IdentityReader = (token: string) => Promise<unknown>;
++type SignIn = (email: string, password: string) => Promise<unknown>;
++
++let verifiedSession: { token: string; revision: number; role: PersonaRole } | null = null;
++let loginPending = false;
++
++function readIdentity(value: unknown): PersonaIdentity {
++  if (!value || typeof value !== "object") throw new Error("Invalid UAT identity");
++  const { email, role } = value as Record<string, unknown>;
++  if (typeof email !== "string" || !email || email !== email.trim() ||
++      (role !== "student" && role !== "teacher" && role !== "admin")) {
++    throw new Error("Invalid UAT identity");
++  }
++  return { email, role };
++}
++
++function currentSession(token: string, revision: number): boolean {
++  return !!token && getToken() === token && getSessionRevision() === revision;
++}
++
++function cacheVerifiedIdentity(token: string, identity: PersonaIdentity) {
++  localStorage.setItem(EMAIL_KEY, identity.email);
++  localStorage.setItem(ROLE_KEY, identity.role);
++  verifiedSession = { token, revision: getSessionRevision(), role: identity.role };
++}
++
++// Login is not complete until the isolated API verifies /me for this exact token.
++// Do not persist a bearer token or stale privileged role on a partial login.
++export async function authenticateUatPersona(
++  email: string, password: string, signIn: SignIn, readMe: IdentityReader,
++): Promise<void> {
++  if (loginPending) throw new Error("Sign-in already in progress");
++  loginPending = true;
++  verifiedSession = null;
++  let cleanupRevision = getSessionRevision();
++  try {
++    logout();
++    cleanupRevision = getSessionRevision();
++    const result = await signIn(email, password);
++    const token = (result as { access_token?: unknown } | null)?.access_token;
++    if (typeof token !== "string" || !token || /\s/.test(token) ||
++        getSessionRevision() !== cleanupRevision || getToken() !== null) {
++      throw new Error("Invalid UAT session");
++    }
++    const identity = readIdentity(await readMe(token));
++    if (identity.email.toLowerCase() !== email.trim().toLowerCase() ||
++        getSessionRevision() !== cleanupRevision || getToken() !== null) {
++      throw new Error("Identity/session mismatch");
++    }
++    cleanupRevision = getSessionRevision() + 1;
++    storeToken(token);
++    cacheVerifiedIdentity(token, identity);
++  } catch {
++    // Don't erase a replacement session or restore a session cancelled by logout.
++    if (getSessionRevision() === cleanupRevision) {
++      try { logout(); } catch {}
++    }
++    throw new Error("Unable to verify isolated UAT sign-in");
++  } finally { loginPending = false; }
++}
++
++// UI gate only. The isolated backend must still authorize every privileged request.
++export async function verifyAdminSession(token: string, readMe: IdentityReader): Promise<boolean> {
++  const revision = getSessionRevision();
++  if (!currentSession(token, revision)) return false;
++  try {
++    const identity = readIdentity(await readMe(token));
++    if (!currentSession(token, revision)) return false;
++    cacheVerifiedIdentity(token, identity);
++    return identity.role === "admin";
++  } catch {
++    if (currentSession(token, revision)) {
++      clearUserEmail();
++      clearUserRole();
++    }
++    return false;
++  }
++}
+ 
+ /** Store the user's role from backend (e.g. "admin" | "student") */
+ export function storeUserRole(role: string | null | undefined) {
+@@ -24,12 +100,13 @@
+ 
+ /** Clear stored role on logout */
+ export function clearUserRole() {
++  verifiedSession = null;
+   try { localStorage.removeItem(ROLE_KEY); } catch {}
+ }
+ 
+-/** Check if current user has admin privileges (backend role OR legacy UAT bypass) */
++/** Admin display hint only: never trust cached roles or an email bypass. */
+ export function isAdmin(): boolean {
+-  return getUserRole() === "admin" || isTestUser();
++  return verifiedSession?.role === "admin" && currentSession(verifiedSession.token, verifiedSession.revision);
+ }
+ 
+ /** Store the user's email after login/fetchMe */
+@@ -47,9 +124,9 @@
+   try { localStorage.removeItem(EMAIL_KEY); } catch {}
+ }
+ 
+-/** Check if current user is the UAT test user */
++/** Retain legacy call-site compatibility, but disable the email-based bypass in UAT. */
+ export function isTestUser(): boolean {
+-  return getUserEmail() === TEST_USER_EMAIL;
++  return false;
+ }
+ 
+ /**
+--- a/src/pages/Login.tsx
++++ b/src/pages/Login.tsx
+@@ -8,9 +8,8 @@
+ import { Label } from "@/components/ui/label";
+ import { Card, CardContent } from "@/components/ui/card";
+ import { loginUser, fetchMe } from "@/lib/api";
+-import { storeToken } from "@/lib/auth";
+ import { getPurchaseIntent, clearPurchaseIntent } from "@/lib/purchaseIntent";
+-import { storeUserEmail, storeUserRole } from "@/lib/access";
++import { authenticateUatPersona } from "@/lib/access";
+ 
+ const Login = () => {
+   const navigate = useNavigate();
+@@ -54,12 +53,7 @@
+                     }
+ 
+                     try {
+-                      const data = await loginUser(email, password);
+-                      localStorage.setItem("access_token", data.access_token);
+-                      storeToken(data.access_token);
+-                      const me = await fetchMe(data.access_token);
+-                      storeUserEmail(me.email);
+-                      storeUserRole(me.role ?? null);
++                      await authenticateUatPersona(email, password, loginUser, fetchMe);
+                       const intent = getPurchaseIntent();
+                       if (intent) {
+                         clearPurchaseIntent();
+--- a/src/pages/Admin.tsx
++++ b/src/pages/Admin.tsx
+@@ -28,8 +28,8 @@
+   adminBulkResetUserPasswords,
+   adminBulkSetUserApps,
+ } from "@/lib/api";
+-import { getToken } from "@/lib/auth";
+-import { isAdmin, storeUserEmail, storeUserRole } from "@/lib/access";
++import { getSessionRevision, getToken } from "@/lib/auth";
++import { verifyAdminSession } from "@/lib/access";
+ import { toast } from "sonner";
+ import {
+   Upload, Users, Loader2, Shield, ShieldOff, FileText, CheckCircle,
+@@ -155,45 +155,25 @@
+ const Admin = () => {
+   const navigate = useNavigate();
+   const token = getToken();
+-  const [canAccess, setCanAccess] = useState<boolean | null>(null);
++  const revision = getSessionRevision();
++  const [verified, setVerified] = useState<{ token: string; revision: number } | null>(null);
+ 
+   useEffect(() => {
+     let cancelled = false;
+-
++    setVerified(null);
+     if (!token) {
+-      setCanAccess(false);
+       navigate("/login", { replace: true });
+       return;
+     }
++    verifyAdminSession(token, fetchMe).then((allowed) => {
++      if (cancelled || getToken() !== token || getSessionRevision() !== revision) return;
++      setVerified(allowed ? { token, revision } : null);
++      if (!allowed) navigate("/", { replace: true });
++    });
++    return () => { cancelled = true; };
++  }, [navigate, token, revision]);
+ 
+-    if (isAdmin()) {
+-      setCanAccess(true);
+-      return;
+-    }
+-
+-    fetchMe(token)
+-      .then((data) => {
+-        if (cancelled) return;
+-        storeUserEmail(data.email);
+-        storeUserRole(data.role ?? null);
+-        const allowed = data.role === "admin";
+-        setCanAccess(allowed);
+-        if (!allowed) {
+-          navigate("/", { replace: true });
+-        }
+-      })
+-      .catch(() => {
+-        if (cancelled) return;
+-        setCanAccess(false);
+-        navigate("/", { replace: true });
+-      });
+-
+-    return () => {
+-      cancelled = true;
+-    };
+-  }, [navigate, token]);
+-
+-  if (canAccess !== true) return null;
++  if (!token || verified?.token !== token || verified?.revision !== revision) return null;
+ 
+   return (
+     <ProductLayout minimalFooter>
+--- a/src/pages/AdminComprehensionUpload.tsx
++++ b/src/pages/AdminComprehensionUpload.tsx
+@@ -6,7 +6,8 @@
+ import { Button } from "@/components/ui/button";
+ import { Input } from "@/components/ui/input";
+ import { API_BASE, apiFetch, fetchMe } from "@/lib/api";
+-import { isAdmin, storeUserEmail, storeUserRole } from "@/lib/access";
++import { verifyAdminSession } from "@/lib/access";
++import { getSessionRevision, getToken } from "@/lib/auth";
+ import { toast } from "sonner";
+ import { Upload, FileText, Loader2, CheckCircle, AlertCircle } from "lucide-react";
+ 
+@@ -15,46 +16,26 @@
+   const [file, setFile] = useState<File | null>(null);
+   const [uploading, setUploading] = useState(false);
+   const [status, setStatus] = useState<{ type: "success" | "error"; message: string } | null>(null);
+-  const [canAccess, setCanAccess] = useState<boolean | null>(null);
++  const token = getToken();
++  const revision = getSessionRevision();
++  const [verified, setVerified] = useState<{ token: string; revision: number } | null>(null);
+ 
+   useEffect(() => {
+     let cancelled = false;
+-    const token = localStorage.getItem("access_token");
+-
++    setVerified(null);
+     if (!token) {
+-      setCanAccess(false);
+       navigate("/login", { replace: true });
+       return;
+     }
++    verifyAdminSession(token, fetchMe).then((allowed) => {
++      if (cancelled || getToken() !== token || getSessionRevision() !== revision) return;
++      setVerified(allowed ? { token, revision } : null);
++      if (!allowed) navigate("/", { replace: true });
++    });
++    return () => { cancelled = true; };
++  }, [navigate, token, revision]);
+ 
+-    if (isAdmin()) {
+-      setCanAccess(true);
+-      return;
+-    }
+-
+-    fetchMe(token)
+-      .then((data) => {
+-        if (cancelled) return;
+-        storeUserEmail(data.email);
+-        storeUserRole(data.role ?? null);
+-        const allowed = data.role === "admin";
+-        setCanAccess(allowed);
+-        if (!allowed) {
+-          navigate("/", { replace: true });
+-        }
+-      })
+-      .catch(() => {
+-        if (cancelled) return;
+-        setCanAccess(false);
+-        navigate("/", { replace: true });
+-      });
+-
+-    return () => {
+-      cancelled = true;
+-    };
+-  }, [navigate]);
+-
+-  if (canAccess !== true) return null;
++  if (!token || verified?.token !== token || verified?.revision !== revision) return null;
+ 
+   const handleUpload = async () => {
+     if (!file) {
+--- a/src/pages/AdminGrammarUpload.tsx
++++ b/src/pages/AdminGrammarUpload.tsx
+@@ -7,7 +7,8 @@
+ import { Input } from "@/components/ui/input";
+ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+ import { API_BASE, apiFetch, fetchMe } from "@/lib/api";
+-import { isAdmin, storeUserEmail, storeUserRole } from "@/lib/access";
++import { verifyAdminSession } from "@/lib/access";
++import { getSessionRevision, getToken } from "@/lib/auth";
+ import { GRAMMAR_LESSONS, getGrammarLessonMeta } from "@/lib/grammarLessons";
+ import { toast } from "sonner";
+ import { Upload, FileText, Loader2, CheckCircle, AlertCircle, Download } from "lucide-react";
+@@ -36,47 +37,27 @@
+   const [uploading, setUploading] = useState(false);
+   const [status, setStatus] = useState<{ type: "success" | "error"; message: string } | null>(null);
+   const [selectedLessonCode, setSelectedLessonCode] = useState(GRAMMAR_LESSONS[0]?.lesson_code ?? "");
+-  const [canAccess, setCanAccess] = useState<boolean | null>(null);
++  const token = getToken();
++  const revision = getSessionRevision();
++  const [verified, setVerified] = useState<{ token: string; revision: number } | null>(null);
+   const selectedLesson = getGrammarLessonMeta(selectedLessonCode) ?? GRAMMAR_LESSONS[0] ?? null;
+ 
+   useEffect(() => {
+     let cancelled = false;
+-    const token = localStorage.getItem("access_token");
+-
++    setVerified(null);
+     if (!token) {
+-      setCanAccess(false);
+       navigate("/login", { replace: true });
+       return;
+     }
++    verifyAdminSession(token, fetchMe).then((allowed) => {
++      if (cancelled || getToken() !== token || getSessionRevision() !== revision) return;
++      setVerified(allowed ? { token, revision } : null);
++      if (!allowed) navigate("/", { replace: true });
++    });
++    return () => { cancelled = true; };
++  }, [navigate, token, revision]);
+ 
+-    if (isAdmin()) {
+-      setCanAccess(true);
+-      return;
+-    }
+-
+-    fetchMe(token)
+-      .then((data) => {
+-        if (cancelled) return;
+-        storeUserEmail(data.email);
+-        storeUserRole(data.role ?? null);
+-        const allowed = data.role === "admin";
+-        setCanAccess(allowed);
+-        if (!allowed) {
+-          navigate("/", { replace: true });
+-        }
+-      })
+-      .catch(() => {
+-        if (cancelled) return;
+-        setCanAccess(false);
+-        navigate("/", { replace: true });
+-      });
+-
+-    return () => {
+-      cancelled = true;
+-    };
+-  }, [navigate]);
+-
+-  if (canAccess !== true) return null;
++  if (!token || verified?.token !== token || verified?.revision !== revision) return null;
+ 
+   const downloadTemplate = () => {
+     if (!selectedLesson) {
