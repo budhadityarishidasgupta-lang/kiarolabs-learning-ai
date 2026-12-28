@@ -1,0 +1,124 @@
+--- a/src/lib/api.ts
++++ b/src/lib/api.ts
+@@ -1,18 +1,36 @@
+ import { getToken } from "@/lib/auth";
+ 
+-// UAT-only fail-closed API target. Never fall back to the production backend.
++// UAT-only, fail closed. No origin is approved for outbound integration yet.
++// Add an exact HTTPS origin only after independent runtime, identity and cost gates pass.
++const approvedUatApiOrigins: ReadonlySet<string> = new Set<string>();
+ const configuredUatApi = (import.meta.env.VITE_UAT_API_BASE_URL ?? "").trim();
+ const uatApiUrl = (() => {
+   try {
+     const url = new URL(configuredUatApi);
+     if (url.protocol !== "https:" || url.username || url.password ||
+-        url.hostname === "kiarolabs-membership-service.onrender.com" ||
+-        url.hostname.endsWith(".kiarolabs.com")) return null;
++        url.href !== url.origin + "/" ||
++        !approvedUatApiOrigins.has(url.origin)) return null;
+     return url;
+   } catch { return null; }
+ })();
+ export const API_BASE = uatApiUrl?.origin ?? "https://uat-api-not-configured.invalid";
+ 
++function requireUatApiTarget(input: string): URL {
++  if (!uatApiUrl) throw new Error("Isolated UAT API not enabled");
++  let url: URL;
++  try { url = new URL(input); } catch { throw new Error("Invalid UAT API target"); }
++  if (url.origin !== uatApiUrl.origin || url.username || url.password || url.hash) {
++    throw new Error("Disallowed UAT API target");
++  }
++  return url;
++}
++
++function uatFetch(input: string, init: RequestInit = {}) {
++  const url = requireUatApiTarget(input);
++  // Never send cookies or follow redirects to a different runtime.
++  return fetch(url.href, { ...init, credentials: "omit", redirect: "error" });
++}
++
+ interface ApiFetchOptions extends RequestInit {
+   redirectOnMissingAuth?: boolean;
+ }
+@@ -27,10 +45,6 @@
+ export function getAuthToken(redirectOnMissingAuth = true) {
+   const token = getToken();
+ 
+-  if (typeof window !== "undefined") {
+-    console.log("GLOBAL TOKEN:", window.localStorage.getItem("access_token") ?? token);
+-  }
+-
+   if (!token && redirectOnMissingAuth) {
+     redirectToLogin();
+   }
+@@ -40,6 +54,7 @@
+ 
+ export async function apiFetch(input: string, options: ApiFetchOptions = {}) {
+   const { redirectOnMissingAuth = true, headers, body, ...init } = options;
++  requireUatApiTarget(input); // Gate before reading a bearer token.
+   const token = getAuthToken(redirectOnMissingAuth);
+ 
+   if (!token && redirectOnMissingAuth) {
+@@ -60,7 +75,7 @@
+     requestHeaders.set("Authorization", `Bearer ${token}`);
+   }
+ 
+-  return fetch(input, {
++  return uatFetch(input, {
+     ...init,
+     headers: requestHeaders,
+     body,
+@@ -68,7 +83,7 @@
+ }
+ 
+ export async function registerUser(email: string, password: string) {
+-  const res = await fetch(`${API_BASE}/register`, {
++  const res = await uatFetch(`${API_BASE}/register`, {
+     method: "POST",
+     headers: {
+       "Content-Type": "application/json",
+@@ -85,7 +100,7 @@
+ }
+ 
+ export async function loginUser(email: string, password: string) {
+-  const res = await fetch(`${API_BASE}/login`, {
++  const res = await uatFetch(`${API_BASE}/login`, {
+     method: "POST",
+     headers: {
+       "Content-Type": "application/json",
+@@ -102,7 +117,7 @@
+ }
+ 
+ export async function requestPasswordReset(email: string) {
+-  const res = await fetch(`${API_BASE}/auth/request-reset`, {
++  const res = await uatFetch(`${API_BASE}/auth/request-reset`, {
+     method: "POST",
+     headers: { "Content-Type": "application/json", Accept: "application/json" },
+     body: JSON.stringify({ email }),
+@@ -112,7 +127,7 @@
+ }
+ 
+ export async function resetPasswordDirect(email: string, newPassword: string) {
+-  const res = await fetch(`${API_BASE}/auth/reset-password-direct`, {
++  const res = await uatFetch(`${API_BASE}/auth/reset-password-direct`, {
+     method: "POST",
+     headers: { "Content-Type": "application/json", Accept: "application/json" },
+     body: JSON.stringify({ email, new_password: newPassword }),
+@@ -122,7 +137,7 @@
+ }
+ 
+ export async function resetPasswordWithToken(token: string, newPassword: string) {
+-  const res = await fetch(`${API_BASE}/auth/reset-password`, {
++  const res = await uatFetch(`${API_BASE}/auth/reset-password`, {
+     method: "POST",
+     headers: { "Content-Type": "application/json", Accept: "application/json" },
+     body: JSON.stringify({ token, new_password: newPassword }),
+@@ -195,7 +210,7 @@
+ }
+ 
+ export async function fetchMe(token: string) {
+-  const res = await fetch(`${API_BASE}/me`, {
++  const res = await uatFetch(`${API_BASE}/me`, {
+     headers: {
+       Authorization: `Bearer ${token}`,
+       Accept: "application/json",
