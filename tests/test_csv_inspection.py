@@ -89,7 +89,7 @@ class AdminCsvReviewTests(unittest.TestCase):
                        wraps=load_recovered_lesson) as load:
                 result = self.review(subject, authorize_admin=auth)
                 load.assert_called_once_with(subject, draft.lesson_id)
-                auth.assert_called_once_with(*scope)
+                self.assertEqual(auth.call_args_list, [unittest.mock.call(*scope)] * 3)
             self.assertEqual(asdict(result), {
                 "subject": subject, "lesson_id": draft.lesson_id,
                 "question_count": expected_rows, "unresolved_columns": draft.unresolved_columns,
@@ -97,6 +97,23 @@ class AdminCsvReviewTests(unittest.TestCase):
             })
             self.assertNotIn("csv_text", repr(result))
             self.assertNotIn("FRAC_Q01", repr(result))
+
+    def test_admin_revocation_or_unavailable_decision_before_inspection_and_delivery(self):
+        for subject, draft in self.drafts.items():
+            scope = (subject, "test-course", draft.lesson_id)
+            for stop in (1, 2, 3):
+                for denied in (False, None, 1, RuntimeError("internal detail")):
+                    auth = Mock(side_effect=[True] * (stop - 1) + [denied])
+                    with self.subTest(subject=subject, stop=stop, denied=denied), patch(
+                        "coach_foundation.csv_inspection.load_recovered_lesson",
+                        wraps=load_recovered_lesson,
+                    ) as read, patch("coach_foundation.csv_inspection.csv.reader", wraps=csv.reader) as parser:
+                        with self.assertRaises(AdminCsvReviewDenied) as err:
+                            self.review(subject, authorize_admin=auth)
+                        self.assertNotIn("internal detail", str(err.exception))
+                        self.assertEqual(read.call_count, int(stop > 1))
+                        self.assertEqual(parser.call_count, int(stop > 2))
+                        self.assertEqual(auth.call_args_list, [unittest.mock.call(*scope)] * stop)
 
     def test_default_off_student_teacher_wrong_course_subject_lesson_and_untrusted_decisions(self):
         draft = self.drafts[Subject.MATHS]

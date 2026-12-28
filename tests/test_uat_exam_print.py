@@ -321,7 +321,7 @@ class AdminPrintReviewTests(unittest.TestCase):
                 with patch("coach_foundation.uat_exam_print.load_recovered_lesson", wraps=load_recovered_lesson) as read:
                     result = self.review(document, data, ids, auth)
                     read.assert_called_once_with(Subject.MATHS, "4")
-                auth.assert_called_once_with(Subject.MATHS, "qc-course", "4", ids, document)
+                self.assertEqual(auth.call_args_list, [unittest.mock.call(Subject.MATHS, "qc-course", "4", ids, document)] * 3)
                 pages = (len(ids)+4)//5 if document is ExamPrintDocument.STUDENT_PAPER else 1
                 self.assertEqual(asdict(result), {
                     "subject": Subject.MATHS, "lesson_id": "4", "document": document,
@@ -329,6 +329,26 @@ class AdminPrintReviewTests(unittest.TestCase):
                     "status": "SOURCE_MATCHED_DRAFT",
                 })
                 self.assertNotIn("FRAC_Q", repr(result))
+
+    def test_admin_revocation_or_unavailable_decision_before_parser_and_delivery(self):
+        from coach_foundation.uat_exam_print import _review_pdf_reader
+        for doc in ExamPrintDocument:
+            ids = IDS[::-1][:6]
+            data = self.render(doc, ids)
+            scope = (Subject.MATHS, "qc-course", "4", ids, doc)
+            for stop in (1, 2, 3):
+                for denied in (False, None, 1, RuntimeError("internal detail")):
+                    auth = Mock(side_effect=[True] * (stop - 1) + [denied])
+                    with self.subTest(document=doc, stop=stop, denied=denied), patch(
+                        "coach_foundation.uat_exam_print.load_recovered_lesson",
+                        wraps=load_recovered_lesson,
+                    ) as read, patch("coach_foundation.uat_exam_print._review_pdf_reader", wraps=_review_pdf_reader) as parser:
+                        with self.assertRaises(AdminPrintReviewDenied) as err:
+                            self.review(doc, data, ids, auth)
+                        self.assertNotIn("internal detail", str(err.exception))
+                        self.assertEqual(read.call_count, int(stop > 1))
+                        self.assertEqual(parser.call_count, int(stop > 2))
+                        self.assertEqual(auth.call_args_list, [unittest.mock.call(*scope)] * stop)
 
     def test_wrong_document_selection_content_and_malformed_pdf_denied(self):
         paper, key = self.render(ExamPrintDocument.STUDENT_PAPER), self.render(ExamPrintDocument.TEACHER_ANSWER_KEY)

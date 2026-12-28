@@ -377,7 +377,7 @@ def _admin_csv_review(lessons) -> int:
         scope = (subject, req.course_id, lesson.lesson_id)
         admin = Mock(side_effect=lambda *args: args == scope)
         result = review_admin_csv_draft(*scope, draft, enabled=True, authorize_admin=admin)
-        _require(admin.call_count == 1 and admin.call_args.args == scope)
+        _require(admin.call_count == 3 and all(c.args == scope for c in admin.call_args_list))
         _require(result.subject is subject and result.lesson_id == lesson.lesson_id
                  and result.question_count == len(lesson.items)
                  and result.unresolved_columns == draft.unresolved_columns
@@ -394,6 +394,19 @@ def _admin_csv_review(lessons) -> int:
                                                          enabled=True, authorize_admin=admin), AdminCsvReviewDenied)
             cases += 1
             _require(read.call_count == 0)
+        # Revoke after the exact source read or after successful inspection.
+        for stop in (2, 3):
+            for denied in (False, 1):
+                current = Mock(side_effect=[True] * (stop - 1) + [denied])
+                with patch("coach_foundation.csv_inspection.load_recovered_lesson",
+                           wraps=load_recovered_lesson) as read, patch(
+                    "coach_foundation.csv_inspection.csv.reader", wraps=csv.reader
+                ) as parser:
+                    _expect_denied(lambda: review_admin_csv_draft(*scope, draft, enabled=True,
+                                                                 authorize_admin=current), AdminCsvReviewDenied)
+                    _require(read.call_count == 1 and parser.call_count == int(stop == 3))
+                    _require(current.call_count == stop and all(c.args == scope for c in current.call_args_list))
+                cases += 1
     return cases
 
 
@@ -472,7 +485,7 @@ def _admin_print_review(lessons) -> int:
         scope = (Subject.MATHS, req.course_id, lesson.lesson_id, ids, document)
         decision = Mock(side_effect=lambda *args: args == scope)
         result = review_admin_fraction_pdf(*scope, data, enabled=True, authorize_admin=decision)
-        _require(decision.call_count == 1 and decision.call_args.args == scope)
+        _require(decision.call_count == 3 and all(c.args == scope for c in decision.call_args_list))
         _require(result.subject is Subject.MATHS and result.lesson_id == lesson.lesson_id
                  and result.document is document and result.question_count == len(ids)
                  and result.page_count == pages and result.publish_allowed is False
@@ -489,6 +502,19 @@ def _admin_print_review(lessons) -> int:
                                                              authorize_admin=decision), AdminPrintReviewDenied)
             cases += 1
             _require(read.call_count == parser.call_count == 0)
+        from coach_foundation.uat_exam_print import _review_pdf_reader
+        for stop in (2, 3):
+            for denied in (False, 1):
+                current = Mock(side_effect=[True] * (stop - 1) + [denied])
+                with patch("coach_foundation.uat_exam_print.load_recovered_lesson",
+                           wraps=load_recovered_lesson) as read, patch(
+                    "coach_foundation.uat_exam_print._review_pdf_reader", wraps=_review_pdf_reader
+                ) as parser:
+                    _expect_denied(lambda: review_admin_fraction_pdf(*scope, data, enabled=True,
+                                                                     authorize_admin=current), AdminPrintReviewDenied)
+                    _require(read.call_count == 1 and parser.call_count == int(stop == 3))
+                    _require(current.call_count == stop and all(c.args == scope for c in current.call_args_list))
+                cases += 1
     return cases
 
 
@@ -562,9 +588,9 @@ def run_offline_acceptance() -> dict:
             ("maths_exam_draft", _maths_draft, 10, "Authorized draft with separate key."),
             ("grammar_csv_preview", _grammar_csv_preview, 7, "Exact Grammar template round trip; incomplete mapping, upload disallowed; importer acceptance pending."),
             ("maths_csv_preview", _maths_csv_preview, 10, "Exact Maths source rows; required topic/difficulty headers omitted; upload disallowed."),
-            ("admin_csv_review", _admin_csv_review, 10, "Separate synthetic admin authorization and scoped source review; non-publishable summary only."),
+            ("admin_csv_review", _admin_csv_review, 18, "Current exact admin scope before source read, inspection and delivery; revoked or malformed decision denies; non-publishable summary only."),
             ("maths_print", _maths_print, 3, "Exact approved question/choice text and independently recalculated key in separate A4 PDFs; visual QC remains separate."),
-            ("admin_print_review", _admin_print_review, 10, "Separate synthetic admin scope for each PDF document; exact-source summary only, no publication."),
+            ("admin_print_review", _admin_print_review, 18, "Current exact admin scope before source read, PDF parse and delivery for each document; non-publishable summary only."),
             ("teacher_denials", _teacher_denials, 33, "Denied before fixture read/render; synthetic scope probes only."),
         ):
             checks.append(_run_check(name, test, lessons, expected_count, evidence))

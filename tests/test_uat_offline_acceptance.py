@@ -20,7 +20,7 @@ PRINT_AVAILABLE = bool(find_spec("reportlab") and find_spec("pypdf"))
 COUNTS = {
     "approved_inventory": 28, "student_pregrade": 56, "student_outage": 16,
     "student_denials": 12, "student_call_admission": 12, "student_delivery_boundary": 16, "teacher_review": 4, "teacher_delivery_boundary": 14, "maths_exam_draft": 10,
-    "maths_print": 3, "teacher_denials": 33, "grammar_csv_preview": 7, "maths_csv_preview": 10, "admin_csv_review": 10, "admin_print_review": 10,
+    "maths_print": 3, "teacher_denials": 33, "grammar_csv_preview": 7, "maths_csv_preview": 10, "admin_csv_review": 18, "admin_print_review": 18,
 }
 
 
@@ -153,6 +153,31 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.assertEqual(report["offline_status"], "FAIL")
         check = next(c for c in report["checks"] if c["name"] == "admin_print_review")
         self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
+
+    def test_admin_late_revocation_bypass_fails_acceptance(self):
+        from coach_foundation.csv_inspection import review_admin_csv_draft
+        from coach_foundation.uat_exam_print import review_admin_fraction_pdf
+        for name, actual in (("admin_csv_review", review_admin_csv_draft),
+                             ("admin_print_review", review_admin_fraction_pdf)):
+            if name == "admin_print_review" and not PRINT_AVAILABLE:
+                continue
+            def bypass(*args, **kwargs):
+                authorize = kwargs.get("authorize_admin")
+                if authorize is not None:
+                    checks = 0
+                    def ignore_final(*scope):
+                        nonlocal checks
+                        checks += 1
+                        result = authorize(*scope)
+                        return True if checks == 3 else result
+                    kwargs["authorize_admin"] = ignore_final
+                return actual(*args, **kwargs)
+            with self.subTest(name=name), patch(MODULE + "." + actual.__name__, side_effect=bypass):
+                report = run_offline_acceptance()
+            self.assert_no_live_claim(report)
+            self.assertEqual(report["offline_status"], "FAIL")
+            check = next(c for c in report["checks"] if c["name"] == name)
+            self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
 
     def test_admission_bypass_is_not_an_offline_acceptance_pass(self):
         from coach_foundation.uat_student_reply import request_student_reply

@@ -79,7 +79,8 @@ def review_admin_csv_draft(
     This is a separate admin review operation, NOT authentication, role
     provisioning or approval. The trusted server must bind the callback to a
     currently authenticated UAT ADMIN and verify the exact course/lesson and
-    subject for this review action. It must not be derived from a client role
+    subject for this review action on each check (before source read, before
+    inspection and before summary delivery). It must not be derived from a client role
     label, teacher grant, draft metadata or model response. No callback means
     no review. Course metadata remains unavailable in the recovered data.
 
@@ -92,12 +93,15 @@ def review_admin_csv_draft(
             or not _review_identifier(course_id) or not _review_identifier(lesson_id)
             or not callable(authorize_admin)):
         raise AdminCsvReviewDenied("verified admin review scope required")
-    try:
-        allowed = authorize_admin(subject, course_id, lesson_id)
-    except Exception:
-        raise AdminCsvReviewDenied("admin review authorization unavailable") from None
-    if allowed is not True:
-        raise AdminCsvReviewDenied("admin review scope denied")
+    def require_current_admin() -> None:
+        try:
+            allowed = authorize_admin(subject, course_id, lesson_id)
+        except Exception:
+            raise AdminCsvReviewDenied("admin review authorization unavailable") from None
+        if allowed is not True:
+            raise AdminCsvReviewDenied("admin review scope denied")
+
+    require_current_admin()
 
     # Verify artifact binding only after authorization; don't use the artifact
     # itself to choose a subject, lesson or permission.
@@ -117,6 +121,7 @@ def review_admin_csv_draft(
         raise FixtureError("CSV draft metadata mismatch")
 
     lesson = load_recovered_lesson(subject, lesson_id)
+    require_current_admin()
     if draft.question_count != len(lesson.items) or not lesson.items:
         raise FixtureError("CSV draft row count mismatch")
     if subject is Subject.GRAMMAR and draft.source_question_ids != tuple(
@@ -145,4 +150,6 @@ def review_admin_csv_draft(
             raise FixtureError("CSV draft has unexpected rows")
     except csv.Error:
         raise FixtureError("CSV draft malformed") from None
-    return AdminCsvReview(subject, lesson_id, len(lesson.items), unresolved)
+    result = AdminCsvReview(subject, lesson_id, len(lesson.items), unresolved)
+    require_current_admin()
+    return result
