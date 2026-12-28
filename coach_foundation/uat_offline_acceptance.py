@@ -262,6 +262,41 @@ def _teacher_review(lessons) -> int:
     return len(lessons)
 
 
+def _teacher_delivery_boundary(lessons) -> int:
+    maths = next(x for x in lessons if x.subject is Subject.MATHS)
+    grammar = next(x for x in lessons if x.subject is Subject.GRAMMAR)
+    cases = [(review_course_snapshot, lesson, TeacherAction.COURSE_REVIEW, ())
+             for lesson in lessons]
+    cases += [
+        (draft_fraction_exam, maths, TeacherAction.EXAM_DRAFT, ((maths.items[0].question_id,),)),
+        (draft_grammar_csv, grammar, TeacherAction.LESSON_DRAFT, ()),
+        (draft_maths_csv, maths, TeacherAction.LESSON_DRAFT, ()),
+    ]
+    completed = 0
+    for fn, lesson, action, extra in cases:
+        for mutation in (False, True):
+            grant, req, verify = _teacher_scope(lesson, action)
+            calls = []
+            def verifier(candidate, lid):
+                _require(verify(candidate, lid))
+                calls.append(candidate)
+                if mutation:
+                    object.__setattr__(candidate, "subject",
+                                       "spelling" if lesson.subject is Subject.MATHS else "maths")
+                    return True
+                return len(calls) == 1
+            with patch("coach_foundation.uat_teacher_drafts.load_recovered_lesson",
+                       wraps=load_recovered_lesson) as read:
+                _expect_denied(lambda: fn(grant, req, lesson.lesson_id, *extra,
+                                          enabled=True, verify_course_lesson=verifier),
+                               TeacherAccessDenied)
+                _require(read.call_count == (0 if mutation else 1))
+                _require(len(calls) == (1 if mutation else 2))
+                _require(req.subject == lesson.subject.value)
+            completed += 1
+    return completed
+
+
 def _maths_draft(lessons) -> int:
     lesson = next(x for x in lessons if x.subject is Subject.MATHS)
     grant, req, verify = _teacher_scope(lesson, TeacherAction.EXAM_DRAFT)
@@ -522,6 +557,7 @@ def run_offline_acceptance() -> dict:
             ("student_call_admission", _student_call_admission, 12, "Separate synthetic operation admission before provider and reviewer; mid-request revocation blocks review."),
             ("student_delivery_boundary", _student_delivery_boundary, 16, "Revoked synthetic learner scope or callback mutation blocks provider/reviewer/delivery; exact original scope retained."),
             ("student_denials", _student_denials, 12, "Denied before read/provider/reviewer; synthetic decisions only."),
+            ("teacher_delivery_boundary", _teacher_delivery_boundary, 14, "Current synthetic teacher scope required at delivery; mutated verifier scope denied before fixture read."),
             ("teacher_review", _teacher_review, 4, "Four scoped read-only course snapshots."),
             ("maths_exam_draft", _maths_draft, 10, "Authorized draft with separate key."),
             ("grammar_csv_preview", _grammar_csv_preview, 7, "Exact Grammar template round trip; incomplete mapping, upload disallowed; importer acceptance pending."),

@@ -6,7 +6,7 @@ authenticate the teacher and bind the exact subject/course/lesson/action.
 A TeacherRequest or VerifiedTeacherGrant supplied by a caller is not proof.
 """
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 import csv
 import io
@@ -54,13 +54,21 @@ class ExamDraft:
     review_status: str = "Draft only; independent teacher and print review required"
 
 
-def _authorized_lesson(
+def _bound_course_lesson_check(
     grant: VerifiedTeacherGrant, request: TeacherRequest, lesson_id: str,
     expected_action: TeacherAction, *, enabled: bool,
     verify_course_lesson: VerifyCourseLesson | None,
-) -> CurriculumLesson:
+) -> tuple[Subject, Callable[[], None]]:
+    """Pin one validated scope and recheck the trusted decision at delivery.
+
+    The verifier receives a separate value copy, not the authoritative
+    request. This is defensive in-process validation, not authentication
+    or a sandbox against arbitrary Python execution.
+    """
     if enabled is not True:
         raise TeacherAccessDenied("offline teacher draft disabled")
+    if type(grant) is not VerifiedTeacherGrant or type(request) is not TeacherRequest:
+        raise TeacherAccessDenied("verified grant and typed request required")
     require_teacher_scope(grant, request)
     if request.action is not expected_action or request.student_id is not None:
         raise TeacherAccessDenied("exact course-level action required")
@@ -68,14 +76,43 @@ def _authorized_lesson(
         raise TeacherAccessDenied("exact lesson identifier required")
     if not callable(verify_course_lesson):
         raise TeacherAccessDenied("trusted course/lesson verifier required")
-    try:
-        verified = verify_course_lesson(request, lesson_id)
-    except Exception:
-        raise TeacherAccessDenied("course/lesson authorization unavailable") from None
-    if verified is not True:
-        raise TeacherAccessDenied("course/lesson not authorized")
-    # Only one subject-local, allowlisted snapshot is loaded, after authorization.
-    return load_recovered_lesson(Subject(request.subject), lesson_id)
+
+    bound_grant, bound_request = replace(grant), replace(request)
+
+    def check_unchanged(candidate: TeacherRequest) -> None:
+        # Validate types as well as equality: str enums compare equal to
+        # raw strings, which must not confer a valid action.
+        require_teacher_scope(grant, request)
+        require_teacher_scope(bound_grant, candidate)
+        if grant != bound_grant or request != bound_request or candidate != bound_request:
+            raise TeacherAccessDenied("course/lesson scope changed")
+
+    def check() -> None:
+        candidate = replace(bound_request)
+        check_unchanged(candidate)
+        try:
+            verified = verify_course_lesson(candidate, lesson_id)
+        except Exception:
+            raise TeacherAccessDenied("course/lesson authorization unavailable") from None
+        check_unchanged(candidate)
+        if verified is not True:
+            raise TeacherAccessDenied("course/lesson not authorized")
+
+    return Subject(bound_request.subject), check
+
+
+def _authorized_lesson(
+    grant: VerifiedTeacherGrant, request: TeacherRequest, lesson_id: str,
+    expected_action: TeacherAction, *, enabled: bool,
+    verify_course_lesson: VerifyCourseLesson | None,
+) -> tuple[CurriculumLesson, Callable[[], None]]:
+    subject, check = _bound_course_lesson_check(
+        grant, request, lesson_id, expected_action, enabled=enabled,
+        verify_course_lesson=verify_course_lesson,
+    )
+    check()
+    # Read only one subject-local, allowlisted snapshot using pinned scope.
+    return load_recovered_lesson(subject, lesson_id), check
 
 
 def _literal_answer_in_hint(item: CurriculumItem) -> bool:
@@ -92,7 +129,7 @@ def review_course_snapshot(
     verify_course_lesson: VerifyCourseLesson | None = None,
 ) -> CourseQualityReview:
     """Report source-grounded lesson observations, never a full-course diagnosis."""
-    lesson = _authorized_lesson(
+    lesson, check_delivery = _authorized_lesson(
         grant, request, lesson_id, TeacherAction.COURSE_REVIEW,
         enabled=enabled, verify_course_lesson=verify_course_lesson,
     )
@@ -100,7 +137,7 @@ def review_course_snapshot(
     for item in lesson.items:
         if item.options:
             keys[item.options.index(item.answer)] += 1
-    return CourseQualityReview(
+    result = CourseQualityReview(
         subject=lesson.subject, lesson_id=lesson.lesson_id, source=lesson.source,
         question_count=len(lesson.items),
         missing_hint_ids=tuple(item.question_id for item in lesson.items if item.hint is None),
@@ -115,6 +152,8 @@ def review_course_snapshot(
             "Draft review only; no changes or publication.",
         ),
     )
+    check_delivery()
+    return result
 
 
 _FRACTION = r"[0-9]{1,6}/[0-9]{1,6}"
@@ -160,7 +199,7 @@ def draft_fraction_exam(
         raise FixtureError("select one to ten unique exact question identifiers")
     if not isinstance(request, TeacherRequest) or request.subject != Subject.MATHS.value:
         raise TeacherAccessDenied("only verified fraction exam format supported")
-    lesson = _authorized_lesson(
+    lesson, check_delivery = _authorized_lesson(
         grant, request, lesson_id, TeacherAction.EXAM_DRAFT,
         enabled=enabled, verify_course_lesson=verify_course_lesson,
     )
@@ -177,12 +216,14 @@ def draft_fraction_exam(
         paper.extend(f"   {letter}. {option}" for letter, option in zip("ABCD", item.options))
         paper.append("")
         key.append(f"{number}. {'ABCD'[index]} — {item.answer} | Source question {item.question_id}")
-    return ExamDraft(
+    result = ExamDraft(
         subject=lesson.subject, lesson_id=lesson.lesson_id, source=lesson.source,
         question_count=len(selected), student_paper="\n".join(paper),
         teacher_answer_key="\n".join(key),
         coverage="Addition of fractions with the same denominator",
     )
+    check_delivery()
+    return result
 
 
 # Exact existing GrammarSprint Admin download/upload header, verified at
@@ -242,7 +283,7 @@ def draft_grammar_csv(
     """
     if not isinstance(request, TeacherRequest) or request.subject != Subject.GRAMMAR.value:
         raise TeacherAccessDenied("only verified grammar CSV draft supported")
-    lesson = _authorized_lesson(
+    lesson, check_delivery = _authorized_lesson(
         grant, request, lesson_id, TeacherAction.LESSON_DRAFT,
         enabled=enabled, verify_course_lesson=verify_course_lesson,
     )
@@ -270,11 +311,13 @@ def draft_grammar_csv(
     writer = csv.writer(buffer, lineterminator="\n")
     writer.writerow(_GRAMMAR_CSV_COLUMNS)
     writer.writerows(rows)
-    return GrammarCsvDraft(
+    result = GrammarCsvDraft(
         subject=lesson.subject, lesson_id=lesson.lesson_id, question_count=len(rows),
         source_question_ids=tuple(item.question_id for item in lesson.items),
         csv_text=buffer.getvalue(),
     )
+    check_delivery()
+    return result
 
 
 # Existing MathSprint practice CSV template: AdminMathsUpload.tsx at
@@ -328,7 +371,7 @@ def draft_maths_csv(
     """
     if not isinstance(request, TeacherRequest) or request.subject != Subject.MATHS.value:
         raise TeacherAccessDenied("only verified maths CSV draft supported")
-    lesson = _authorized_lesson(
+    lesson, check_delivery = _authorized_lesson(
         grant, request, lesson_id, TeacherAction.LESSON_DRAFT,
         enabled=enabled, verify_course_lesson=verify_course_lesson,
     )
@@ -350,4 +393,6 @@ def draft_maths_csv(
     writer = csv.writer(buffer, lineterminator="\n")
     writer.writerow(_MATHS_PREVIEW_COLUMNS)
     writer.writerows(rows)
-    return MathsCsvDraft(lesson.subject, lesson.lesson_id, len(rows), buffer.getvalue())
+    result = MathsCsvDraft(lesson.subject, lesson.lesson_id, len(rows), buffer.getvalue())
+    check_delivery()
+    return result

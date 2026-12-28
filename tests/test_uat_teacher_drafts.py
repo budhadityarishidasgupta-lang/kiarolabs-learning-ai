@@ -201,6 +201,73 @@ class TeacherDraftTests(unittest.TestCase):
                                     enabled=True, verify_course_lesson=verify)
 
 
+    def test_verifier_mutation_cannot_redirect_scope_or_read_another_subject(self):
+        for field, value in (
+            ("subject", "maths"), ("teacher_id", "other-teacher"),
+            ("course_id", "other-course"), ("action", TeacherAction.EXAM_DRAFT),
+            ("action", TeacherAction.COURSE_REVIEW.value), ("student_id", "other-student"),
+        ):
+            g, r = scope("spelling", TeacherAction.COURSE_REVIEW)
+            def mutate(candidate, lesson):
+                object.__setattr__(candidate, field, value)
+                return True
+            with self.subTest(field=field), patch(
+                "coach_foundation.uat_teacher_drafts.load_recovered_lesson"
+            ) as read, self.assertRaises(TeacherAccessDenied):
+                review_course_snapshot(g, r, "4", enabled=True, verify_course_lesson=mutate)
+            read.assert_not_called()
+            self.assertEqual(r, scope("spelling", TeacherAction.COURSE_REVIEW)[1])
+
+    def test_verifier_closure_mutating_original_grant_or_request_is_denied(self):
+        for field, value, target in (
+            ("subject", "maths", "request"), ("course_ids", frozenset({"course-a", "course-b"}), "grant"),
+            ("allowed_actions", frozenset({"course_review"}), "grant"),
+        ):
+            g, r = scope("spelling", TeacherAction.COURSE_REVIEW)
+            def mutate(candidate, lesson):
+                object.__setattr__(g if target == "grant" else r, field, value)
+                return True
+            with self.subTest(field=field), patch(
+                "coach_foundation.uat_teacher_drafts.load_recovered_lesson"
+            ) as read, self.assertRaises(TeacherAccessDenied):
+                review_course_snapshot(g, r, "869", enabled=True, verify_course_lesson=mutate)
+            read.assert_not_called()
+
+    def test_current_teacher_decision_required_at_delivery_for_each_artifact(self):
+        for fn, subject, action, extra in (
+            (review_course_snapshot, "spelling", TeacherAction.COURSE_REVIEW, ()),
+            (draft_fraction_exam, "maths", TeacherAction.EXAM_DRAFT, (("FRAC_Q01",),)),
+            (draft_grammar_csv, "grammar", TeacherAction.LESSON_DRAFT, ()),
+            (draft_maths_csv, "maths", TeacherAction.LESSON_DRAFT, ()),
+        ):
+            for decision in (False, None, 1, RuntimeError("private verifier error"), True):
+                g, r = scope(subject, action)
+                lid = LESSONS[subject][0]
+                seen = []
+                def verifier(candidate, lesson):
+                    self.assertIsNot(candidate, r)
+                    self.assertEqual((candidate, lesson), (r, lid))
+                    seen.append(candidate)
+                    if len(seen) == 1:
+                        return True
+                    if isinstance(decision, Exception):
+                        raise decision
+                    return decision
+                with self.subTest(fn=fn.__name__, decision=decision), patch(
+                    "coach_foundation.uat_teacher_drafts.load_recovered_lesson", wraps=load_recovered_lesson
+                ) as read:
+                    if decision is True:
+                        result = fn(g, r, lid, *extra, enabled=True, verify_course_lesson=verifier)
+                        self.assertEqual(result.subject.value, subject)
+                    else:
+                        with self.assertRaises(TeacherAccessDenied) as err:
+                            fn(g, r, lid, *extra, enabled=True, verify_course_lesson=verifier)
+                        self.assertNotIn("private verifier error", str(err.exception))
+                    read.assert_called_once_with(Subject(subject), lid)
+                    self.assertEqual(len(seen), 2)
+                    self.assertIsNot(seen[0], seen[1])
+
+
 class GrammarCsvDraftTests(unittest.TestCase):
     def setUp(self):
         self.grant, self.request = scope("grammar", TeacherAction.LESSON_DRAFT)

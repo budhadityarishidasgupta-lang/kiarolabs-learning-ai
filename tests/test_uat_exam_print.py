@@ -67,6 +67,25 @@ class PrintBoundaryTests(unittest.TestCase):
             read.assert_not_called()
             renderer.assert_not_called()
 
+    def test_revocation_after_render_blocks_both_documents(self):
+        for document in ExamPrintDocument:
+            verifier = Mock(side_effect=(True, True, False))
+            output = b"synthetic-rendered-bytes"
+            # Exercise the actual delivery boundary even when ReportLab is absent.
+            canvas = Mock()
+            def make_canvas(buffer):
+                buffer.write(output)
+                return canvas, (595, 842)
+            with self.subTest(document=document), patch(
+                "coach_foundation.uat_exam_print._canvas", side_effect=make_canvas
+            ), patch("coach_foundation.uat_exam_print._render_paper"), patch(
+                "coach_foundation.uat_exam_print._render_key"
+            ), self.assertRaises(TeacherAccessDenied):
+                render_fraction_exam_pdf(self.grant, self.request, "4", IDS, document,
+                                         enabled=True, verify_course_lesson=verifier)
+            canvas.save.assert_called_once()
+            self.assertEqual(verifier.call_count, 3)
+
     def test_invalid_document_never_reads_or_renders(self):
         with patch("coach_foundation.uat_exam_print.draft_fraction_exam") as draft, \
              patch("coach_foundation.uat_exam_print._canvas") as renderer:

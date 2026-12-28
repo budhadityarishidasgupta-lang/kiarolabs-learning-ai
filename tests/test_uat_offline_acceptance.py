@@ -19,7 +19,7 @@ MODULE = "coach_foundation.uat_offline_acceptance"
 PRINT_AVAILABLE = bool(find_spec("reportlab") and find_spec("pypdf"))
 COUNTS = {
     "approved_inventory": 28, "student_pregrade": 56, "student_outage": 16,
-    "student_denials": 12, "student_call_admission": 12, "student_delivery_boundary": 16, "teacher_review": 4, "maths_exam_draft": 10,
+    "student_denials": 12, "student_call_admission": 12, "student_delivery_boundary": 16, "teacher_review": 4, "teacher_delivery_boundary": 14, "maths_exam_draft": 10,
     "maths_print": 3, "teacher_denials": 33, "grammar_csv_preview": 7, "maths_csv_preview": 10, "admin_csv_review": 10, "admin_print_review": 10,
 }
 
@@ -180,6 +180,21 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.assert_no_live_claim(report)
         self.assertEqual(report["offline_status"], "FAIL")
         check = next(c for c in report["checks"] if c["name"] == "student_delivery_boundary")
+        self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
+
+    def test_teacher_delivery_bypass_is_not_an_offline_acceptance_pass(self):
+        from coach_foundation.uat_teacher_drafts import review_course_snapshot
+        def bypass(*args, **kwargs):
+            verifier = kwargs.get("verify_course_lesson")
+            if verifier is not None:
+                # Simulate ignoring a subsequent denial/mutating decision.
+                kwargs["verify_course_lesson"] = lambda *_: True
+            return review_course_snapshot(*args, **kwargs)
+        with patch(MODULE + ".review_course_snapshot", side_effect=bypass):
+            report = run_offline_acceptance()
+        self.assert_no_live_claim(report)
+        self.assertEqual(report["offline_status"], "FAIL")
+        check = next(c for c in report["checks"] if c["name"] == "teacher_delivery_boundary")
         self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
 
     def test_missing_optional_renderer_reports_blocked_not_pass(self):

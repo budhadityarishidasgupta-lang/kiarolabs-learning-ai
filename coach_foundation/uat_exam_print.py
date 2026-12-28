@@ -14,9 +14,11 @@ from io import BytesIO
 import re
 
 from coach_foundation.contracts import Subject
-from coach_foundation.teacher_gate import TeacherRequest, VerifiedTeacherGrant
+from coach_foundation.teacher_gate import TeacherAction, TeacherRequest, VerifiedTeacherGrant
 from coach_foundation.uat_curriculum import FixtureError, load_recovered_lesson
-from coach_foundation.uat_teacher_drafts import ExamDraft, VerifyCourseLesson, draft_fraction_exam
+from coach_foundation.uat_teacher_drafts import (
+    ExamDraft, VerifyCourseLesson, _bound_course_lesson_check, draft_fraction_exam,
+)
 
 
 class ExamPrintDocument(Enum):
@@ -194,6 +196,10 @@ def render_fraction_exam_pdf(
     """
     if type(document) is not ExamPrintDocument:
         raise FixtureError("select exactly one print document")
+    _, check_delivery = _bound_course_lesson_check(
+        grant, request, lesson_id, TeacherAction.EXAM_DRAFT, enabled=enabled,
+        verify_course_lesson=verify_course_lesson,
+    )
     draft = draft_fraction_exam(
         grant, request, lesson_id, question_ids, enabled=enabled,
         verify_course_lesson=verify_course_lesson,
@@ -208,7 +214,9 @@ def render_fraction_exam_pdf(
         canvas.setTitle("KiaroLabs Maths - draft teacher answer key")
         _render_key(canvas, width, height, key_rows, draft.lesson_id, draft.source)
     canvas.save()
-    return output.getvalue()
+    result = output.getvalue()
+    check_delivery()
+    return result
 
 
 class AdminPrintReviewDenied(PermissionError):
