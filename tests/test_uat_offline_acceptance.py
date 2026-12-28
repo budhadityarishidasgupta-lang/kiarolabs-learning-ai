@@ -20,7 +20,7 @@ PRINT_AVAILABLE = bool(find_spec("reportlab") and find_spec("pypdf"))
 COUNTS = {
     "approved_inventory": 28, "student_pregrade": 56, "student_outage": 16,
     "student_denials": 12, "teacher_review": 4, "maths_exam_draft": 10,
-    "maths_print": 3, "teacher_denials": 33, "grammar_csv_preview": 7,
+    "maths_print": 3, "teacher_denials": 33, "grammar_csv_preview": 7, "maths_csv_preview": 10,
 }
 
 
@@ -101,6 +101,32 @@ class OfflineAcceptanceTests(unittest.TestCase):
             self.assert_no_live_claim(report)
             self.assertEqual(report["offline_status"], "FAIL")
             check = next(c for c in report["checks"] if c["name"] == "grammar_csv_preview")
+            self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
+
+    def test_maths_csv_corruption_or_complete_import_header_fails_check(self):
+        from coach_foundation.uat_teacher_drafts import draft_maths_csv
+        def corrupt(field, value):
+            def callback(*args, **kwargs):
+                draft = draft_maths_csv(*args, **kwargs)
+                reader = csv.DictReader(io.StringIO(draft.csv_text), strict=True)
+                rows = list(reader)
+                rows[0][field] = value
+                columns = list(reader.fieldnames)
+                if field not in columns:
+                    columns.append(field)
+                out = io.StringIO(newline="")
+                writer = csv.DictWriter(out, fieldnames=columns)
+                writer.writeheader()
+                writer.writerows(rows)
+                return replace(draft, csv_text=out.getvalue())
+            return callback
+        for field, value in (("correct_option", "D"), ("topic", ""),
+                             ("difficulty", "Core"), ("question_id", "wrong-id")):
+            with self.subTest(field=field), patch(MODULE + ".draft_maths_csv", side_effect=corrupt(field, value)):
+                report = run_offline_acceptance()
+            self.assert_no_live_claim(report)
+            self.assertEqual(report["offline_status"], "FAIL")
+            check = next(c for c in report["checks"] if c["name"] == "maths_csv_preview")
             self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
 
     def test_missing_optional_renderer_reports_blocked_not_pass(self):

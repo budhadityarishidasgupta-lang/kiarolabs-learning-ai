@@ -14,7 +14,7 @@ from coach_foundation.teacher_gate import (
 )
 from coach_foundation.uat_curriculum import FixtureError, load_recovered_lesson, parse_recovered_lesson
 from coach_foundation.uat_teacher_drafts import (
-    draft_fraction_exam, draft_grammar_csv, review_course_snapshot,
+    draft_fraction_exam, draft_grammar_csv, draft_maths_csv, review_course_snapshot,
 )
 
 
@@ -303,6 +303,95 @@ class GrammarCsvDraftTests(unittest.TestCase):
             ), self.assertRaises(FixtureError):
                 draft_grammar_csv(self.grant, self.request, "10", enabled=True,
                                   verify_course_lesson=verify)
+
+
+class MathsCsvDraftTests(unittest.TestCase):
+    def setUp(self):
+        self.grant, self.request = scope("maths", TeacherAction.LESSON_DRAFT)
+
+    def test_exact_source_round_trip_and_missing_required_headers(self):
+        path = Path(__file__).resolve().parents[1] / "fixtures/uat/recovered/math.json"
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        source = json.loads(raw["raw"]["text"])[0]["lesson_content"]
+        with patch("coach_foundation.uat_teacher_drafts.load_recovered_lesson",
+                   wraps=load_recovered_lesson) as read:
+            draft = draft_maths_csv(self.grant, self.request, "4", enabled=True,
+                                    verify_course_lesson=verify)
+            read.assert_called_once_with(Subject.MATHS, "4")
+        self.assertEqual((draft.subject, draft.lesson_id, draft.question_count),
+                         (Subject.MATHS, "4", 10))
+        self.assertIs(draft.upload_allowed, False)
+        self.assertIn("do not upload", draft.review_status)
+        # Reference importer rejects missing column names before get_connection.
+        expected = ("question_id", "topic", "difficulty", "stem", "option_a", "option_b",
+                    "option_c", "option_d", "correct_option", "option_e", "explanation",
+                    "hint", "geometry_schema")
+        self.assertEqual(draft.expected_columns, expected)
+        self.assertEqual(draft.unresolved_columns, ("topic", "difficulty"))
+        reader = csv.DictReader(io.StringIO(draft.csv_text, newline=""), strict=True)
+        self.assertEqual(tuple(reader.fieldnames), tuple(c for c in expected if c not in ("topic", "difficulty")))
+        self.assertEqual(set(expected[:9]) - set(reader.fieldnames), {"topic", "difficulty"})
+        rows = list(reader)
+        self.assertEqual(len(rows), len(source))
+        for row, original in zip(rows, source, strict=True):
+            for field in ("question_id", "stem", "correct_option", "explanation", "hint"):
+                self.assertEqual(row[field], original[field])
+            self.assertEqual([row["option_" + letter] for letter in "abcde"], original["options"])
+            self.assertEqual(row["geometry_schema"], "")
+            self.assertIsNone(original["geometry_schema"])
+            self.assertNotIn(None, row)
+        self.assertNotIn(source[0]["explanation"], repr(draft))
+        self.assertNotIn(source[0]["question_id"], repr(draft))
+
+    def test_denial_precedes_fixture_read(self):
+        with patch("coach_foundation.uat_teacher_drafts.load_recovered_lesson") as loader:
+            for grant, request, lid, enabled, verifier in (
+                (self.grant, self.request, "4", False, verify),
+                (self.grant, self.request, "4", 1, verify),
+                (None, self.request, "4", True, verify),
+                (self.grant, self.request, "4", True, None),
+                (self.grant, self.request, "4", True, lambda *_: 1),
+                (self.grant, self.request, "4", True, lambda *_: False),
+                (self.grant, replace(self.request, teacher_id="student-a"), "4", True, verify),
+                (self.grant, replace(self.request, teacher_id="admin-a"), "4", True, verify),
+                (self.grant, replace(self.request, student_id="student-a"), "4", True, verify),
+                (self.grant, replace(self.request, course_id="other-course"), "4", True, verify),
+                (self.grant, replace(self.request, action=TeacherAction.EXAM_DRAFT), "4", True, verify),
+                (self.grant, self.request, "10", True, verify),
+                (*scope("grammar", TeacherAction.LESSON_DRAFT), "10", True, verify),
+            ):
+                with self.subTest(request=request, lesson=lid), self.assertRaises(TeacherAccessDenied):
+                    draft_maths_csv(grant, request, lid, enabled=enabled, verify_course_lesson=verifier)
+            loader.assert_not_called()
+
+    def test_unknown_lesson_tampered_snapshot_denied(self):
+        with self.assertRaises(FixtureError):
+            draft_maths_csv(self.grant, self.request, "bogus", enabled=True,
+                            verify_course_lesson=lambda *_: True)
+        with patch("pathlib.Path.read_bytes", return_value=b"unapproved"):
+            with self.assertRaisesRegex(FixtureError, "^approved fixture integrity check failed$"):
+                draft_maths_csv(self.grant, self.request, "4", enabled=True,
+                                verify_course_lesson=verify)
+
+    def test_invalid_key_or_content_or_identifier_collision_blocks_whole_preview(self):
+        lesson = load_recovered_lesson(Subject.MATHS, "4")
+        first, second = lesson.items[:2]
+        variants = (
+            (replace(first, answer=first.options[0]), *lesson.items[1:]),
+            (replace(first, options=("14/10", "7/5", "9/5", "7/25")), *lesson.items[1:]),
+            (replace(first, hint="=1+1"), *lesson.items[1:]),
+            (replace(first, explanation="  " + first.explanation), *lesson.items[1:]),
+            (replace(first, question_id=second.question_id), *lesson.items[1:]),
+            (replace(first, question_id="@formula"), *lesson.items[1:]),
+            (),
+        )
+        for items in variants:
+            with self.subTest(count=len(items)), patch(
+                "coach_foundation.uat_teacher_drafts.load_recovered_lesson",
+                return_value=replace(lesson, items=items),
+            ), self.assertRaises(FixtureError):
+                draft_maths_csv(self.grant, self.request, "4", enabled=True,
+                                verify_course_lesson=verify)
 
 
 if __name__ == "__main__":

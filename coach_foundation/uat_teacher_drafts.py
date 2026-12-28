@@ -275,3 +275,79 @@ def draft_grammar_csv(
         source_question_ids=tuple(item.question_id for item in lesson.items),
         csv_text=buffer.getvalue(),
     )
+
+
+# Existing MathSprint practice CSV template: AdminMathsUpload.tsx at
+# growth-leap-studio 645f4fe0c9ab3fddc489dcb1459f3fca15983d81 and
+# app/admin/repositories/math_practice_ingest_admin.py at membership-service
+# 215117e78a219262aeb3d1e2abb1ed691b224a0e. Reference source only.
+_MATHS_CSV_COLUMNS = (
+    "question_id", "topic", "difficulty", "stem", "option_a", "option_b",
+    "option_c", "option_d", "correct_option", "option_e", "explanation",
+    "hint", "geometry_schema",
+)
+_MATHS_UNRESOLVED = ("topic", "difficulty")
+_MATHS_PREVIEW_COLUMNS = tuple(c for c in _MATHS_CSV_COLUMNS if c not in _MATHS_UNRESOLVED)
+
+
+@dataclass(frozen=True)
+class MathsCsvDraft:
+    """Teacher-only preview with required importer columns deliberately absent."""
+    subject: Subject
+    lesson_id: str
+    question_count: int
+    csv_text: str = field(repr=False)
+    expected_columns: tuple[str, ...] = _MATHS_CSV_COLUMNS
+    unresolved_columns: tuple[str, ...] = _MATHS_UNRESOLVED
+    upload_allowed: bool = field(default=False, init=False)
+    review_status: str = "INCOMPLETE DRAFT - missing required columns; do not upload"
+
+
+def _maths_csv_cell(value: object) -> str:
+    if (type(value) is not str or not value or value != value.strip()
+            or value.startswith(("=", "+", "-", "@"))
+            or any(unicodedata.category(char).startswith("C") and char != "\n"
+                   for char in value)):
+        raise FixtureError("maths CSV content requires independent review")
+    return value
+
+
+def draft_maths_csv(
+    grant: VerifiedTeacherGrant, request: TeacherRequest, lesson_id: str,
+    *, enabled: bool = False,
+    verify_course_lesson: VerifyCourseLesson | None = None,
+) -> MathsCsvDraft:
+    """Map exact verified fraction rows without inventing topic/difficulty.
+
+    Never emit the complete import header with blank required values: the
+    reference importer uses pandas string conversion (blank -> 'nan') and
+    upserts by topic and globally by question_id. Omitting both required
+    columns makes that importer reject the preview before DB connection.
+    Course/lesson binding and safe independent ingestion review remain gates.
+    This is not an ingestion function or an uploadable artifact.
+    """
+    if not isinstance(request, TeacherRequest) or request.subject != Subject.MATHS.value:
+        raise TeacherAccessDenied("only verified maths CSV draft supported")
+    lesson = _authorized_lesson(
+        grant, request, lesson_id, TeacherAction.LESSON_DRAFT,
+        enabled=enabled, verify_course_lesson=verify_course_lesson,
+    )
+    rows = []
+    identifiers = set()
+    for item in lesson.items:
+        question_id = _maths_csv_cell(item.question_id)
+        if question_id in identifiers:
+            raise FixtureError("maths CSV question identifier collision requires review")
+        identifiers.add(question_id)
+        # Independently recompute, retaining the exact original option order.
+        key = "ABCD"[_verified_fraction_key(item)]
+        rows.append((question_id, _maths_csv_cell(item.source_text),
+                     *(_maths_csv_cell(option) for option in item.options), key,
+                     "", _maths_csv_cell(item.explanation), _maths_csv_cell(item.hint), ""))
+    if not rows:
+        raise FixtureError("maths CSV requires approved source rows")
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(_MATHS_PREVIEW_COLUMNS)
+    writer.writerows(rows)
+    return MathsCsvDraft(lesson.subject, lesson.lesson_id, len(rows), buffer.getvalue())

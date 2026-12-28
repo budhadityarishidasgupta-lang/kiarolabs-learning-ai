@@ -25,7 +25,7 @@ from coach_foundation.uat_exam_print import (
 )
 from coach_foundation.uat_student_context import StudentContextDenied
 from coach_foundation.uat_student_reply import request_student_reply
-from coach_foundation.uat_teacher_drafts import draft_fraction_exam, draft_grammar_csv, review_course_snapshot
+from coach_foundation.uat_teacher_drafts import draft_fraction_exam, draft_grammar_csv, draft_maths_csv, review_course_snapshot
 
 # Exact existing approved snapshot inventory; no new course or learner schema.
 _INVENTORY = (
@@ -218,6 +218,32 @@ def _grammar_csv_preview(lessons) -> int:
     return len(rows)
 
 
+def _maths_csv_preview(lessons) -> int:
+    lesson = next(x for x in lessons if x.subject is Subject.MATHS)
+    grant, req, verify = _teacher_scope(lesson, TeacherAction.LESSON_DRAFT)
+    draft = draft_maths_csv(grant, req, lesson.lesson_id,
+                            enabled=True, verify_course_lesson=verify)
+    _require(draft.subject is Subject.MATHS and draft.lesson_id == lesson.lesson_id
+             and draft.question_count == len(lesson.items) and draft.upload_allowed is False)
+    expected = ("question_id", "topic", "difficulty", "stem", "option_a", "option_b",
+                "option_c", "option_d", "correct_option", "option_e", "explanation",
+                "hint", "geometry_schema")
+    unresolved = ("topic", "difficulty")
+    _require(draft.expected_columns == expected and draft.unresolved_columns == unresolved)
+    reader = csv.DictReader(StringIO(draft.csv_text, newline=""), strict=True)
+    _require(tuple(reader.fieldnames) == tuple(c for c in expected if c not in unresolved))
+    rows = list(reader)
+    _require(len(rows) == len(lesson.items))
+    for row, item in zip(rows, lesson.items, strict=True):
+        _require(row["question_id"] == item.question_id and row["stem"] == item.source_text
+                 and row["explanation"] == item.explanation and row["hint"] == item.hint
+                 and row["option_e"] == row["geometry_schema"] == "")
+        _require(tuple(row["option_" + letter] for letter in "abcd") == item.options)
+        _require(row["correct_option"] in ("A", "B", "C", "D"))
+        _require(row["option_" + row["correct_option"].lower()] == item.answer)
+    return len(rows)
+
+
 def _maths_print(lessons) -> int:
     try:
         from pypdf import PdfReader
@@ -348,6 +374,7 @@ def run_offline_acceptance() -> dict:
             ("teacher_review", _teacher_review, 4, "Four scoped read-only course snapshots."),
             ("maths_exam_draft", _maths_draft, 10, "Authorized draft with separate key."),
             ("grammar_csv_preview", _grammar_csv_preview, 7, "Exact Grammar template round trip; incomplete mapping, upload disallowed; importer acceptance pending."),
+            ("maths_csv_preview", _maths_csv_preview, 10, "Exact Maths source rows; required topic/difficulty headers omitted; upload disallowed."),
             ("maths_print", _maths_print, 3, "Exact approved question/choice text and independently recalculated key in separate A4 PDFs; visual QC remains separate."),
             ("teacher_denials", _teacher_denials, 33, "Denied before fixture read/render; synthetic scope probes only."),
         ):
