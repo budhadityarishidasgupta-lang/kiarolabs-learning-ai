@@ -20,7 +20,7 @@ PRINT_AVAILABLE = bool(find_spec("reportlab") and find_spec("pypdf"))
 COUNTS = {
     "approved_inventory": 28, "student_pregrade": 56, "student_outage": 16,
     "student_denials": 12, "teacher_review": 4, "maths_exam_draft": 10,
-    "maths_print": 3, "teacher_denials": 33, "grammar_csv_preview": 7, "maths_csv_preview": 10, "admin_csv_review": 10,
+    "maths_print": 3, "teacher_denials": 33, "grammar_csv_preview": 7, "maths_csv_preview": 10, "admin_csv_review": 10, "admin_print_review": 10,
 }
 
 
@@ -44,7 +44,7 @@ class OfflineAcceptanceTests(unittest.TestCase):
         checks = {c["name"]: c for c in report["checks"]}
         self.assertEqual(set(checks), set(COUNTS))
         for name, count in COUNTS.items():
-            expected = "PASS" if name != "maths_print" or PRINT_AVAILABLE else "BLOCKED"
+            expected = "PASS" if name not in ("maths_print", "admin_print_review") or PRINT_AVAILABLE else "BLOCKED"
             self.assertEqual(checks[name]["status"], expected)
             self.assertEqual(checks[name]["completed_cases"], count if expected == "PASS" else 0)
 
@@ -139,6 +139,19 @@ class OfflineAcceptanceTests(unittest.TestCase):
         self.assert_no_live_claim(report)
         self.assertEqual(report["offline_status"], "FAIL")
         check = next(c for c in report["checks"] if c["name"] == "admin_csv_review")
+        self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
+
+    @unittest.skipUnless(PRINT_AVAILABLE, "Existing local PDF tools required")
+    def test_admin_print_wrong_summary_not_a_pass(self):
+        from coach_foundation.uat_exam_print import review_admin_fraction_pdf
+        def corrupt(*args, **kwargs):
+            report = review_admin_fraction_pdf(*args, **kwargs)
+            return replace(report, page_count=report.page_count + 1)
+        with patch(MODULE + ".review_admin_fraction_pdf", side_effect=corrupt):
+            report = run_offline_acceptance()
+        self.assert_no_live_claim(report)
+        self.assertEqual(report["offline_status"], "FAIL")
+        check = next(c for c in report["checks"] if c["name"] == "admin_print_review")
         self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
 
     def test_missing_optional_renderer_reports_blocked_not_pass(self):

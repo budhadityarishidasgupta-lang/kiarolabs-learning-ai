@@ -1,12 +1,12 @@
 """Offline-only local print proof. Optional renderer tests require existing tools."""
-from dataclasses import replace
+from dataclasses import asdict, replace
 from fractions import Fraction
 from importlib.util import find_spec
 from io import BytesIO
 import re
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from coach_foundation.contracts import Subject
 from coach_foundation.teacher_gate import (
@@ -14,7 +14,8 @@ from coach_foundation.teacher_gate import (
 )
 from coach_foundation.uat_curriculum import FixtureError, load_recovered_lesson
 from coach_foundation.uat_exam_print import (
-    ExamPrintDocument, PrintProofUnavailable, render_fraction_exam_pdf,
+    AdminPrintReviewDenied, ExamPrintDocument, PrintProofUnavailable,
+    render_fraction_exam_pdf, review_admin_fraction_pdf,
 )
 from coach_foundation.uat_teacher_drafts import draft_fraction_exam
 
@@ -231,6 +232,123 @@ class LocalPdfProofTests(unittest.TestCase):
             self.assertEqual(len(key.pages), 1)
             key_text = key.pages[0].extract_text()
             self.assertEqual(re.findall(r"FRAC_Q\d+", key_text), list(ids))
+
+
+class AdminPrintBoundaryTests(unittest.TestCase):
+    def test_denial_precedes_source_and_parser_for_all_scope_dimensions(self):
+        for document in ExamPrintDocument:
+            scope = (Subject.MATHS, "qc-course", "4", IDS, document)
+            decision = lambda *args: args == scope
+            other = (ExamPrintDocument.TEACHER_ANSWER_KEY if document is ExamPrintDocument.STUDENT_PAPER
+                     else ExamPrintDocument.STUDENT_PAPER)
+            def broken(*args):
+                raise RuntimeError("internal detail")
+            cases = [
+                (scope, {}), (scope, {"enabled": 1, "authorize_admin": decision}),
+                (scope, {"enabled": True}),
+                (scope, {"enabled": True, "authorize_admin": lambda *_: False}),
+                (scope, {"enabled": True, "authorize_admin": lambda *_: 1}),
+                (scope, {"enabled": True, "authorize_admin": broken}),
+            ]
+            for bad in ((Subject.GRAMMAR, *scope[1:]), ("maths", *scope[1:]),
+                        (scope[0], "other-course", *scope[2:]), (*scope[:2], "10", *scope[3:]),
+                        (*scope[:3], IDS[::-1], document), (*scope[:3], (), document),
+                        (*scope[:3], (IDS[0], IDS[0]), document), (*scope[:4], other),
+                        (*scope[:4], document.value)):
+                cases.append((bad, {"enabled": True, "authorize_admin": decision}))
+            with patch("coach_foundation.uat_exam_print.load_recovered_lesson") as read,                  patch("coach_foundation.uat_exam_print._review_pdf_reader") as parser:
+                for args, kwargs in cases:
+                    with self.subTest(document=document, args=args), self.assertRaises(AdminPrintReviewDenied) as cm:
+                        review_admin_fraction_pdf(*args, b"unread", **kwargs)
+                    self.assertNotIn("internal detail", str(cm.exception))
+                read.assert_not_called(); parser.assert_not_called()
+
+    def test_bounded_artifact_and_missing_source_before_parser(self):
+        args = (Subject.MATHS, "qc-course", "4", IDS, ExamPrintDocument.STUDENT_PAPER)
+        with patch("coach_foundation.uat_exam_print.load_recovered_lesson") as read,              patch("coach_foundation.uat_exam_print._review_pdf_reader") as parser:
+            for data in (b"", b"not-PDF", "%PDF-", b"%PDF-" + b"x" * 65536):
+                with self.assertRaises(FixtureError):
+                    review_admin_fraction_pdf(*args, data, enabled=True, authorize_admin=lambda *_: True)
+            read.assert_not_called(); parser.assert_not_called()
+        with patch("pathlib.Path.read_bytes", return_value=b"unapproved"),              patch("coach_foundation.uat_exam_print._review_pdf_reader") as parser:
+            with self.assertRaisesRegex(FixtureError, "^approved fixture integrity check failed$"):
+                review_admin_fraction_pdf(*args, b"%PDF-", enabled=True, authorize_admin=lambda *_: True)
+            parser.assert_not_called()
+
+    def test_missing_local_verifier_is_blocked_not_fallback(self):
+        with patch.dict(sys.modules, {"pypdf": None}):
+            with self.assertRaisesRegex(PrintProofUnavailable, "local PDF verifier"):
+                review_admin_fraction_pdf(Subject.MATHS, "qc-course", "4", IDS,
+                                           ExamPrintDocument.STUDENT_PAPER, b"%PDF-",
+                                           enabled=True, authorize_admin=lambda *_: True)
+
+
+@unittest.skipUnless(find_spec("reportlab") and find_spec("pypdf"), "Existing local print tools required")
+class AdminPrintReviewTests(unittest.TestCase):
+    def render(self, document, ids=IDS):
+        g, r = scope()
+        return render_fraction_exam_pdf(g, r, "4", ids, document,
+                                        enabled=True, verify_course_lesson=verify)
+
+    def review(self, doc, data, ids=IDS, auth=None):
+        return review_admin_fraction_pdf(Subject.MATHS, "qc-course", "4", ids, doc, data,
+                                         enabled=True, authorize_admin=auth or (lambda *_: True))
+
+    def test_single_document_authorized_exact_scope_and_summary_only(self):
+        for ids in (IDS, IDS[::-1][:6], IDS[2:3]):
+            for document in ExamPrintDocument:
+                data = self.render(document, ids)
+                auth = Mock(return_value=True)
+                with patch("coach_foundation.uat_exam_print.load_recovered_lesson", wraps=load_recovered_lesson) as read:
+                    result = self.review(document, data, ids, auth)
+                    read.assert_called_once_with(Subject.MATHS, "4")
+                auth.assert_called_once_with(Subject.MATHS, "qc-course", "4", ids, document)
+                pages = (len(ids)+4)//5 if document is ExamPrintDocument.STUDENT_PAPER else 1
+                self.assertEqual(asdict(result), {
+                    "subject": Subject.MATHS, "lesson_id": "4", "document": document,
+                    "question_count": len(ids), "page_count": pages, "publish_allowed": False,
+                    "status": "SOURCE_MATCHED_DRAFT",
+                })
+                self.assertNotIn("FRAC_Q", repr(result))
+
+    def test_wrong_document_selection_content_and_malformed_pdf_denied(self):
+        paper, key = self.render(ExamPrintDocument.STUDENT_PAPER), self.render(ExamPrintDocument.TEACHER_ANSWER_KEY)
+        for doc, data, ids in ((ExamPrintDocument.STUDENT_PAPER, key, IDS),
+                               (ExamPrintDocument.TEACHER_ANSWER_KEY, paper, IDS),
+                               (ExamPrintDocument.STUDENT_PAPER, paper, IDS[::-1]),
+                               (ExamPrintDocument.TEACHER_ANSWER_KEY, key, IDS[::-1]),
+                               (ExamPrintDocument.STUDENT_PAPER, paper, IDS[:5]),
+                               (ExamPrintDocument.STUDENT_PAPER, paper[:-30], IDS)):
+            with self.subTest(doc=doc, count=len(ids)), self.assertRaises(FixtureError):
+                self.review(doc, data, ids)
+        # A deliberately altered in-memory renderer result is internally
+        # plausible but not from the exact selected curriculum. No new sample.
+        from coach_foundation import uat_exam_print as module
+        original = module._render_paper
+        def swap(canvas, width, height, rows):
+            stem, opts = rows[0]
+            original(canvas, width, height, ((stem, (opts[1], opts[0], *opts[2:])), *rows[1:]))
+        with patch.object(module, "_render_paper", side_effect=swap):
+            bad = self.render(ExamPrintDocument.STUDENT_PAPER)
+        with self.assertRaisesRegex(FixtureError, "^print source content mismatch$"):
+            self.review(ExamPrintDocument.STUDENT_PAPER, bad)
+
+    def test_hidden_metadata_or_active_catalog_or_page_attachments_fail_closed(self):
+        from pypdf import PdfReader
+        from pypdf.generic import NameObject, TextStringObject, DictionaryObject, ArrayObject
+        doc = ExamPrintDocument.STUDENT_PAPER
+        data = self.render(doc)
+        for mutate in (
+            lambda pdf: pdf.trailer["/Info"].__setitem__(NameObject("/Subject"), TextStringObject("unexpected")),
+            lambda pdf: pdf.trailer["/Root"].__setitem__(NameObject("/OpenAction"), DictionaryObject()),
+            lambda pdf: pdf.pages[0].__setitem__(NameObject("/Annots"), ArrayObject()),
+            lambda pdf: pdf.pages[0]["/Resources"].__setitem__(NameObject("/XObject"), DictionaryObject()),
+        ):
+            reader = PdfReader(BytesIO(data), strict=True)
+            mutate(reader)
+            with patch("coach_foundation.uat_exam_print._review_pdf_reader", return_value=reader):
+                with self.assertRaises(FixtureError):
+                    self.review(doc, data)
 
 
 if __name__ == "__main__":

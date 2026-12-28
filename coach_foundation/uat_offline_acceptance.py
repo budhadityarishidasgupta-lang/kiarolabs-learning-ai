@@ -22,7 +22,8 @@ from coach_foundation.teacher_gate import (
 )
 from coach_foundation.uat_curriculum import load_recovered_lesson
 from coach_foundation.uat_exam_print import (
-    ExamPrintDocument, PrintProofUnavailable, render_fraction_exam_pdf,
+    AdminPrintReviewDenied, ExamPrintDocument, PrintProofUnavailable,
+    render_fraction_exam_pdf, review_admin_fraction_pdf,
 )
 from coach_foundation.uat_student_context import StudentContextDenied
 from coach_foundation.uat_student_reply import request_student_reply
@@ -339,6 +340,37 @@ def _maths_print(lessons) -> int:
     return len(paper_pdf.pages) + len(key_pdf.pages)
 
 
+def _admin_print_review(lessons) -> int:
+    lesson = next(x for x in lessons if x.subject is Subject.MATHS)
+    grant, req, verify = _teacher_scope(lesson, TeacherAction.EXAM_DRAFT)
+    ids = tuple(item.question_id for item in lesson.items)
+    cases = 0
+    for document, pages in ((ExamPrintDocument.STUDENT_PAPER, 2), (ExamPrintDocument.TEACHER_ANSWER_KEY, 1)):
+        data = render_fraction_exam_pdf(grant, req, lesson.lesson_id, ids, document,
+                                        enabled=True, verify_course_lesson=verify)
+        scope = (Subject.MATHS, req.course_id, lesson.lesson_id, ids, document)
+        decision = Mock(side_effect=lambda *args: args == scope)
+        result = review_admin_fraction_pdf(*scope, data, enabled=True, authorize_admin=decision)
+        _require(decision.call_count == 1 and decision.call_args.args == scope)
+        _require(result.subject is Subject.MATHS and result.lesson_id == lesson.lesson_id
+                 and result.document is document and result.question_count == len(ids)
+                 and result.page_count == pages and result.publish_allowed is False
+                 and result.status == "SOURCE_MATCHED_DRAFT")
+        cases += 1
+        with patch("coach_foundation.uat_exam_print.load_recovered_lesson") as read,              patch("coach_foundation.uat_exam_print._review_pdf_reader") as parser:
+            for denial in (None, lambda *_: False, lambda *_: 1):
+                _expect_denied(lambda: review_admin_fraction_pdf(*scope, data, enabled=True,
+                                                                 authorize_admin=denial), AdminPrintReviewDenied)
+                cases += 1
+            other_doc = (ExamPrintDocument.TEACHER_ANSWER_KEY if document is ExamPrintDocument.STUDENT_PAPER
+                         else ExamPrintDocument.STUDENT_PAPER)
+            _expect_denied(lambda: review_admin_fraction_pdf(*scope[:4], other_doc, data, enabled=True,
+                                                             authorize_admin=decision), AdminPrintReviewDenied)
+            cases += 1
+            _require(read.call_count == parser.call_count == 0)
+    return cases
+
+
 def _teacher_denials(lessons) -> int:
     maths = next(x for x in lessons if x.subject is Subject.MATHS)
     ids = tuple(item.question_id for item in maths.items)
@@ -408,6 +440,7 @@ def run_offline_acceptance() -> dict:
             ("maths_csv_preview", _maths_csv_preview, 10, "Exact Maths source rows; required topic/difficulty headers omitted; upload disallowed."),
             ("admin_csv_review", _admin_csv_review, 10, "Separate synthetic admin authorization and scoped source review; non-publishable summary only."),
             ("maths_print", _maths_print, 3, "Exact approved question/choice text and independently recalculated key in separate A4 PDFs; visual QC remains separate."),
+            ("admin_print_review", _admin_print_review, 10, "Separate synthetic admin scope for each PDF document; exact-source summary only, no publication."),
             ("teacher_denials", _teacher_denials, 33, "Denied before fixture read/render; synthetic scope probes only."),
         ):
             checks.append(_run_check(name, test, lessons, expected_count, evidence))
