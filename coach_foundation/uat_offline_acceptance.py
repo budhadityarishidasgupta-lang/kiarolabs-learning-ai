@@ -26,7 +26,7 @@ from coach_foundation.uat_exam_print import (
     render_fraction_exam_pdf, review_admin_fraction_pdf,
 )
 from coach_foundation.uat_student_context import StudentContextDenied
-from coach_foundation.uat_student_reply import request_student_reply
+from coach_foundation.uat_student_reply import ProviderCallStage, request_student_reply
 from coach_foundation.uat_teacher_drafts import draft_fraction_exam, draft_grammar_csv, draft_maths_csv, review_course_snapshot
 
 # Exact existing approved snapshot inventory; no new course or learner schema.
@@ -96,6 +96,7 @@ def _student_pregrade(lessons) -> int:
                 result = request_student_reply(
                     *scope, enabled=True, authorize=lambda *args: args == scope,
                     provider=provider, safety_review=review,
+                    admit_call=lambda stage, *args: isinstance(stage, ProviderCallStage) and args == scope,
                 )
                 _require(result == proposal and provider.call_count == review.call_count == 1)
                 _require(review.call_args.args == (provider.call_args.args[0], proposal))
@@ -111,7 +112,8 @@ def _student_outage(lessons) -> int:
             for provider in (None, Mock(side_effect=RuntimeError("offline simulated outage"))):
                 review = Mock(return_value=True)
                 result = request_student_reply(*scope, enabled=True, authorize=lambda *args: args == scope,
-                                               provider=provider, safety_review=review)
+                                               provider=provider, safety_review=review,
+                                               admit_call=lambda stage, *args: isinstance(stage, ProviderCallStage) and args == scope)
                 _require(result.mode is mode and result.source_question_id == scope[2])
                 _require(result.refusal_reason == "coach_unavailable" and not result.follow_up_question)
                 _require("unavailable" in result.message and "simulated outage" not in result.message)
@@ -119,6 +121,41 @@ def _student_outage(lessons) -> int:
                 if provider is not None:
                     _require(provider.call_count == 1)
                 cases += 1
+    return cases
+
+
+def _student_call_admission(lessons) -> int:
+    # Synthetic test decisions only, not a budget meter or provider activation.
+    cases = 0
+    for lesson in lessons:
+        item = lesson.items[0]
+        scope = (lesson.subject, lesson.lesson_id, item.question_id, Mode.HINT)
+        proposal = CoachReply(scope[3], scope[2], _STUB_TEXT)
+        for verdicts, expected_provider, expected_review in (
+            ([False], 0, 0), ([True, False], 1, 0), ([True, True], 1, 1),
+        ):
+            call_order = []
+            decision = iter(verdicts)
+            def admit(stage, *args):
+                _require(args == scope)
+                call_order.append(stage)
+                return next(decision)
+            def provider(context):
+                call_order.append("provider")
+                return proposal
+            def review(context, reply):
+                call_order.append("review")
+                return reply == proposal
+            result = request_student_reply(*scope, enabled=True, authorize=lambda *args: args == scope,
+                                           provider=provider, safety_review=review, admit_call=admit)
+            expected = [ProviderCallStage.COACH]
+            if expected_provider:
+                expected.extend(("provider", ProviderCallStage.SAFETY_REVIEW))
+            if expected_review:
+                expected.append("review")
+            _require(call_order == expected)
+            _require(result == proposal if expected_review else result.refusal_reason == "coach_unavailable")
+            cases += 1
     return cases
 
 
@@ -433,6 +470,7 @@ def run_offline_acceptance() -> dict:
         for name, test, expected_count, evidence in (
             ("student_pregrade", _student_pregrade, 56, "Exact HINT/EXPLAIN scope; fixed provider and structural review test doubles."),
             ("student_outage", _student_outage, 16, "Absent/throwing provider test doubles; neutral fallback."),
+            ("student_call_admission", _student_call_admission, 12, "Separate synthetic operation admission before provider and reviewer; mid-request revocation blocks review."),
             ("student_denials", _student_denials, 12, "Denied before read/provider/reviewer; synthetic decisions only."),
             ("teacher_review", _teacher_review, 4, "Four scoped read-only course snapshots."),
             ("maths_exam_draft", _maths_draft, 10, "Authorized draft with separate key."),

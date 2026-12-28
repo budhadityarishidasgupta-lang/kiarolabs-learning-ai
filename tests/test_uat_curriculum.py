@@ -141,12 +141,12 @@ class RecoveredCurriculumTests(unittest.TestCase):
         modified = raw + b" "
         lesson = load_recovered_lesson(Subject.MATHS, "4")
         qid = lesson.items[0].question_id
-        provider, safety_review = Mock(), Mock()
+        provider, safety_review, admission = Mock(), Mock(), Mock(return_value=True)
         student_scope = (Subject.MATHS, "4", qid, Mode.HINT)
         with patch("pathlib.Path.read_bytes", return_value=modified):
             with self.assertRaisesRegex(FixtureError, "^approved fixture integrity check failed$"):
                 request_student_reply(*student_scope, enabled=True, authorize=lambda *args: args == student_scope,
-                                      provider=provider, safety_review=safety_review)
+                                      provider=provider, safety_review=safety_review, admit_call=admission)
             for action in (TeacherAction.COURSE_REVIEW, TeacherAction.EXAM_DRAFT):
                 grant = VerifiedTeacherGrant("offline-teacher", Subject.MATHS.value,
                                              frozenset({"offline-course"}), frozenset(), frozenset({action}))
@@ -161,6 +161,7 @@ class RecoveredCurriculumTests(unittest.TestCase):
                         draft_fraction_exam(grant, req, "4", (qid,), enabled=True, verify_course_lesson=verify)
         provider.assert_not_called()
         safety_review.assert_not_called()
+        admission.assert_not_called()
 
     def test_exact_question_scope_no_fallback(self):
         lesson = load_recovered_lesson(Subject.SPELLING, "869")

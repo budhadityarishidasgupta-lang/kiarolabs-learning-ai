@@ -7,15 +7,21 @@ from unittest.mock import Mock, patch
 from coach_foundation.contracts import CoachContext, CoachReply, Mode, Subject
 from coach_foundation.uat_curriculum import load_recovered_lesson
 from coach_foundation.uat_student_context import StudentContextDenied
-from coach_foundation.uat_student_reply import request_student_reply
+from coach_foundation.uat_student_reply import ProviderCallStage, request_student_reply
 
 SCOPE = (Subject.SPELLING, "869", "932", Mode.HINT)
 
 
-def invoke(scope=SCOPE, *, provider=None, review=None, authorize=None, enabled=True):
+def _offline_admission(stage, *scope):
+    # Synthetic admission ONLY; no real cost control or provider.
+    return isinstance(stage, ProviderCallStage)
+
+
+def invoke(scope=SCOPE, *, provider=None, review=None, authorize=None, enabled=True,
+           admit_call=_offline_admission):
     return request_student_reply(
         *scope, authorize=(authorize if authorize is not None else lambda *args: args == scope),
-        enabled=enabled, provider=provider, safety_review=review,
+        enabled=enabled, provider=provider, safety_review=review, admit_call=admit_call,
     )
 
 
@@ -26,6 +32,77 @@ class StudentReplyTests(unittest.TestCase):
         self.assertEqual(result.refusal_reason, "coach_unavailable")
         self.assertIn("unavailable", result.message)
         self.assertEqual(result.follow_up_question, "")
+
+    def test_missing_denied_nonliteral_or_throwing_admission_never_invokes_provider(self):
+        def broken(*args):
+            raise RuntimeError("private budget detail")
+        for admission in (None, True, lambda *_: False, lambda *_: 1,
+                          lambda *_: "approved", broken):
+            provider, review = Mock(), Mock()
+            result = invoke(provider=provider, review=review, admit_call=admission)
+            self.assert_fallback(result)
+            self.assertNotIn("budget", result.message)
+            provider.assert_not_called(); review.assert_not_called()
+        for use_provider in (True, False):
+            provider, review = Mock(), Mock()
+            self.assert_fallback(invoke(provider=provider, review=review,
+                                        admit_call=provider if use_provider else review))
+            provider.assert_not_called(); review.assert_not_called()
+        shared = Mock(return_value=True)
+        provider, review = Mock(), Mock()
+        self.assert_fallback(invoke(provider=provider, review=review, authorize=shared, admit_call=shared))
+        shared.assert_called_once_with(*SCOPE)
+        provider.assert_not_called(); review.assert_not_called()
+
+    def test_admission_order_exact_scope_and_no_payload(self):
+        for scope in (SCOPE, (Subject.SYNONYMS, "1", "1", Mode.EXPLAIN),
+                      (Subject.MATHS, "4", "FRAC_Q01", Mode.HINT),
+                      (Subject.GRAMMAR, "10", "342", Mode.EXPLAIN)):
+            proposal = CoachReply(scope[3], scope[2], "Think carefully about the question.")
+            events = []
+            def auth(*args):
+                events.append("authorize")
+                return args == scope
+            def admit(stage, *args):
+                self.assertEqual(args, scope)
+                events.append(stage)
+                return True
+            def provider(context):
+                events.append("provider")
+                return proposal
+            def review(context, reply):
+                events.append("review")
+                return reply == proposal
+            self.assertEqual(invoke(scope, provider=provider, review=review,
+                                    authorize=auth, admit_call=admit), proposal)
+            self.assertEqual(events, ["authorize", ProviderCallStage.COACH, "provider",
+                                      ProviderCallStage.SAFETY_REVIEW, "review"])
+
+    def test_revocation_or_failed_second_admission_never_calls_review_or_retries(self):
+        proposal = CoachReply(Mode.HINT, "932", "Think carefully about the question.")
+        for verdict in (False, None, 1, "approved", RuntimeError("private quota detail")):
+            provider, review = Mock(return_value=proposal), Mock(return_value=True)
+            admission = Mock(side_effect=[True, verdict])
+            result = invoke(provider=provider, review=review, admit_call=admission)
+            self.assert_fallback(result)
+            self.assertNotIn("quota", result.message)
+            provider.assert_called_once(); review.assert_not_called()
+            self.assertEqual([x.args for x in admission.call_args_list], [
+                (ProviderCallStage.COACH, *SCOPE), (ProviderCallStage.SAFETY_REVIEW, *SCOPE)])
+
+    def test_denied_learner_or_rejected_response_does_not_spend_second_admission(self):
+        admission = Mock(return_value=True)
+        provider, review = Mock(), Mock()
+        with self.assertRaises(StudentContextDenied):
+            invoke(provider=provider, review=review, authorize=lambda *_: False, admit_call=admission)
+        admission.assert_not_called(); provider.assert_not_called(); review.assert_not_called()
+        for reply in (CoachReply(Mode.HINT, "932", "Try preserve."), None,
+                      RuntimeError("private outage")):
+            admission.reset_mock(); provider.reset_mock(); review.reset_mock()
+            provider.side_effect = [reply]
+            self.assert_fallback(invoke(provider=provider, review=review, admit_call=admission))
+            admission.assert_called_once_with(ProviderCallStage.COACH, *SCOPE)
+            provider.assert_called_once(); review.assert_not_called()
 
     def test_denial_precedes_all_reads_and_callbacks(self):
         provider = Mock()

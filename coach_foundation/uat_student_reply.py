@@ -8,6 +8,7 @@ semantic correctness/safety and independence require external verification.
 This module is not a live runtime, token verifier or release authorization.
 """
 from collections.abc import Callable
+from enum import Enum
 from fractions import Fraction
 import re
 import unicodedata
@@ -167,30 +168,53 @@ def _well_formed(context: CoachContext, reply: object) -> bool:
     return True
 
 
+class ProviderCallStage(Enum):
+    """Potential external operations requiring separate trusted admission."""
+    COACH = "coach"
+    SAFETY_REVIEW = "safety_review"
+
+
 def request_student_reply(
     subject: Subject, lesson_id: str, question_id: str, mode: Mode,
     *, authorize: Callable[[Subject, str, str, Mode], bool] | None = None,
     enabled: bool = False,
     provider: Callable[[CoachContext], CoachReply] | None = None,
     safety_review: Callable[[CoachContext, CoachReply], bool] | None = None,
+    admit_call: Callable[[ProviderCallStage, Subject, str, str, Mode], bool] | None = None,
 ) -> CoachReply:
     """Authorize before reads or callbacks; accept only independently reviewed output.
 
-    No adapter is invoked without both trusted callbacks. Missing/failed/rejected
-    model results yield a fixed fallback, with no exception details or raw
-    provider text. MISTAKE and unsupported subjects remain denied by the context
-    boundary. The caller must enforce approved provider controls and timeouts;
-    no production or paid provider is configured here.
+    No provider or safety adjudicator is invoked without separate, current
+    trusted admission for that operation and the exact authorized scope.
+    The future server must supply a distinct admission callback bound to its
+    independently verified isolated runtime, hard spending cap/reservation and
+    kill switch (atomic where needed), not a client flag, model output or
+    static True. The actual provider still must enforce its own hard limit,
+    timeout and cancellation; this local seam is neither a meter nor evidence
+    those controls exist. Offline test decisions do not enable a live provider.
+    Missing/failed/rejected controls or model results yield a fixed fallback,
+    with no exception details or raw provider text. MISTAKE and unsupported
+    subjects remain denied by the context boundary.
     """
     context, item = _authorized_student_material(
         subject, lesson_id, question_id, mode, authorize=authorize, enabled=enabled,
     )
-    if not callable(provider) or not callable(safety_review) or provider is safety_review:
+    if (not callable(provider) or not callable(safety_review) or provider is safety_review
+            or not callable(admit_call) or admit_call is provider or admit_call is safety_review
+            or admit_call is authorize):
         return _fallback(context)
+    scope = (context.subject, context.lesson_id, context.question_id, context.mode)
     try:
+        # Admission receives identifiers only, never curriculum text, answers,
+        # model output or credentials. Recheck between potentially costly calls
+        # so a revoked kill switch or exhausted budget cannot start review.
+        if admit_call(ProviderCallStage.COACH, *scope) is not True:
+            return _fallback(context)
         reply = provider(context)
         if (not _well_formed(context, reply) or _contains_internal_metadata(reply)
                 or _leaks_answer(context.subject, item, reply)):
+            return _fallback(context)
+        if admit_call(ProviderCallStage.SAFETY_REVIEW, *scope) is not True:
             return _fallback(context)
         if safety_review(context, reply) is not True:
             return _fallback(context)
