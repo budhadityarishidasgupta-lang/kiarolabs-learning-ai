@@ -159,6 +159,55 @@ def _student_call_admission(lessons) -> int:
     return cases
 
 
+def _student_delivery_boundary(lessons) -> int:
+    # Separate from provider admission: current learner authorization and
+    # callback integrity must hold throughout the entire response lifecycle.
+    cases = 0
+    for lesson in lessons:
+        scope = (lesson.subject, lesson.lesson_id, lesson.items[0].question_id, Mode.HINT)
+        for scenario in ("provider_revoked", "review_revoked", "provider_mutated", "review_mutated"):
+            permitted = True
+            events = []
+
+            def authorize(*args):
+                return permitted and args == scope
+
+            def admit(stage, *args):
+                _require(args == scope)
+                events.append(stage)
+                return True
+
+            def provider(context):
+                nonlocal permitted
+                events.append("provider")
+                if scenario == "provider_revoked":
+                    permitted = False
+                if scenario == "provider_mutated":
+                    object.__setattr__(context, "question_id", "synthetic-other")
+                return CoachReply(context.mode, context.question_id, _STUB_TEXT)
+
+            def review(context, reply):
+                nonlocal permitted
+                events.append("review")
+                if scenario == "review_revoked":
+                    permitted = False
+                if scenario == "review_mutated":
+                    object.__setattr__(reply, "message", "unreviewed synthetic content")
+                return True
+
+            result = request_student_reply(*scope, enabled=True, authorize=authorize,
+                                           provider=provider, safety_review=review, admit_call=admit)
+            expected = [ProviderCallStage.COACH, "provider"]
+            if scenario.startswith("review"):
+                expected.extend([ProviderCallStage.SAFETY_REVIEW, "review"])
+            _require(events == expected)
+            _require(result.refusal_reason == "coach_unavailable" and
+                     result.source_question_id == scope[2] and result.mode is scope[3] and
+                     not result.follow_up_question and "unavailable" in result.message)
+            cases += 1
+    return cases
+
+
 def _expect_denied(call, expected):
     try:
         call()
@@ -471,6 +520,7 @@ def run_offline_acceptance() -> dict:
             ("student_pregrade", _student_pregrade, 56, "Exact HINT/EXPLAIN scope; fixed provider and structural review test doubles."),
             ("student_outage", _student_outage, 16, "Absent/throwing provider test doubles; neutral fallback."),
             ("student_call_admission", _student_call_admission, 12, "Separate synthetic operation admission before provider and reviewer; mid-request revocation blocks review."),
+            ("student_delivery_boundary", _student_delivery_boundary, 16, "Revoked synthetic learner scope or callback mutation blocks provider/reviewer/delivery; exact original scope retained."),
             ("student_denials", _student_denials, 12, "Denied before read/provider/reviewer; synthetic decisions only."),
             ("teacher_review", _teacher_review, 4, "Four scoped read-only course snapshots."),
             ("maths_exam_draft", _maths_draft, 10, "Authorized draft with separate key."),

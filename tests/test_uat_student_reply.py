@@ -75,8 +75,9 @@ class StudentReplyTests(unittest.TestCase):
                 return reply == proposal
             self.assertEqual(invoke(scope, provider=provider, review=review,
                                     authorize=auth, admit_call=admit), proposal)
-            self.assertEqual(events, ["authorize", ProviderCallStage.COACH, "provider",
-                                      ProviderCallStage.SAFETY_REVIEW, "review"])
+            self.assertEqual(events, ["authorize", "authorize", ProviderCallStage.COACH,
+                                      "authorize", "provider", "authorize",
+                                      ProviderCallStage.SAFETY_REVIEW, "authorize", "review", "authorize"])
 
     def test_revocation_or_failed_second_admission_never_calls_review_or_retries(self):
         proposal = CoachReply(Mode.HINT, "932", "Think carefully about the question.")
@@ -103,6 +104,100 @@ class StudentReplyTests(unittest.TestCase):
             self.assert_fallback(invoke(provider=provider, review=review, admit_call=admission))
             admission.assert_called_once_with(ProviderCallStage.COACH, *SCOPE)
             provider.assert_called_once(); review.assert_not_called()
+
+    def test_learner_revocation_before_each_external_call_or_delivery(self):
+        proposal = CoachReply(Mode.HINT, "932", "Think carefully about the question.")
+        # One initial selection grant plus five current read-only checks. No
+        # additional admission/model/reviewer after the exact revoked stage.
+        for denied_check, expected_admissions, expected_provider, expected_review in (
+            (2, 0, 0, 0), (3, 1, 0, 0), (4, 1, 1, 0),
+            (5, 2, 1, 0), (6, 2, 1, 1),
+        ):
+            for denial in (False, None, 1, "student", RuntimeError("private identity detail")):
+                with self.subTest(denied_check=denied_check, denial=type(denial)):
+                    authorize = Mock(side_effect=[True] * (denied_check - 1) + [denial])
+                    admit = Mock(return_value=True)
+                    provider, review = Mock(return_value=proposal), Mock(return_value=True)
+                    result = invoke(provider=provider, review=review, authorize=authorize, admit_call=admit)
+                    self.assert_fallback(result)
+                    self.assertNotIn("identity", result.message)
+                    self.assertEqual(admit.call_count, expected_admissions)
+                    self.assertEqual(provider.call_count, expected_provider)
+                    self.assertEqual(review.call_count, expected_review)
+                    self.assertEqual([x.args for x in authorize.call_args_list], [SCOPE] * denied_check)
+
+    def test_provider_revoke_student_stops_reviewer_and_review_revoke_stops_delivery(self):
+        for stage in ("provider", "review"):
+            allowed = True
+            events = []
+            def authorize(*scope):
+                return allowed and scope == SCOPE
+            def admission(stage, *scope):
+                events.append(stage)
+                return True
+            def provider(context):
+                nonlocal allowed
+                events.append("provider")
+                if stage == "provider":
+                    allowed = False
+                return CoachReply(Mode.HINT, "932", "Think carefully about the question.")
+            def reviewer(context, reply):
+                nonlocal allowed
+                events.append("review")
+                if stage == "review":
+                    allowed = False
+                return True
+            result = invoke(provider=provider, review=reviewer, authorize=authorize, admit_call=admission)
+            self.assert_fallback(result)
+            expected = [ProviderCallStage.COACH, "provider"]
+            if stage == "review":
+                expected.extend([ProviderCallStage.SAFETY_REVIEW, "review"])
+            self.assertEqual(events, expected)
+
+    def test_provider_cannot_mutate_authoritative_context(self):
+        for field, value in (("subject", Subject.MATHS), ("lesson_id", "other"),
+                             ("question_id", "other"), ("mode", Mode.EXPLAIN),
+                             ("verified_context", "unverified synthetic context")):
+            with self.subTest(field=field):
+                def provider(context):
+                    object.__setattr__(context, field, value)
+                    return CoachReply(context.mode, context.question_id, "Think carefully about the question.")
+                reviewer, admission = Mock(return_value=True), Mock(return_value=True)
+                self.assert_fallback(invoke(provider=provider, review=reviewer, admit_call=admission))
+                reviewer.assert_not_called()
+                admission.assert_called_once_with(ProviderCallStage.COACH, *SCOPE)
+
+    def test_reviewer_cannot_mutate_approved_content_or_scope(self):
+        for target, field, value in (
+            ("context", "question_id", "other"), ("context", "subject", Subject.MATHS),
+            ("context", "verified_context", "unverified synthetic context"),
+            ("reply", "message", "unreviewed synthetic content"),
+            ("reply", "follow_up_question", "unreviewed synthetic follow-up"),
+            ("reply", "source_question_id", "other"), ("reply", "mode", Mode.EXPLAIN),
+        ):
+            with self.subTest(target=target, field=field):
+                proposal = CoachReply(Mode.HINT, "932", "Think carefully about the question.")
+                def reviewer(context, reply):
+                    object.__setattr__(context if target == "context" else reply, field, value)
+                    return True
+                result = invoke(provider=Mock(return_value=proposal), review=reviewer)
+                self.assert_fallback(result)
+                self.assertEqual(proposal.message, "Think carefully about the question.")
+
+    def test_returned_reply_is_not_callback_owned_object(self):
+        proposal = CoachReply(Mode.HINT, "932", "Think carefully about the question.")
+        captured = []
+        def review(context, reply):
+            captured.append(reply)
+            # Provider-owned object is not the candidate reviewed by this call.
+            object.__setattr__(proposal, "message", "unreviewed synthetic mutation")
+            return True
+        result = invoke(provider=Mock(return_value=proposal), review=review)
+        self.assertEqual(result.message, "Think carefully about the question.")
+        self.assertIsNot(result, proposal)
+        self.assertIsNot(result, captured[0])
+        object.__setattr__(captured[0], "message", "later synthetic mutation")
+        self.assertEqual(result.message, "Think carefully about the question.")
 
     def test_denial_precedes_all_reads_and_callbacks(self):
         provider = Mock()

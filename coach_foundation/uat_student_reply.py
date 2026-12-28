@@ -8,6 +8,7 @@ semantic correctness/safety and independence require external verification.
 This module is not a live runtime, token verifier or release authorization.
 """
 from collections.abc import Callable
+from dataclasses import replace
 from enum import Enum
 from fractions import Fraction
 import re
@@ -186,6 +187,12 @@ def request_student_reply(
 
     No provider or safety adjudicator is invoked without separate, current
     trusted admission for that operation and the exact authorized scope.
+    Revalidate learner authorization before reserving either call, after
+    admission immediately before each callback, and before returning a reply.
+    The authorization callback must be a current trusted read-only check, not
+    a captured role/entitlement or consumable admission decision. No absolute
+    atomicity against concurrent revocation is implied; the real server must
+    enforce current identity and entitlement at its delivery boundary.
     The future server must supply a distinct admission callback bound to its
     independently verified isolated runtime, hard spending cap/reservation and
     kill switch (atomic where needed), not a client flag, model output or
@@ -205,18 +212,36 @@ def request_student_reply(
         return _fallback(context)
     scope = (context.subject, context.lesson_id, context.question_id, context.mode)
     try:
-        # Admission receives identifiers only, never curriculum text, answers,
-        # model output or credentials. Recheck between potentially costly calls
-        # so a revoked kill switch or exhausted budget cannot start review.
-        if admit_call(ProviderCallStage.COACH, *scope) is not True:
+        # A current learner grant and current operation admission are independent.
+        # Deny before reserving costly calls if authorization changed during
+        # fixture selection or the prior callback; recheck after admission too.
+        if (authorize(*scope) is not True
+                or admit_call(ProviderCallStage.COACH, *scope) is not True
+                or authorize(*scope) is not True):
             return _fallback(context)
-        reply = provider(context)
+
+        # Frozen dataclasses are a convenience, not a trust boundary: injected
+        # callbacks must not receive the authoritative context or output object.
+        # Snapshot only immutable, validated fields; reject a changed scope or
+        # changed review object. This guards accidental callback mutation, not
+        # malicious code with arbitrary access to this process.
+        provider_context = replace(context)
+        proposal = provider(provider_context)
+        if provider_context != context or type(proposal) is not CoachReply:
+            return _fallback(context)
+        reply = replace(proposal)
         if (not _well_formed(context, reply) or _contains_internal_metadata(reply)
                 or _leaks_answer(context.subject, item, reply)):
             return _fallback(context)
-        if admit_call(ProviderCallStage.SAFETY_REVIEW, *scope) is not True:
+
+        if (authorize(*scope) is not True
+                or admit_call(ProviderCallStage.SAFETY_REVIEW, *scope) is not True
+                or authorize(*scope) is not True):
             return _fallback(context)
-        if safety_review(context, reply) is not True:
+        review_context, review_reply = replace(context), replace(reply)
+        if (safety_review(review_context, review_reply) is not True
+                or review_context != context or review_reply != reply
+                or authorize(*scope) is not True):
             return _fallback(context)
     except Exception:
         return _fallback(context)
