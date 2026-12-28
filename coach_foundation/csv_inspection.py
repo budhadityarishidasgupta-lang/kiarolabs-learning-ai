@@ -1,7 +1,16 @@
 """Read-only, offline CSV inspection. Never ingests or connects to a database."""
 import csv
-from dataclasses import dataclass
+import io
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from coach_foundation.contracts import Subject
+from coach_foundation.uat_curriculum import FixtureError, load_recovered_lesson
+from coach_foundation.uat_teacher_drafts import (
+    GrammarCsvDraft, MathsCsvDraft, _GRAMMAR_CSV_COLUMNS, _GRAMMAR_UNRESOLVED,
+    _MATHS_CSV_COLUMNS, _MATHS_PREVIEW_COLUMNS, _MATHS_UNRESOLVED,
+)
 
 
 @dataclass(frozen=True)
@@ -39,3 +48,101 @@ def inspect_lesson_csv(path: str | Path) -> LessonCsvInspection:
             # A parser error can happen in the header or after valid rows.
             # Do not expose partial inspection or the underlying data.
             raise ValueError("malformed CSV quoting or record structure") from None
+
+
+class AdminCsvReviewDenied(PermissionError):
+    """The trusted admin review boundary has not authorised this scope."""
+
+
+@dataclass(frozen=True)
+class AdminCsvReview:
+    """Non-sensitive structural review, never a publishing or ingestion grant."""
+    subject: Subject
+    lesson_id: str
+    question_count: int
+    unresolved_columns: tuple[str, ...]
+    upload_allowed: bool = field(default=False, init=False)
+    status: str = field(default="SOURCE_MATCHED_INCOMPLETE_DRAFT", init=False)
+
+
+def _review_identifier(value: object) -> bool:
+    return type(value) is str and 0 < len(value) <= 128 and bool(value.strip()) and value == value.strip()
+
+
+def review_admin_csv_draft(
+    subject: Subject, course_id: str, lesson_id: str,
+    draft: GrammarCsvDraft | MathsCsvDraft, *, enabled: bool = False,
+    authorize_admin: Callable[[Subject, str, str], bool] | None = None,
+) -> AdminCsvReview:
+    """Review a single previously generated, incomplete UAT CSV draft offline.
+
+    This is a separate admin review operation, NOT authentication, role
+    provisioning or approval. The trusted server must bind the callback to a
+    currently authenticated UAT ADMIN and verify the exact course/lesson and
+    subject for this review action. It must not be derived from a client role
+    label, teacher grant, draft metadata or model response. No callback means
+    no review. Course metadata remains unavailable in the recovered data.
+
+    Re-read only the authorised digest-bound subject/lesson; independently
+    compare every CSV row, width, order and answer with that source. Return
+    only a non-sensitive summary, never source rows, answers or an upload
+    capability. Neither importer is called. No storage, SQL or network.
+    """
+    if (enabled is not True or (subject is not Subject.GRAMMAR and subject is not Subject.MATHS)
+            or not _review_identifier(course_id) or not _review_identifier(lesson_id)
+            or not callable(authorize_admin)):
+        raise AdminCsvReviewDenied("verified admin review scope required")
+    try:
+        allowed = authorize_admin(subject, course_id, lesson_id)
+    except Exception:
+        raise AdminCsvReviewDenied("admin review authorization unavailable") from None
+    if allowed is not True:
+        raise AdminCsvReviewDenied("admin review scope denied")
+
+    # Verify artifact binding only after authorization; don't use the artifact
+    # itself to choose a subject, lesson or permission.
+    kind = GrammarCsvDraft if subject is Subject.GRAMMAR else MathsCsvDraft
+    if (type(draft) is not kind or draft.subject is not subject
+            or type(draft.lesson_id) is not str or draft.lesson_id != lesson_id
+            or draft.upload_allowed is not False or type(draft.question_count) is not int
+            or type(draft.csv_text) is not str or not 0 < len(draft.csv_text) <= 65536):
+        raise FixtureError("CSV draft scope or integrity mismatch")
+    if subject is Subject.GRAMMAR:
+        header, unresolved = _GRAMMAR_CSV_COLUMNS, _GRAMMAR_UNRESOLVED
+    else:
+        header, unresolved = _MATHS_PREVIEW_COLUMNS, _MATHS_UNRESOLVED
+        if draft.expected_columns != _MATHS_CSV_COLUMNS:
+            raise FixtureError("CSV draft template mismatch")
+    if draft.unresolved_columns != unresolved:
+        raise FixtureError("CSV draft metadata mismatch")
+
+    lesson = load_recovered_lesson(subject, lesson_id)
+    if draft.question_count != len(lesson.items) or not lesson.items:
+        raise FixtureError("CSV draft row count mismatch")
+    if subject is Subject.GRAMMAR and draft.source_question_ids != tuple(
+        item.question_id for item in lesson.items
+    ):
+        raise FixtureError("CSV draft source identifiers mismatch")
+
+    # Compare parsed rows to source independently of the draft renderer.
+    # Use csv.reader (not DictReader) so extra/short rows cannot be ignored.
+    try:
+        reader = csv.reader(io.StringIO(draft.csv_text, newline=""), strict=True)
+        if tuple(next(reader, ())) != header:
+            raise FixtureError("CSV draft template mismatch")
+        for item in lesson.items:
+            if subject is Subject.GRAMMAR:
+                expected = ("", "", "", "", "mcq", item.source_text, *item.options,
+                            "ABCD"[item.options.index(item.answer)], item.explanation,
+                            str(item.grammar_difficulty), "grammar", "")
+            else:
+                expected = (item.question_id, item.source_text, *item.options,
+                            "ABCD"[item.options.index(item.answer)], "", item.explanation,
+                            item.hint, "")
+            if tuple(next(reader, ())) != expected:
+                raise FixtureError("CSV draft source row mismatch")
+        if next(reader, None) is not None:
+            raise FixtureError("CSV draft has unexpected rows")
+    except csv.Error:
+        raise FixtureError("CSV draft malformed") from None
+    return AdminCsvReview(subject, lesson_id, len(lesson.items), unresolved)

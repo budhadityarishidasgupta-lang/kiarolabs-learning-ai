@@ -20,7 +20,7 @@ PRINT_AVAILABLE = bool(find_spec("reportlab") and find_spec("pypdf"))
 COUNTS = {
     "approved_inventory": 28, "student_pregrade": 56, "student_outage": 16,
     "student_denials": 12, "teacher_review": 4, "maths_exam_draft": 10,
-    "maths_print": 3, "teacher_denials": 33, "grammar_csv_preview": 7, "maths_csv_preview": 10,
+    "maths_print": 3, "teacher_denials": 33, "grammar_csv_preview": 7, "maths_csv_preview": 10, "admin_csv_review": 10,
 }
 
 
@@ -128,6 +128,18 @@ class OfflineAcceptanceTests(unittest.TestCase):
             self.assertEqual(report["offline_status"], "FAIL")
             check = next(c for c in report["checks"] if c["name"] == "maths_csv_preview")
             self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
+
+    def test_admin_review_incorrect_summary_is_not_a_pass(self):
+        from coach_foundation.csv_inspection import review_admin_csv_draft
+        def corrupt(*args, **kwargs):
+            report = review_admin_csv_draft(*args, **kwargs)
+            return replace(report, question_count=report.question_count - 1)
+        with patch(MODULE + ".review_admin_csv_draft", side_effect=corrupt):
+            report = run_offline_acceptance()
+        self.assert_no_live_claim(report)
+        self.assertEqual(report["offline_status"], "FAIL")
+        check = next(c for c in report["checks"] if c["name"] == "admin_csv_review")
+        self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
 
     def test_missing_optional_renderer_reports_blocked_not_pass(self):
         with patch(MODULE + "._maths_print", side_effect=PrintProofUnavailable("private path")):

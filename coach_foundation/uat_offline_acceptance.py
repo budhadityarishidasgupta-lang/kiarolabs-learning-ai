@@ -16,6 +16,7 @@ import sys
 from unittest.mock import Mock, patch
 
 from coach_foundation.contracts import CoachContext, CoachReply, Mode, Subject
+from coach_foundation.csv_inspection import AdminCsvReviewDenied, review_admin_csv_draft
 from coach_foundation.teacher_gate import (
     TeacherAccessDenied, TeacherAction, TeacherRequest, VerifiedTeacherGrant,
 )
@@ -244,6 +245,36 @@ def _maths_csv_preview(lessons) -> int:
     return len(rows)
 
 
+def _admin_csv_review(lessons) -> int:
+    # Synthetic authenticated-role decisions only; no actual login or role issuer.
+    cases = 0
+    for subject, renderer in ((Subject.GRAMMAR, draft_grammar_csv), (Subject.MATHS, draft_maths_csv)):
+        lesson = next(x for x in lessons if x.subject is subject)
+        grant, req, verify = _teacher_scope(lesson, TeacherAction.LESSON_DRAFT)
+        draft = renderer(grant, req, lesson.lesson_id, enabled=True, verify_course_lesson=verify)
+        scope = (subject, req.course_id, lesson.lesson_id)
+        admin = Mock(side_effect=lambda *args: args == scope)
+        result = review_admin_csv_draft(*scope, draft, enabled=True, authorize_admin=admin)
+        _require(admin.call_count == 1 and admin.call_args.args == scope)
+        _require(result.subject is subject and result.lesson_id == lesson.lesson_id
+                 and result.question_count == len(lesson.items)
+                 and result.unresolved_columns == draft.unresolved_columns
+                 and result.upload_allowed is False and result.status == "SOURCE_MATCHED_INCOMPLETE_DRAFT")
+        cases += 1
+        # Student/teacher/other-course decisions cannot review even a genuine
+        # teacher draft. Denial must happen before any fixture read.
+        with patch("coach_foundation.csv_inspection.load_recovered_lesson") as read:
+            for decision in (None, lambda *_: False, lambda *_: 1):
+                _expect_denied(lambda: review_admin_csv_draft(*scope, draft, enabled=True,
+                                                             authorize_admin=decision), AdminCsvReviewDenied)
+                cases += 1
+            _expect_denied(lambda: review_admin_csv_draft(subject, "other-course", lesson.lesson_id, draft,
+                                                         enabled=True, authorize_admin=admin), AdminCsvReviewDenied)
+            cases += 1
+            _require(read.call_count == 0)
+    return cases
+
+
 def _maths_print(lessons) -> int:
     try:
         from pypdf import PdfReader
@@ -375,6 +406,7 @@ def run_offline_acceptance() -> dict:
             ("maths_exam_draft", _maths_draft, 10, "Authorized draft with separate key."),
             ("grammar_csv_preview", _grammar_csv_preview, 7, "Exact Grammar template round trip; incomplete mapping, upload disallowed; importer acceptance pending."),
             ("maths_csv_preview", _maths_csv_preview, 10, "Exact Maths source rows; required topic/difficulty headers omitted; upload disallowed."),
+            ("admin_csv_review", _admin_csv_review, 10, "Separate synthetic admin authorization and scoped source review; non-publishable summary only."),
             ("maths_print", _maths_print, 3, "Exact approved question/choice text and independently recalculated key in separate A4 PDFs; visual QC remains separate."),
             ("teacher_denials", _teacher_denials, 33, "Denied before fixture read/render; synthetic scope probes only."),
         ):
