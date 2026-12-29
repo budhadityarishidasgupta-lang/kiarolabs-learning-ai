@@ -7542,3 +7542,913 @@ diff --git a/src/pages/Results.tsx b/src/pages/Results.tsx
 +);
  
  export default Results;
+diff --git a/src/pages/PrintablePapers.tsx b/src/pages/PrintablePapers.tsx
+--- a/src/pages/PrintablePapers.tsx
++++ b/src/pages/PrintablePapers.tsx
+@@ -1,27 +1,15 @@
+-import { useEffect, useMemo, useState } from "react";
+-import { hasAccess, isAdmin } from "@/lib/access";
+-import { isAuthenticated } from "@/lib/auth";
+-import { Link, useNavigate } from "react-router-dom";
++import { useState } from "react";
++import { Link } from "react-router-dom";
+ import { ProductLayout } from "@/components/layouts/ProductLayout";
+ import { Button } from "@/components/ui/button";
+-import { Badge } from "@/components/ui/badge";
+ import { Card, CardContent } from "@/components/ui/card";
+ 
+ import {
+-  FileText,
+-  ShoppingCart,
+-  CheckCircle2,
+   Clock,
+   Package,
+   ArrowRight,
+-  Lock,
+-  Upload,
+-  Printer,
+ } from "lucide-react";
+ import { subjectPacks } from "@/lib/printablePapersData";
+-import { handleGumroadBuy } from "@/lib/gumroadRedirect";
+-import { apiFetch, API_BASE } from "@/lib/api";
+-import { isPrintablePurchaseReady } from "@/lib/printablePurchaseReadiness";
+ import { SubjectSection, BundleCard } from "@/components/practice/SubjectSection";
+ import { EducationalFraming } from "@/components/practice/EducationalFraming";
+ import { PreviewFrame } from "@/components/practice/PreviewFrame";
+@@ -90,30 +78,6 @@
+   ][index] || "",
+ }));
+ 
+-const getRecommendedPaper = () => {
+-  const pack = subjectPacks[0];
+-  const paper = pack.papers[2];
+-  return {
+-    ...paper,
+-    subject: pack.title,
+-    reason: "This paper focuses on core arithmetic, a key area in most 11+ exams.",
+-  };
+-};
+-
+-interface VrPaperApi {
+-  paper_code: string;
+-  title?: string;
+-  paper_name?: string;
+-  description?: string;
+-  pdf_url?: string | null;
+-  unlocked?: boolean;
+-  ready?: boolean;
+-  question_count?: number;
+-  questions_count?: number;
+-  answer_count?: number;
+-  answers_count?: number;
+-}
+-
+ interface VrPaperCard {
+   paperCode: string;
+   productCode: string;
+@@ -131,20 +95,6 @@
+   sampleDescription?: string;
+ }
+ 
+-interface PrintableCatalogProduct {
+-  product_code: string;
+-  provider_product_url: string;
+-  provider_product_key: string;
+-  provider_product_name: string;
+-  frontend_card_name: string;
+-  subject: string;
+-}
+-
+-function getVrPaperSequence(code: string): number | null {
+-  const match = code.trim().toUpperCase().match(/^VR-P?(\d{1,2})$/);
+-  return match ? Number(match[1]) : null;
+-}
+-
+ const VR_GUMROAD_URLS: Record<number, string> = {
+   1: "https://kiarolabs.gumroad.com/l/qoipgs",
+   2: "https://kiarolabs.gumroad.com/l/hquiw",
+@@ -172,7 +122,7 @@
+     sampleImages: VR_SAMPLE_IMAGES,
+     sampleTitle: "Verbal Reasoning sample pages",
+     sampleDescription:
+-      "View a short sample of the layout, question style, and answer format before purchasing the full paper.",
++      "Existing public sample of the layout, question style, and answer format.",
+   } as const;
+ }
+ 
+@@ -197,35 +147,6 @@
+   });
+ }
+ 
+-function mapVrPaperToCard(paper: VrPaperApi): VrPaperCard {
+-  const paperCode = paper.paper_code;
+-  const sequence = getVrPaperSequence(paperCode) ?? 1;
+-  return {
+-    paperCode,
+-    productCode: `VRPP${sequence}`,
+-    title:
+-      paper.title ||
+-      paper.paper_name ||
+-      `Verbal Reasoning Practice Paper ${String(sequence).padStart(2, "0")}`,
+-    description:
+-      paper.description ||
+-      "GL-style offline verbal reasoning paper with upload-based marking.",
+-    duration: "50 minutes",
+-    price: "£7.99",
+-    gumroadUrl: buildVrGumroadUrl(sequence),
+-    pdfUrl: paper.pdf_url ?? null,
+-    unlocked: hasAccess(paper.unlocked),
+-    ready: paper.ready === true,
+-    questionCount:
+-      typeof paper.question_count === "number"
+-        ? paper.question_count
+-        : typeof paper.questions_count === "number"
+-          ? paper.questions_count
+-          : 0,
+-    ...getVrSampleMeta(),
+-  };
+-}
+-
+ function renderPendingBundleCta() {
+   return (
+     <Button
+@@ -239,114 +160,10 @@
+ }
+ 
+ const PrintablePapers = () => {
+-
+-  const [vrPapers, setVrPapers] = useState<VrPaperCard[]>(buildFallbackVrCards());
++  // Existing static catalogue and local public previews only. No account
++  // entitlement, purchase, paid delivery or unverified VR API data is used.
+   const [previewPaper, setPreviewPaper] = useState<PrintableSamplePaper | null>(null);
+-  const [purchasedPermalinks, setPurchasedPermalinks] = useState<Set<string>>(new Set());
+-  const [ownedProductCodes, setOwnedProductCodes] = useState<Set<string>>(new Set());
+-  const [catalogByProductCode, setCatalogByProductCode] = useState<Record<string, PrintableCatalogProduct>>({});
+-  const testUser = isAdmin();
+-  const loggedIn = isAuthenticated();
+-  const navigate = useNavigate();
+-
+-  const permalinkFromUrl = (url: string) => {
+-    const match = String(url || "").trim().match(/\/l\/([A-Za-z0-9_-]+)$/);
+-    return match?.[1]?.toLowerCase() ?? "";
+-  };
+-
+-  useEffect(() => {
+-    let cancelled = false;
+-    (async () => {
+-      try {
+-        const res = await fetch(`${API_BASE}/catalog/printables`, {
+-          headers: { Accept: "application/json" },
+-        });
+-        if (!res.ok) return;
+-        const payload = await res.json().catch(() => ({}));
+-        const products = Array.isArray(payload?.products) ? payload.products : [];
+-        if (cancelled) return;
+-        const next: Record<string, PrintableCatalogProduct> = {};
+-        for (const raw of products) {
+-          const product = raw as PrintableCatalogProduct;
+-          const code = String(product?.product_code || "").trim().toUpperCase();
+-          if (!code) continue;
+-          next[code] = product;
+-        }
+-        setCatalogByProductCode(next);
+-      } catch {
+-        // Keep static card metadata if the catalog endpoint is temporarily unavailable.
+-      }
+-    })();
+-    return () => {
+-      cancelled = true;
+-    };
+-  }, []);
+-
+-  useEffect(() => {
+-    let cancelled = false;
+-    (async () => {
+-      try {
+-        const res = await apiFetch(`${API_BASE}/practice/vr/papers`, {
+-          redirectOnMissingAuth: false,
+-        });
+-        if (!res.ok) return;
+-        const data = await res.json().catch(() => []);
+-        if (!Array.isArray(data)) return;
+-
+-        const mapped = data
+-          .map((item) => mapVrPaperToCard(item as VrPaperApi))
+-          .sort((a, b) => (getVrPaperSequence(a.paperCode) ?? 999) - (getVrPaperSequence(b.paperCode) ?? 999));
+-
+-        if (!cancelled && mapped.length > 0) {
+-          setVrPapers(mapped);
+-        }
+-      } catch {
+-        // Keep fallback cards for guests or temporary API issues.
+-      }
+-    })();
+-    return () => {
+-      cancelled = true;
+-    };
+-  }, []);
+-
+-  useEffect(() => {
+-    let cancelled = false;
+-    if (!loggedIn) {
+-      setPurchasedPermalinks(new Set());
+-      setOwnedProductCodes(new Set());
+-      return;
+-    }
+-    (async () => {
+-      try {
+-        const res = await apiFetch(`${API_BASE}/purchases/printables`, {
+-          redirectOnMissingAuth: false,
+-        });
+-        if (!res.ok) return;
+-        const payload = await res.json().catch(() => ({}));
+-        const list = Array.isArray(payload?.purchased_permalinks) ? payload.purchased_permalinks : [];
+-        const ownedCodes = Array.isArray(payload?.owned_product_codes) ? payload.owned_product_codes : [];
+-        if (!cancelled) {
+-          setPurchasedPermalinks(new Set(list.map((value: string) => String(value).toLowerCase())));
+-          setOwnedProductCodes(new Set(ownedCodes.map((value: string) => String(value).toUpperCase())));
+-        }
+-      } catch {
+-        // Keep default empty purchased state for temporary API issues.
+-      }
+-    })();
+-    return () => {
+-      cancelled = true;
+-    };
+-  }, [loggedIn]);
+-
+-  const displayedVrPapers = useMemo(() => {
+-    if (testUser) {
+-      return vrPapers.map((paper) => ({ ...paper, unlocked: true }));
+-    }
+-    return vrPapers;
+-  }, [testUser, vrPapers]);
+-
+-  const getCatalogUrl = (productCode: string, fallbackUrl: string) =>
+-    catalogByProductCode[String(productCode || "").trim().toUpperCase()]?.provider_product_url || fallbackUrl;
++  const displayedVrPapers = buildFallbackVrCards();
+ 
+   return (
+     <ProductLayout minimalFooter>
+@@ -360,13 +177,13 @@
+                 Printable 11+ Papers
+               </span>
+               <h1 className="mt-3 text-3xl font-semibold leading-[1.3] tracking-tight text-foreground sm:text-4xl lg:text-[2.4rem]">
+-                Structured printable papers for focused, consistent preparation.
++                Printable paper catalogue
+               </h1>
+               <p className="mt-4 max-w-lg text-base leading-relaxed text-muted-foreground/80">
+                 Carefully designed practice papers covering maths, comprehension, and verbal reasoning, with clear progression across key 11+ topics.
+               </p>
+               <p className="mt-3 max-w-lg text-sm leading-relaxed text-muted-foreground/70">
+-                Printable resources designed to reinforce accuracy, confidence, and exam familiarity through regular practice.
++                UAT catalogue only. Purchases, delivery and personal entitlements are not verified or enabled. Existing public sample previews are not verified learning fixtures.
+               </p>
+               <div className="mt-6 flex flex-wrap items-center gap-3">
+                 <Button
+@@ -411,7 +228,7 @@
+         imageSrc="/images/printable-maths-card.jpg"
+         title="Maths"
+         description="Structured exam-style maths papers designed to reinforce key skills and build steady confidence."
+-        meta={`${mathsPapers.length} papers available`}
++        meta={`${mathsPapers.length} catalogue entries`}
+         features={["Printable answer sheets", "Upload for feedback", "GL/CEM aligned"]}
+         bundles={
+           <>
+@@ -442,23 +259,13 @@
+         <ProgressiveCardGrid
+           itemLabel="maths papers"
+           items={mathsPapers.slice(0, 10).map((paper) => {
+-            const isReady = isPrintablePurchaseReady({
+-              subject: "maths",
+-              kind: "paper",
+-              gumroadUrl: paper.gumroadUrl,
+-            });
+-            const isPurchased = testUser || purchasedPermalinks.has(permalinkFromUrl(paper.gumroadUrl));
+-            const canBuy = isReady && !isPurchased;
++
+             return (
+             <Card key={paper.id} className="flex flex-col border-border transition-shadow hover:shadow-md">
+               <CardContent className="flex flex-1 flex-col gap-1 p-3">
+                 <div className="flex items-start justify-between gap-2">
+                   <h3 className="text-[13px] font-bold text-foreground leading-snug line-clamp-2">{paper.title}</h3>
+-                  {!isPurchased && (
+-                    <Badge variant="outline" className="gap-1 text-[10px] font-bold shrink-0">
+-                      <Lock size={10} />
+-                    </Badge>
+-                  )}
++
+                 </div>
+                 <p className="text-[11px] text-muted-foreground leading-tight">
+                   {paper.duration} · Answer sheet included
+@@ -466,31 +273,15 @@
+                 <div className="mt-auto pt-2">
+                   <Button
+                     className="w-full h-10 justify-between px-3.5 font-bold text-xs rounded-full shadow-sm hover:shadow-md transition-shadow"
+-                    disabled={!canBuy}
+-                    onClick={() => {
+-                      if (!canBuy) return;
+-                      handleGumroadBuy(paper.gumroadUrl, paper.id, "/printable-papers", navigate);
+-                    }}
++                    disabled
+                   >
+                     <span className="font-extrabold tracking-tight">{paper.price}</span>
+                     <span className="inline-flex items-center gap-1.5">
+-                      {isPurchased ? <><CheckCircle2 size={13} /> Purchased</> : isReady ? <><ShoppingCart size={13} /> Buy paper</> : <><Clock size={13} /> Available soon</>}
++                      <Clock size={13} /> Purchases disabled in UAT
+                     </span>
+                   </Button>
+                 </div>
+-                {loggedIn && (isPurchased || testUser) && (
+-                <button
+-                  type="button"
+-                  onClick={() =>
+-                    navigate(
+-                      `/printable-papers/upload?paper_code=${encodeURIComponent(paper.id)}&name=${encodeURIComponent(paper.title)}`
+-                    )
+-                  }
+-                  className="inline-flex items-center gap-1 text-[10px] font-semibold text-muted-foreground hover:text-foreground"
+-                >
+-                  <Upload size={9} /> Upload answers
+-                </button>
+-                )}
++
+               </CardContent>
+             </Card>
+             );
+@@ -504,30 +295,20 @@
+         imageSrc="/images/printable-english-card.jpg"
+         title="English Paper"
+         description="Structured English practice papers with the same upload-based marking flow used for verbal reasoning."
+-        meta={`${englishPapers.length} papers available`}
++        meta={`${englishPapers.length} catalogue entries`}
+         features={["50 questions per paper", "Printable answer sheets", "Upload for feedback"]}
+         tone="muted"
+       >
+         <ProgressiveCardGrid
+           itemLabel="english papers"
+           items={englishPapers.map((paper) => {
+-            const isReady = isPrintablePurchaseReady({
+-              subject: "english",
+-              kind: "paper",
+-              gumroadUrl: paper.gumroadUrl,
+-            });
+-            const isPurchased = testUser || purchasedPermalinks.has(permalinkFromUrl(paper.gumroadUrl));
+-            const canBuy = isReady && !isPurchased;
++
+             return (
+             <Card key={paper.id} className="flex flex-col border-border transition-shadow hover:shadow-md">
+               <CardContent className="flex flex-1 flex-col gap-1 p-3">
+                 <div className="flex items-start justify-between gap-2">
+                   <h3 className="text-[13px] font-bold text-foreground leading-snug line-clamp-2">{paper.title}</h3>
+-                  {!isPurchased && (
+-                    <Badge variant="outline" className="gap-1 text-[10px] font-bold shrink-0">
+-                      <Lock size={10} />
+-                    </Badge>
+-                  )}
++
+                 </div>
+                 <p className="text-[11px] text-muted-foreground leading-tight">
+                   {paper.duration} · Answer sheet included
+@@ -535,31 +316,15 @@
+                 <div className="mt-auto pt-2">
+                   <Button
+                     className="w-full h-10 justify-between px-3.5 font-bold text-xs rounded-full shadow-sm hover:shadow-md transition-shadow"
+-                    disabled={!canBuy}
+-                    onClick={() => {
+-                      if (!canBuy) return;
+-                      handleGumroadBuy(paper.gumroadUrl, paper.id, "/printable-papers", navigate);
+-                    }}
++                    disabled
+                   >
+                     <span className="font-extrabold tracking-tight">{paper.price}</span>
+                     <span className="inline-flex items-center gap-1.5">
+-                      {isPurchased ? <><CheckCircle2 size={13} /> Purchased</> : isReady ? <><ShoppingCart size={13} /> Buy paper</> : <><Clock size={13} /> Available soon</>}
++                      <Clock size={13} /> Purchases disabled in UAT
+                     </span>
+                   </Button>
+                 </div>
+-                {loggedIn && (isPurchased || testUser) && (
+-                  <button
+-                    type="button"
+-                    onClick={() =>
+-                      navigate(
+-                        `/printable-papers/upload?paper_code=${encodeURIComponent(paper.id)}&name=${encodeURIComponent(paper.title)}`,
+-                      )
+-                    }
+-                    className="inline-flex items-center gap-1 text-[10px] font-semibold text-muted-foreground hover:text-foreground"
+-                  >
+-                    <Upload size={9} /> Upload answers
+-                  </button>
+-                )}
++
+               </CardContent>
+             </Card>
+             );
+@@ -572,7 +337,7 @@
+         imageSrc="/images/printable-comprehension-card.jpg"
+         title="Comprehension"
+         description="Structured passages designed to build inference, analysis and reading accuracy."
+-        meta={`${comprehensionSets.length} practice sets available`}
++        meta={`${comprehensionSets.length} catalogue entries`}
+         features={["Fiction & non-fiction", "Inference & analysis", "Answer sheets included"]}
+         tone="muted"
+         bundles={
+@@ -604,17 +369,8 @@
+         <ProgressiveCardGrid
+           itemLabel="comprehension sets"
+           items={comprehensionSets.map((set) => {
+-            const resolvedGumroadUrl = getCatalogUrl(set.productCode, set.gumroadUrl);
+-            const isReady = isPrintablePurchaseReady({
+-              subject: "comprehension",
+-              kind: "paper",
+-              gumroadUrl: resolvedGumroadUrl,
+-            });
+-            const isPurchased =
+-              testUser ||
+-              ownedProductCodes.has(set.productCode) ||
+-              purchasedPermalinks.has(permalinkFromUrl(resolvedGumroadUrl));
+-            const canBuy = isReady && !isPurchased;
++
++
+             return (
+             <Card key={set.title} className="flex flex-col border border-border shadow-sm transition-all hover:shadow-md">
+               <CardContent className="flex flex-1 flex-col gap-1 p-3">
+@@ -625,31 +381,25 @@
+                 <div className="mt-auto pt-2">
+                   <Button
+                     className="w-full h-10 justify-between px-3.5 font-bold text-xs rounded-full shadow-sm hover:shadow-md transition-shadow"
+-                    disabled={!canBuy}
+-                    onClick={() => {
+-                      if (!canBuy) return;
+-                      handleGumroadBuy(resolvedGumroadUrl, set.productCode, "/printable-papers", navigate);
+-                    }}
++                    disabled
+                   >
+                     <span className="font-extrabold tracking-tight">{set.price}</span>
+                     <span className="inline-flex items-center gap-1.5">
+-                      {isPurchased ? <><CheckCircle2 size={13} /> Purchased</> : isReady ? <><ShoppingCart size={13} /> Buy paper</> : <><Clock size={13} /> Available soon</>}
++                      <Clock size={13} /> Purchases disabled in UAT
+                     </span>
+                   </Button>
+                 </div>
+-                {isReady && (
+-                  <p className="text-[10px] text-muted-foreground">Secure download via Gumroad</p>
+-                )}
++
+                 <button
+                   type="button"
+                   onClick={() =>
+                     setPreviewPaper({
+                       id: set.title,
+                       title: set.title,
+-                      gumroadUrl: resolvedGumroadUrl,
++                      gumroadUrl: "",
+                       sampleTitle: "Comprehension sample pages",
+                       sampleDescription:
+-                        "View a short sample of the layout, question style, and answer format before purchasing the full paper.",
++                        "Existing public sample of the layout, question style, and answer format.",
+                       sampleImages: COMPREHENSION_SAMPLE_IMAGES,
+                     })
+                   }
+@@ -672,7 +422,7 @@
+         imageSrc="/images/printable-vr-card.jpg"
+         title="Verbal Reasoning"
+         description="Offline GL-style verbal reasoning papers with upload-based marking once the student finishes the paper."
+-        meta={`${displayedVrPapers.length} papers available`}
++        meta={`${displayedVrPapers.length} catalogue entries`}
+         features={["GL-style format", "Upload for feedback", "Printable answer sheets"]}
+         bundles={
+           <>
+@@ -717,27 +467,14 @@
+           itemLabel="verbal reasoning papers"
+           items={displayedVrPapers.map((paper) => {
+             const metaTail = paper.questionCount > 0 ? `${paper.questionCount}q` : "Answer sheet";
+-            const resolvedGumroadUrl = getCatalogUrl(paper.productCode, paper.gumroadUrl);
+-            const isReady = isPrintablePurchaseReady({
+-              subject: "verbal-reasoning",
+-              kind: "paper",
+-              gumroadUrl: resolvedGumroadUrl,
+-            });
+-            const isPurchased =
+-              paper.unlocked ||
+-              ownedProductCodes.has(paper.productCode) ||
+-              purchasedPermalinks.has(permalinkFromUrl(resolvedGumroadUrl));
+-            const canBuy = isReady && !isPurchased;
++
++
+             return (
+               <Card key={paper.paperCode} className="flex flex-col border-border transition-shadow hover:shadow-md">
+                 <CardContent className="flex flex-1 flex-col gap-1 p-3">
+                   <div className="flex items-start justify-between gap-2">
+                     <h3 className="text-[13px] font-bold text-foreground leading-snug line-clamp-2">{paper.title}</h3>
+-                    {!paper.unlocked && (
+-                      <Badge variant="outline" className="gap-1 text-[10px] font-bold shrink-0">
+-                        <Lock size={10} />
+-                      </Badge>
+-                    )}
++
+                   </div>
+                   <p className="text-[11px] text-muted-foreground leading-tight">
+                     {paper.duration} · {metaTail}
+@@ -745,28 +482,22 @@
+                   <div className="mt-auto pt-2">
+                     <Button
+                       className="w-full h-10 justify-between px-3.5 font-bold text-xs rounded-full shadow-sm hover:shadow-md transition-shadow"
+-                      disabled={!canBuy}
+-                      onClick={() => {
+-                        if (!canBuy) return;
+-                        handleGumroadBuy(resolvedGumroadUrl, paper.productCode, "/printable-papers", navigate);
+-                      }}
++                      disabled
+                     >
+                       <span className="font-extrabold tracking-tight">{paper.price}</span>
+                       <span className="inline-flex items-center gap-1.5">
+-                        {isPurchased ? <><CheckCircle2 size={13} /> Purchased</> : isReady ? <><ShoppingCart size={13} /> Buy paper</> : <><Clock size={13} /> Available soon</>}
++                        <Clock size={13} /> Purchases disabled in UAT
+                       </span>
+                     </Button>
+                   </div>
+-                  {isReady && (
+-                    <p className="text-[10px] text-muted-foreground">Secure download via Gumroad</p>
+-                  )}
++
+                   <button
+                     type="button"
+                     onClick={() =>
+                       setPreviewPaper({
+                         id: paper.paperCode,
+                         title: paper.title,
+-                        gumroadUrl: resolvedGumroadUrl,
++                        gumroadUrl: "",
+                         sampleTitle: paper.sampleTitle,
+                         sampleDescription: paper.sampleDescription,
+                         sampleImages: paper.sampleImages,
+@@ -776,19 +507,7 @@
+                   >
+                     View sample
+                   </button>
+-                  {loggedIn && isPurchased && (
+-                    <button
+-                      type="button"
+-                      onClick={() =>
+-                        navigate(
+-                          `/printable-papers/upload?paper_code=${encodeURIComponent(paper.paperCode)}&name=${encodeURIComponent(paper.title)}`
+-                        )
+-                      }
+-                      className="inline-flex items-center gap-1 text-[10px] font-semibold text-muted-foreground hover:text-foreground"
+-                    >
+-                      <Upload size={9} /> Upload answers
+-                    </button>
+-                  )}
++
+                 </CardContent>
+               </Card>
+             );
+@@ -811,34 +530,9 @@
+           if (!open) setPreviewPaper(null);
+         }}
+         paper={previewPaper}
+-        continueDisabled={
+-          !previewPaper ||
+-          !isPrintablePurchaseReady({
+-            subject: previewPaper.id.startsWith("VR-") ? "verbal-reasoning" : "comprehension",
+-            kind: "paper",
+-            gumroadUrl: previewPaper.gumroadUrl,
+-          })
+-        }
+-        continueLabel={
+-          !previewPaper
+-            ? "Buy and download full paper"
+-            : isPrintablePurchaseReady({
+-                subject: previewPaper.id.startsWith("VR-") ? "verbal-reasoning" : "comprehension",
+-                kind: "paper",
+-                gumroadUrl: previewPaper.gumroadUrl,
+-              })
+-              ? "Buy and download full paper"
+-              : "Available soon"
+-        }
+-        onContinue={(paper) => {
+-          const isReady = isPrintablePurchaseReady({
+-            subject: paper.id.startsWith("VR-") ? "verbal-reasoning" : "comprehension",
+-            kind: "paper",
+-            gumroadUrl: paper.gumroadUrl,
+-          });
+-          if (!isReady) return;
+-          handleGumroadBuy(paper.gumroadUrl, paper.id, "/printable-papers", navigate);
+-        }}
++        continueDisabled
++        continueLabel="Purchases disabled in UAT"
++        onContinue={() => undefined}
+       />
+ 
+ 
+diff --git a/src/pages/PrintablePapersSubject.tsx b/src/pages/PrintablePapersSubject.tsx
+--- a/src/pages/PrintablePapersSubject.tsx
++++ b/src/pages/PrintablePapersSubject.tsx
+@@ -1,19 +1,13 @@
+-import { useParams, Link, useNavigate } from "react-router-dom";
++import { useParams, Link } from "react-router-dom";
+ import Navbar from "@/components/Navbar";
+ import Footer from "@/components/Footer";
+ import { Button } from "@/components/ui/button";
+ import { Card, CardContent } from "@/components/ui/card";
+-import { Badge } from "@/components/ui/badge";
+-import { ShoppingCart, Eye, Clock, ArrowLeft, Upload } from "lucide-react";
++import { Clock, ArrowLeft } from "lucide-react";
+ import { subjectPacks } from "@/lib/printablePapersData";
+-import { handleGumroadBuy } from "@/lib/gumroadRedirect";
+-import { isAdmin } from "@/lib/access";
+-import { getPrintableCtaState } from "@/lib/printablePurchaseReadiness";
+ 
+ const PrintablePapersSubject = () => {
+   const { subject } = useParams<{ subject: string }>();
+-  const navigate = useNavigate();
+-  const testUser = isAdmin();
+   const pack = subjectPacks.find((p) => p.slug === subject);
+ 
+   if (!pack) {
+@@ -49,7 +43,10 @@
+             {pack.title}
+           </h1>
+           <p className="mt-4 text-lg text-muted-foreground/80">
+-            {pack.paperCount} papers available · Topics: {pack.topics.join(" • ")}
++            {pack.paperCount} catalogue entries · Topics: {pack.topics.join(" • ")}
++          </p>
++          <p className="mt-2 text-sm text-muted-foreground" role="status">
++            Catalogue only. Purchases, delivery and personal entitlements are not verified or enabled.
+           </p>
+         </div>
+       </section>
+@@ -63,15 +60,7 @@
+                 <CardContent className="flex flex-1 flex-col gap-3 p-6">
+                   <div className="flex items-start justify-between gap-2">
+                     <h3 className="text-base font-bold text-foreground">{paper.title}</h3>
+-                    {getPrintableCtaState({
+-                      subject: (subject as "maths" | "comprehension" | "verbal-reasoning" | "english") ?? "english",
+-                      kind: "paper",
+-                      gumroadUrl: paper.gumroadUrl,
+-                    }) === "coming_soon" && (
+-                      <Badge variant="outline" className="text-[10px] font-bold shrink-0">
+-                        Coming soon
+-                      </Badge>
+-                    )}
++
+                   </div>
+                   <p className="text-sm text-muted-foreground">{paper.description}</p>
+                   <div className="flex items-center gap-4 text-xs text-muted-foreground">
+@@ -83,64 +72,9 @@
+                   </div>
+                   <div className="mt-auto pt-4">
+                     <p className="text-xl font-black text-foreground">{paper.price}</p>
+-                    <div className="mt-3 flex gap-3">
+-                      {(() => {
+-                        const ctaState = getPrintableCtaState({
+-                          subject: (subject as "maths" | "comprehension" | "verbal-reasoning" | "english") ?? "english",
+-                          kind: "paper",
+-                          gumroadUrl: paper.gumroadUrl,
+-                        });
+-                        const isReady = ctaState === "ready";
+-                        const ctaLabel = ctaState === "coming_soon" ? "Coming soon" : ctaState === "available_soon" ? "Available soon" : "Buy paper";
+-                        return (
+-                          <Button
+-                            size="sm"
+-                            className="flex-1 h-10 gap-1.5 font-bold whitespace-nowrap"
+-                            disabled={!isReady}
+-                            onClick={() => {
+-                              if (!isReady) return;
+-                              handleGumroadBuy(paper.gumroadUrl, paper.id, `/printable-papers/${subject}`, navigate);
+-                            }}
+-                          >
+-                            <ShoppingCart size={14} />
+-                            {ctaLabel}
+-                          </Button>
+-                        );
+-                      })()}
+-                      <Button
+-                        size="sm"
+-                        variant="outline"
+-                        className="flex-1 h-10 gap-1.5 font-bold whitespace-nowrap"
+-                      >
+-                        <Eye size={14} />
+-                        View sample
+-                      </Button>
+-                    </div>
+-                    {testUser && subject === "verbal-reasoning" && (
+-                      <Button
+-                        size="sm"
+-                        variant="outline"
+-                        className="mt-2 w-full h-10 gap-1.5 font-bold whitespace-nowrap"
+-                        onClick={() =>
+-                          navigate(
+-                            `/printable-papers/upload?paper_code=${encodeURIComponent(paper.id)}&name=${encodeURIComponent(paper.title)}`
+-                          )
+-                        }
+-                      >
+-                        <Upload size={14} />
+-                        Upload Answers
+-                      </Button>
+-                    )}
+-                    {(() => {
+-                      const ctaState = getPrintableCtaState({
+-                        subject: (subject as "maths" | "comprehension" | "verbal-reasoning" | "english") ?? "english",
+-                        kind: "paper",
+-                        gumroadUrl: paper.gumroadUrl,
+-                      });
+-                      return ctaState === "ready" ? (
+-                        <p className="text-[10px] text-muted-foreground">Secure download via Gumroad</p>
+-                      ) : null;
+-                    })()}
++                    <Button disabled className="mt-3 w-full h-10 font-bold">
++                      Purchases disabled in UAT
++                    </Button>
+                   </div>
+                 </CardContent>
+               </Card>
+diff --git a/src/pages/PrintablePapersSet.tsx b/src/pages/PrintablePapersSet.tsx
+--- a/src/pages/PrintablePapersSet.tsx
++++ b/src/pages/PrintablePapersSet.tsx
+@@ -1,19 +1,18 @@
+-import { useParams, Link, useNavigate } from "react-router-dom";
++import { useParams, Link } from "react-router-dom";
+ import Navbar from "@/components/Navbar";
+ import Footer from "@/components/Footer";
+ import { Button } from "@/components/ui/button";
+ import { Card, CardContent } from "@/components/ui/card";
+-import { Badge } from "@/components/ui/badge";
+-import { ShoppingCart, Eye, Clock, ArrowLeft, FileText } from "lucide-react";
++import { Clock, ArrowLeft, FileText } from "lucide-react";
+ import { getSetBySubjectAndId } from "@/lib/printablePapersData";
+-import { handleGumroadBuy } from "@/lib/gumroadRedirect";
+-import { getPrintableCtaState } from "@/lib/printablePurchaseReadiness";
+ 
+ const PrintablePapersSet = () => {
+   const { subject, setId } = useParams<{ subject: string; setId: string }>();
+-  const navigate = useNavigate();
+-  const setIndex = parseInt(setId?.replace("set-", "") || "0", 10);
+-  const result = getSetBySubjectAndId(subject || "", setIndex);
++  const match = /^(?:set-)?([1-9]\d*)$/.exec(setId ?? "");
++  const setIndex = match ? Number(match[1]) : 0;
++  const result = Number.isSafeInteger(setIndex) && setIndex > 0
++    ? getSetBySubjectAndId(subject || "", setIndex)
++    : null;
+ 
+   if (!result) {
+     return (
+@@ -49,7 +48,10 @@
+             {pack.title} — {set.title}
+           </h1>
+           <p className="mt-4 text-lg text-muted-foreground/80">
+-            {set.paperCount} exam-style papers · Answer sheets included
++            {set.paperCount} catalogue entries
++          </p>
++          <p className="mt-2 text-sm text-muted-foreground" role="status">
++            Catalogue only. Purchases, delivery and personal entitlements are not verified or enabled.
+           </p>
+         </div>
+       </section>
+@@ -68,15 +70,7 @@
+                   </div>
+                   <div className="flex items-start justify-between gap-2">
+                     <h3 className="text-base font-bold text-foreground">{paper.title}</h3>
+-                    {getPrintableCtaState({
+-                      subject: (subject as "maths" | "comprehension" | "verbal-reasoning" | "english") ?? "english",
+-                      kind: "paper",
+-                      gumroadUrl: paper.gumroadUrl,
+-                    }) === "coming_soon" && (
+-                      <Badge variant="outline" className="text-[10px] font-bold shrink-0">
+-                        Coming soon
+-                      </Badge>
+-                    )}
++
+                   </div>
+                   <p className="text-sm text-muted-foreground">{paper.description}</p>
+                   <div className="flex items-center gap-4 text-xs text-muted-foreground">
+@@ -88,49 +82,9 @@
+                   </div>
+                   <div className="mt-auto pt-4">
+                     <p className="text-xl font-black text-foreground">{paper.price}</p>
+-                    <div className="mt-3 flex gap-3">
+-                      {(() => {
+-                        const ctaState = getPrintableCtaState({
+-                          subject: (subject as "maths" | "comprehension" | "verbal-reasoning" | "english") ?? "english",
+-                          kind: "paper",
+-                          gumroadUrl: paper.gumroadUrl,
+-                        });
+-                        const isReady = ctaState === "ready";
+-                        const ctaLabel = ctaState === "coming_soon" ? "Coming soon" : ctaState === "available_soon" ? "Available soon" : "Buy paper";
+-                        return (
+-                          <Button
+-                            size="sm"
+-                            className="flex-1 h-10 gap-1.5 font-bold whitespace-nowrap"
+-                            disabled={!isReady}
+-                            onClick={() => {
+-                              if (!isReady) return;
+-                              handleGumroadBuy(paper.gumroadUrl, paper.id, `/printable-papers/${subject}/${setId}`, navigate);
+-                            }}
+-                          >
+-                            <ShoppingCart size={14} />
+-                            {ctaLabel}
+-                          </Button>
+-                        );
+-                      })()}
+-                      <Button
+-                        size="sm"
+-                        variant="outline"
+-                        className="flex-1 h-10 gap-1.5 font-bold whitespace-nowrap"
+-                      >
+-                        <Eye size={14} />
+-                        View sample
+-                      </Button>
+-                    </div>
+-                    {(() => {
+-                      const ctaState = getPrintableCtaState({
+-                        subject: (subject as "maths" | "comprehension" | "verbal-reasoning" | "english") ?? "english",
+-                        kind: "paper",
+-                        gumroadUrl: paper.gumroadUrl,
+-                      });
+-                      return ctaState === "ready" ? (
+-                        <p className="text-[10px] text-muted-foreground">Secure download via Gumroad</p>
+-                      ) : null;
+-                    })()}
++                    <Button disabled className="mt-3 w-full h-10 font-bold">
++                      Purchases disabled in UAT
++                    </Button>
+                   </div>
+                 </CardContent>
+               </Card>
+diff --git a/src/lib/gumroadRedirect.ts b/src/lib/gumroadRedirect.ts
+--- a/src/lib/gumroadRedirect.ts
++++ b/src/lib/gumroadRedirect.ts
+@@ -1,27 +1,11 @@
+-import { isAuthenticated } from "@/lib/auth";
+-import { storePurchaseIntent } from "@/lib/purchaseIntent";
+-
+-/**
+- * Shared handler for Gumroad purchase buttons.
+- * If user is not logged in, stores intent and redirects to /account.
+- * If logged in, opens the Gumroad URL directly.
+- */
++// The isolated UAT must never open a paid provider, persist purchase intent,
++// or redirect to an account flow based on a checkout action. Preserve the
++// existing call signature so all existing callers fail closed.
+ export function handleGumroadBuy(
+-  gumroadUrl: string,
+-  productId: string,
+-  returnPath: string,
+-  navigate: (path: string) => void,
+-) {
+-  if (!isAuthenticated()) {
+-    storePurchaseIntent({
+-      product: productId,
+-      gumroadUrl,
+-      returnPath: returnPath.includes("?")
+-        ? `${returnPath}&purchase=success`
+-        : `${returnPath}?purchase=success`,
+-    });
+-    navigate("/account");
+-    return;
+-  }
+-  window.open(gumroadUrl, "_blank");
++  _gumroadUrl: string,
++  _productId: string,
++  _returnPath: string,
++  _navigate: (path: string) => void,
++): void {
++  // No external action in UAT.
+ }
+diff --git a/src/lib/printablePurchaseReadiness.ts b/src/lib/printablePurchaseReadiness.ts
+--- a/src/lib/printablePurchaseReadiness.ts
++++ b/src/lib/printablePurchaseReadiness.ts
+@@ -7,7 +7,6 @@
+   kind?: "paper" | "pack";
+ }
+ 
+-const KIAROLABS_PRODUCT_URL_PATTERN = /^https:\/\/kiarolabs\.gumroad\.com\/l\/[a-z0-9-]+$/i;
+ const PLACEHOLDER_URL_PATTERN = /^https:\/\/gumroad\.com\/l\/kiarolabs-/i;
+ 
+ export function isPlaceholderPrintableUrl(gumroadUrl?: string | null): boolean {
+@@ -15,20 +14,9 @@
+   return !normalized || PLACEHOLDER_URL_PATTERN.test(normalized);
+ }
+ 
+-export function isPrintablePurchaseReady(input: PrintablePurchaseInput): boolean {
+-  const normalizedUrl = (input.gumroadUrl || "").trim();
+-  if (!normalizedUrl) return false;
+-  if (isPlaceholderPrintableUrl(normalizedUrl)) return false;
+-
+-  if (
+-    input.subject === "maths" ||
+-    input.subject === "comprehension" ||
+-    input.subject === "verbal-reasoning" ||
+-    input.subject === "english"
+-  ) {
+-    return KIAROLABS_PRODUCT_URL_PATTERN.test(normalizedUrl);
+-  }
+-
++// A syntactically valid provider URL is not permission to spend, purchase or
++// deliver content. This isolated branch has no approved purchase runtime.
++export function isPrintablePurchaseReady(_input: PrintablePurchaseInput): boolean {
+   return false;
+ }
+ 

@@ -44,7 +44,15 @@ const pins = {
   "src/pages/PracticeHub.tsx": ["4cd6efc14093fc88c4f7934a94f90443797c4009", "090a051b6eade80764ae07f12539e689fd0c9a56"],
   "src/components/practice/PracticeModuleCard.tsx": ["5f8b5e1172da51c7695bba49a6ddfc7bc353e3dd", "5f8b5e1172da51c7695bba49a6ddfc7bc353e3dd"],
   "src/pages/OnlinePractice.tsx": ["65d551bc03d7758031a7d372457e5dace77bdcd0", "943b2f5e82cca33dbdbc90d55e9c54e3c4b5a155"],
-  "src/pages/Results.tsx": ["7cc1564dc0ac70a95283dfc75fa6435164281823", "608a5eeb62835e7d2aec1a9870ad719528b051c4"]
+  "src/pages/Results.tsx": ["7cc1564dc0ac70a95283dfc75fa6435164281823", "608a5eeb62835e7d2aec1a9870ad719528b051c4"],
+  "src/pages/PrintablePapers.tsx": ["d97cab59b4e709b59059e850254291d942c5d0a1", "dd65e8843df40ac2cef2f2a7fab12165966540c5"],
+  "src/pages/PrintablePapersSubject.tsx": ["a96c695b82675eebe73080fabba4de3dc7d4dfab", "ebe7bd1e6a7b7e0ef91e4cb9decb223162a58d44"],
+  "src/pages/PrintablePapersSet.tsx": ["05c74a4558f2a404687c441c4ed4cbfb132bdbe0", "aeb84fb741fb80f2e0e8dcc411560167c82e03be"],
+  "src/lib/gumroadRedirect.ts": ["5802333beafbb5f521ffb212e9c0782a80a7407b", "8fab2dfb25ab5f3a34e55f479bef908a1e907e1a"],
+  "src/lib/printablePurchaseReadiness.ts": ["34534b4de3bed68c7da7cac83c101ab4fb81e12c", "27530f9ff5eb2052eb02fd87d38e69828728c4b2"],
+  "src/lib/printablePapersData.ts": ["b26c28c9dc1979135c284d24eadce1ddbb793326", "b26c28c9dc1979135c284d24eadce1ddbb793326"],
+  "src/components/practice/PrintableSamplePreviewModal.tsx": ["cf7476704ba30256293b32ac5f7be869ff3783d7", "cf7476704ba30256293b32ac5f7be869ff3783d7"],
+  "src/lib/purchaseIntent.ts": ["3fee69ef528bc3ff5008beaa854e7310529c3982", "3fee69ef528bc3ff5008beaa854e7310529c3982"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -2458,5 +2466,150 @@ const resultsPath="src/pages/Results.tsx";
   assert.ok(patched["src/App.tsx"].includes('path="/results/:sessionId" element={<Results />}'));
   assert.ok(patched["src/App.tsx"].includes('path="/practice" element={<PracticeHub />}'));
   assert.ok(patched[hubPath].includes("readModuleGrants")&&patched[hubPath].includes("useSyncExternalStore"));repair++;
+}
+
+// Existing printable checkout and catalogue boundaries. Synthetic URLs only;
+// execute actual helpers and callbacks with no real provider or network.
+const papersMain="src/pages/PrintablePapers.tsx", papersSubject="src/pages/PrintablePapersSubject.tsx", papersSet="src/pages/PrintablePapersSet.tsx";
+const checkoutPath="src/lib/gumroadRedirect.ts", readyPath="src/lib/printablePurchaseReadiness.ts", cataloguePath="src/lib/printablePapersData.ts";
+const purchaseIntentPath="src/lib/purchaseIntent.ts", sampleModalPath="src/components/practice/PrintableSamplePreviewModal.tsx";
+const fakeCheckout="https://kiarolabs.gumroad.com/l/synthetic-only";
+async function checkoutEnv45(src,role){
+  const values=new Map(), opens=[], nav=[], reads=[], writes=[];
+  const storage={
+    getItem:k=>{reads.push(k);return values.get(k)??null;},
+    setItem:(k,v)=>{writes.push(k);values.set(k,String(v));},
+    removeItem:k=>{writes.push(k);values.delete(k);}
+  };
+  const ctx=vm.createContext({localStorage:storage,window:{open:(...a)=>opens.push(a)},fetch:()=>assert.fail("no network")});
+  const auth=new vm.SyntheticModule(["isAuthenticated"],function(){this.setExport("isAuthenticated",()=>role!=="anonymous");},{context:ctx});
+  const make=path=>new vm.SourceTextModule(stripTypeScriptTypes(src[path]),{context:ctx});
+  const intent=make(purchaseIntentPath), ready=make(readyPath), checkout=make(checkoutPath), catalogue=make(cataloguePath);
+  await checkout.link(specifier=>{
+    if(specifier==="@/lib/auth")return auth;
+    if(specifier==="@/lib/purchaseIntent")return intent;
+    assert.fail("unexpected checkout import: "+specifier);
+  });
+  for(const module of [ready,catalogue]){await module.link(()=>assert.fail("unexpected import"));await module.evaluate();}
+  await checkout.evaluate();
+  return {checkout:checkout.namespace,ready:ready.namespace,catalogue:catalogue.namespace,opens,nav,reads,writes,values};
+}
+{
+  for(const role of ["anonymous","student","teacher","admin"]){
+    const old=await checkoutEnv45(original,role), fixed=await checkoutEnv45(patched,role);
+    const returnPath="/printable-papers?query=synthetic";
+    old.checkout.handleGumroadBuy(fakeCheckout,"synthetic-id",returnPath,x=>old.nav.push(x));
+    if(role==="anonymous"){
+      assert.deepEqual(old.nav,["/account"]);
+      assert.equal(JSON.parse(old.values.get("kiarolabs_purchase_intent")).returnPath,returnPath+"&purchase=success");
+      assert.deepEqual(old.opens,[]);
+    }else{
+      assert.deepEqual(old.opens,[[fakeCheckout,"_blank"]]);
+      assert.deepEqual(old.nav,[]);
+    }
+    baseline++;
+    // Test both valid-looking and malicious/untrusted URLs even when the caller
+    // directly invokes the callback and bypasses a disabled button.
+    for(const url of [fakeCheckout,"https://synthetic.example.invalid/checkout","javascript:synthetic",null]){
+      fixed.checkout.handleGumroadBuy(url,"synthetic-id",returnPath,x=>fixed.nav.push(x));
+      assert.deepEqual(fixed.opens,[]);assert.deepEqual(fixed.nav,[]);
+      assert.deepEqual(fixed.reads,[]);assert.deepEqual(fixed.writes,[]);assert.equal(fixed.values.size,0);repair++;
+    }
+    if(role==="anonymous"){
+      // Real readiness implementation formerly accepted a URL shape as purchase readiness.
+      for(const subject of ["maths","comprehension","verbal-reasoning","english"]){
+        for(const kind of ["paper","pack"]){
+          const input={subject,kind,gumroadUrl:fakeCheckout};
+          assert.equal(old.ready.isPrintablePurchaseReady(input),true);
+          assert.equal(old.ready.getPrintableCtaState(input),"ready");baseline++;
+          assert.equal(fixed.ready.isPrintablePurchaseReady(input),false);
+          assert.equal(fixed.ready.getPrintableCtaState(input),"available_soon");repair++;
+        }
+      }
+      for(const url of [undefined,null,"","https://gumroad.com/l/kiarolabs-placeholder","https://synthetic.example.invalid","javascript:synthetic"]){
+        const input={subject:"maths",kind:"paper",gumroadUrl:url};
+        assert.equal(fixed.ready.isPrintablePurchaseReady(input),false);
+        assert.equal(fixed.ready.getPrintableCtaState(input),"available_soon");repair++;
+      }
+      assert.equal(fixed.ready.isPrintablePurchaseReady({subject:"unknown",gumroadUrl:fakeCheckout}),false);repair++;
+
+      // Execute the actual set-route initialization and actual local catalogue
+      // lookup, not a reconstruction of subject maps.
+      function setLookup(src,env,subject,setId){
+        const text=src[papersSet];
+        const from=text.indexOf("  const { subject, setId }"),to=text.indexOf("  if (!result)",from);
+        assert.ok(from>=0&&to>from);
+        const body=text.slice(from,to).replace("  const navigate = useNavigate();\n","");
+        return vm.runInNewContext(stripTypeScriptTypes("(()=>{"+body+"return result;})()"),{
+          useParams:()=>({subject,setId}),getSetBySubjectAndId:env.catalogue.getSetBySubjectAndId
+        });
+      }
+      for(const subject of ["maths","comprehension"]){
+        for(const id of ["set-1junk","1.5","set-01","1e3"]){
+          const prior=setLookup(original,old,subject,id);
+          assert.equal(prior?.pack.slug,subject);baseline++;
+          assert.equal(setLookup(patched,fixed,subject,id),null);repair++;
+        }
+        for(const id of ["1","set-1"]){
+          const result=setLookup(patched,fixed,subject,id);
+          assert.equal(result?.pack.slug,subject);
+          assert.equal(result?.set.title,old.catalogue.getSetBySubjectAndId(subject,1)?.set.title);repair++;
+        }
+      }
+      for(const [subject,id] of [["unknown","1"],["english","1"],["verbal-reasoning","1"],["maths","0"],["comprehension","-1"],["maths","9007199254740993"],["maths",""],["maths",undefined]]){
+        assert.equal(setLookup(patched,fixed,subject,id),null);repair++;
+      }
+    }
+  }
+  const old=original[papersMain], fixed=patched[papersMain];
+  // Three old effects requested dynamic catalogue, VR and purchase state.
+  // Invoke actual effect bodies using synthetic transport and empty responses.
+  const calls=[];
+  const response={ok:true,json:async()=>({})};
+  const context={API_BASE:"https://synthetic.invalid",fetch:async(url)=>{calls.push(url);return response;},
+    apiFetch:async(url)=>{calls.push(url);return response;},loggedIn:true,
+    setCatalogByProductCode(){},setVrPapers(){},setPurchasedPermalinks(){},setOwnedProductCodes(){},
+    useEffect:fn=>fn()};
+  const effects=[...old.matchAll(/  useEffect\(\(\) => \{[\s\S]*?\n  \}, (?:\[\]|\[loggedIn\])\);/g)];
+  assert.equal(effects.length,3);
+  for(const [code] of effects)vm.runInNewContext(stripTypeScriptTypes(code),context);
+  await tick();await tick();
+  assert.deepEqual(calls,["https://synthetic.invalid/catalog/printables","https://synthetic.invalid/practice/vr/papers","https://synthetic.invalid/purchases/printables"]);baseline++;
+  const a=old.indexOf("  const displayedVrPapers ="),b=old.indexOf("  const getCatalogUrl =",a);
+  const grant=vm.runInNewContext(old.slice(a,b)+"\nJSON.stringify(displayedVrPapers)",{
+    useMemo:f=>f(),testUser:true,vrPapers:[{paperCode:"synthetic-vr",unlocked:false}]
+  });
+  assert.equal(JSON.parse(grant)[0].unlocked,true);baseline++;
+  assert.ok(original[papersSubject].includes('testUser && subject === "verbal-reasoning"')&&original[papersSubject].includes("/printable-papers/upload?"));baseline++;
+  // Checked staged routes keep static catalogue, don't fetch or infer entitlement.
+  for(const path of [papersMain,papersSubject,papersSet]){
+    const src=patched[path];
+    assert.ok(!/apiFetch|\bfetch\(|useEffect|useMemo|isAdmin\(|isAuthenticated\(|handleGumroadBuy|storePurchaseIntent|purchasedPermalinks|ownedProductCodes|\bwindow\.open|\/printable-papers\/upload\?|<a[^>]*href=["']https?:|Secure download via Gumroad|\bPurchased\b/.test(src));
+    assert.ok(src.includes("Purchases disabled in UAT")&&src.includes("disabled"));
+    assert.ok(src.includes("personal entitlements")&&src.includes("not verified"));repair++;
+  }
+  assert.ok(!/onClick=|View sample|useNavigate/.test(patched[papersSubject])&&!/onClick=|View sample|useNavigate/.test(patched[papersSet]));repair++;
+  // Execute the two actual sample-preview click callbacks: only existing
+  // repo-local images and no checkout URL or remote PDF are passed.
+  const compImages=["/samples/comprehension/comprehension-sample-page-1.jpg","/samples/comprehension/comprehension-answer-sheet-sample.jpg"];
+  const vrImages=["/samples/verbal-reasoning/vr-sample-page-1.jpg","/samples/verbal-reasoning/vr-sample-page-2.jpg","/samples/verbal-reasoning/vr-sample-page-3.jpg"];
+  const sampleInit=fixed.slice(fixed.indexOf("const VR_SAMPLE_IMAGES"),fixed.indexOf("function renderPendingBundleCta"));
+  const vr=JSON.parse(vm.runInNewContext(stripTypeScriptTypes(sampleInit.replace(/function buildVrGumroadUrl[\s\S]*?\n\}/,"function buildVrGumroadUrl(){ return 'synthetic'; }"))+"\nJSON.stringify(buildFallbackVrCards())",{}));
+  assert.equal(vr.length,9);assert.ok(vr.every(x=>x.unlocked===false&&x.pdfUrl===null&&x.ready===false));repair++;
+  const compInit=fixed.slice(fixed.indexOf("const COMPREHENSION_SAMPLE_IMAGES"),fixed.indexOf("interface ComprehensionSetCard"));
+  assert.deepEqual(JSON.parse(vm.runInNewContext(compInit+"\nJSON.stringify(COMPREHENSION_SAMPLE_IMAGES)")),compImages);
+  const callbacks=[...fixed.matchAll(/onClick=\{(\(\) =>\s*setPreviewPaper\(\{[\s\S]*?\}\))\s*\}/g)];
+  assert.equal(callbacks.length,2);
+  for(const [i,[,callback]] of callbacks.entries()){
+    const output=[];
+    vm.runInNewContext(callback,{setPreviewPaper:x=>output.push(x),COMPREHENSION_SAMPLE_IMAGES:compImages,set:{title:"synthetic"},paper:vr[0]})();
+    assert.equal(output.length,1);assert.equal(output[0].gumroadUrl,"");
+    assert.equal(output[0].samplePdf,undefined);assert.deepEqual(output[0].sampleImages,i===0?compImages:vrImages);repair++;
+  }
+  assert.ok(fixed.includes("continueDisabled\n")&&fixed.includes('continueLabel="Purchases disabled in UAT"'));
+  const callback=fixed.match(/onContinue=\{(\(\) => undefined)\}/)[1];
+  assert.equal(vm.runInNewContext(callback,{window:{open:()=>assert.fail("no external open")}})({gumroadUrl:fakeCheckout}),undefined);repair++;
+  assert.ok(patched[sampleModalPath].includes("disabled={!paper || continueDisabled}"));
+  assert.ok(patched["src/App.tsx"].includes('path="/printable-papers" element={<PrintablePapers />}')&&patched["src/App.tsx"].includes('path="/printable-papers/:subject" element={<PrintablePapersSubject />}')&&patched["src/App.tsx"].includes('path="/printable-papers/:subject/:setId" element={<PrintablePapersSet />}'));repair++;
 }
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");
