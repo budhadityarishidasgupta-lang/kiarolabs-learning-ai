@@ -13,7 +13,7 @@ import vm from "node:vm";
 const pins = {
   "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "e3c87219eed24363b4b2322c98627896fbb50de6"],
   "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "ee874305738a75e376ec3be0e7349134e3b350e6"],
-  "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "64dfef97788a2dc81b623de892414960a1e4ce38"],
+  "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "0f64c4762a8c712576d38e07f7f2d55200b758a5"],
   "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "53901dbe10d5a85ed0c277a6db055343ba506884"],
   "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "6530dceadaa197cdf59c426e96645f54f75342bd"],
   "src/pages/AdminComprehensionUpload.tsx": ["f10ea91e28d27c1711f8fe9f941a71c4860d9b39", "87fc7a200732ae055001ddc20b64a4d97891f9aa"],
@@ -422,11 +422,16 @@ async function verifiedAdmin(p){
   assert.equal(guard.isCurrent(),false);assert.throws(guard.assertCurrent,/session changed/);
   assert.equal(await p.b.verifyAdminSession(p.a.getToken(),async()=>identity("student")),false);
   assert.equal(guard.isCurrent(),false);
-  assert.equal(await p.b.verifyAdminSession(p.a.getToken(),async()=>identity("admin")),true);
-  assert.equal(guard.isCurrent(),true);
+  assert.equal(await p.b.verifyAdminSession(p.a.getToken(),async()=>identity("admin")),false);
+  assertCleared(p);assert.equal(guard.isCurrent(),false);
   p.a.storeToken("old-synthetic-token");
   assert.equal(await p.b.verifyAdminSession(p.a.getToken(),async()=>identity("admin")),true);
   assert.equal(guard.isCurrent(),false);assert.throws(guard.assertCurrent,/session changed/);
+  const renewed=p.b.bindVerifiedAdminSession(p.a.getToken(),p.a.getSessionRevision());
+  assert.equal(renewed.isCurrent(),true);
+  p.a.storeToken("old-synthetic-token");
+  assert.equal(await p.b.verifyAdminSession(p.a.getToken(),async()=>identity("admin")),true);
+  assert.equal(renewed.isCurrent(),false);assert.throws(renewed.assertCurrent,/session changed/);
   repair++;
 }
 
@@ -2831,5 +2836,71 @@ function homeCards47(src){
   assert.ok(app.includes('path="/practice" element={<PracticeHub />}')&&app.includes('path="/printable-papers/:subject" element={<PrintablePapersSubject />}'));
   assert.ok(patched["src/pages/PracticeHub.tsx"].includes("verifyUatSessionIdentity(token, fetchMe, current)")&&patched["src/pages/PracticeHub.tsx"].includes("readModuleGrants(await response.json())"));
   assert.ok(patched["src/pages/PrintablePapersSubject.tsx"].includes("Purchases disabled in UAT")&&patched["src/pages/PrintablePapersSubject.tsx"].includes("p.slug === subject"));repair++;
+}
+// Same-token, same-revision overlapping identity responses must not restore
+// a previously denied role or keep queued work after a contradictory identity.
+// Four defects were separately reproduced on the preceding staged blob.
+for (const [earlier,later] of [["admin","student"],["student","admin"],["teacher","student"],["admin","teacher"]]) {
+  for(const order of ["older-first","newer-first"]){
+    const p=await load(patched);seed(p);const token=p.a.getToken(),rev=p.a.getSessionRevision();
+    const older=deferred(),newer=deferred();
+    const first=p.b.verifyUatSessionIdentity(token,()=>older.promise);
+    const second=p.b.verifyUatSessionIdentity(token,()=>newer.promise);
+    const firstRole=order==="older-first"?earlier:later;
+    if(order==="older-first"){older.resolve(identity(earlier));assert.equal((await first)?.role,earlier);}
+    else{newer.resolve(identity(later));assert.equal((await second)?.role,later);}
+    const guard=p.a.bindUatSession(token,rev);
+    assert.equal(p.b.isAdmin(),firstRole==="admin");
+    if(order==="older-first"){newer.resolve(identity(later));assert.equal(await second,null);}
+    else{older.resolve(identity(earlier));assert.equal(await first,null);}
+    assertCleared(p);assert.equal(guard.isCurrent(),false);repair++;
+  }
+}
+for(const role of ["student","teacher","admin"]){
+  // Ordinary concurrent equal identities remain valid; no spurious logout.
+  for(const order of ["older-first","newer-first"]){
+    const p=await load(patched);seed(p);const token=p.a.getToken(),rev=p.a.getSessionRevision();
+    const a=deferred(),b=deferred();
+    const first=p.b.verifyUatSessionIdentity(token,()=>a.promise),second=p.b.verifyUatSessionIdentity(token,()=>b.promise);
+    if(order==="older-first"){a.resolve(identity(role));assert.equal((await first)?.role,role);b.resolve(identity(role));assert.equal((await second)?.role,role);}
+    else{b.resolve(identity(role));assert.equal((await second)?.role,role);a.resolve(identity(role));assert.equal((await first)?.role,role);}
+    assert.equal(p.a.getToken(),token);assert.equal(p.a.getSessionRevision(),rev);assert.equal(p.b.isAdmin(),role==="admin");repair++;
+  }
+  // Later valid proof wins against an older failed request; the old error
+  // must neither clear the new identity nor return its own/unknown role.
+  const p=await load(patched);seed(p);const token=p.a.getToken(),a=deferred();
+  const first=p.b.verifyUatSessionIdentity(token,()=>a.promise);
+  assert.equal((await p.b.verifyUatSessionIdentity(token,async()=>identity(role)))?.role,role);
+  a.reject(new Error("older synthetic outage"));assert.equal((await first)?.role,role);
+  assert.equal(p.a.getToken(),token);assert.equal(p.b.isAdmin(),role==="admin");repair++;
+}
+// Latest denial before any successful proof: do not activate an older admin.
+for(const denial of [fail,async()=>null,async()=>identity("owner")]){
+  const p=await load(patched);seed(p);const token=p.a.getToken(),d=deferred();
+  const stale=p.b.verifyAdminSession(token,()=>d.promise);
+  assert.equal(await p.b.verifyAdminSession(token,denial),false);
+  d.resolve(identity("admin"));assert.equal(await stale,false);assert.equal(p.b.isAdmin(),false);
+  assert.equal(p.b.getUserRole(),null);repair++;
+}
+// An already verified role or principal is immutable within this token
+// lifetime; a contradiction or newest failure invalidates all old work.
+for(const next of [async()=>identity("student"),async()=>identity("admin","different@example.invalid"),fail]){
+  const p=await load(patched);seed(p);const token=p.a.getToken(),rev=p.a.getSessionRevision();
+  assert.equal(await p.b.verifyAdminSession(token,async()=>identity("admin")),true);
+  const guard=p.b.bindVerifiedAdminSession(token,rev);assert.equal(guard.isCurrent(),true);
+  const pending=deferred(),obsolete=p.b.verifyAdminSession(token,()=>pending.promise);
+  assert.equal(await p.b.verifyAdminSession(token,next),false);assertCleared(p);
+  pending.resolve(identity("admin"));assert.equal(await obsolete,false);
+  assert.equal(guard.isCurrent(),false);assert.throws(guard.assertCurrent,/session changed/);
+  p.a.storeToken(token);assert.equal(await p.b.verifyAdminSession(token,async()=>identity("admin")),true);
+  assert.equal(guard.isCurrent(),false);repair++;
+}
+// Canceled requests cannot revoke the active verified principal.
+{
+  const p=await load(patched);seed(p);const token=p.a.getToken(),rev=p.a.getSessionRevision();
+  assert.equal(await p.b.verifyAdminSession(token,async()=>identity("admin")),true);
+  let active=true;const d=deferred();const pending=p.b.verifyUatSessionIdentity(token,()=>d.promise,()=>active);
+  active=false;d.resolve(identity("student"));assert.equal(await pending,null);
+  assert.equal(p.a.getSessionRevision(),rev);assert.equal(p.b.isAdmin(),true);repair++;
 }
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");

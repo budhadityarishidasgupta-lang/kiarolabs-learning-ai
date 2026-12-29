@@ -82,7 +82,7 @@
  export function isAuthenticated(): boolean {
 --- a/src/lib/access.ts
 +++ b/src/lib/access.ts
-@@ -1,13 +1,105 @@
+@@ -1,13 +1,135 @@
 -/**
 - * UAT Test User Access Bypass
 - * 
@@ -102,7 +102,9 @@
 +type IdentityReader = (token: string) => Promise<unknown>;
 +type SignIn = (email: string, password: string) => Promise<unknown>;
 +
-+let verifiedSession: { token: string; revision: number; role: PersonaRole } | null = null;
++let verifiedSession: { token: string; revision: number; email: string; role: PersonaRole } | null = null;
++let verificationSequence = 0;
++let lastCompletedVerification: { revision: number; sequence: number } | null = null;
 +let loginPending = false;
 +
 +function readIdentity(value: unknown): PersonaIdentity {
@@ -122,7 +124,7 @@
 +function cacheVerifiedIdentity(token: string, identity: PersonaIdentity) {
 +  localStorage.setItem(EMAIL_KEY, identity.email);
 +  localStorage.setItem(ROLE_KEY, identity.role);
-+  verifiedSession = { token, revision: getSessionRevision(), role: identity.role };
++  verifiedSession = { token, revision: getSessionRevision(), email: identity.email, role: identity.role };
 +}
 +
 +// Login is not complete until the isolated API verifies /me for this exact token.
@@ -172,16 +174,44 @@
 +  const revision = getSessionRevision();
 +  const current = () => active() && currentSession(token, revision);
 +  if (!current()) return null;
++  const sequence = ++verificationSequence;
++  let identity: PersonaIdentity | null = null;
++  try { identity = readIdentity(await readMe(token)); } catch { /* Deny invalid proof. */ }
++  if (!current()) return null;
++
++  const verified = verifiedSession?.token === token && verifiedSession.revision === revision
++    ? verifiedSession : null;
++  const revoke = () => {
++    // Contradictory identity for one bearer is not a role switch. Invalidate
++    // this lifetime (including all bound views and queued writes); re-login
++    // is required. Never clear a replacement account or an unmounted view.
++    if (!current()) return;
++    verifiedSession = null;
++    try { logout(); } catch { clearUserEmail(); clearUserRole(); }
++  };
++  if (identity && verified && (identity.role !== verified.role ||
++      identity.email.toLowerCase() !== verified.email.toLowerCase())) {
++    revoke();
++    return null;
++  }
++
++  // Overlapping /me calls may complete out of order on one unchanged token.
++  // An older result must neither restore privileges after a later denial nor
++  // erase a later valid proof. Conflicting valid identities above always deny.
++  if (lastCompletedVerification?.revision === revision && lastCompletedVerification.sequence > sequence) {
++    return verified ? { email: verified.email, role: verified.role } : null;
++  }
++  lastCompletedVerification = { revision, sequence };
++  if (!identity) {
++    if (verified) revoke();
++    else { clearUserEmail(); clearUserRole(); }
++    return null;
++  }
 +  try {
-+    const identity = readIdentity(await readMe(token));
-+    if (!current()) return null;
 +    cacheVerifiedIdentity(token, identity);
 +    return identity;
 +  } catch {
-+    if (current()) {
-+      clearUserEmail();
-+      clearUserRole();
-+    }
++    revoke();
 +    return null;
 +  }
 +}
@@ -190,12 +220,12 @@
 +export async function verifyAdminSession(token: string, readMe: IdentityReader): Promise<boolean> {
 +  const revision = getSessionRevision();
 +  const identity = await verifyUatSessionIdentity(token, readMe);
-+  return currentSession(token, revision) && identity?.role === "admin";
++  return currentSession(token, revision) && identity?.role === "admin" && isAdmin();
 +}
  
  /** Store the user's role from backend (e.g. "admin" | "student") */
  export function storeUserRole(role: string | null | undefined) {
-@@ -24,12 +116,23 @@
+@@ -24,12 +146,23 @@
  
  /** Clear stored role on logout */
  export function clearUserRole() {
@@ -221,7 +251,7 @@
  }
  
  /** Store the user's email after login/fetchMe */
-@@ -47,9 +150,9 @@
+@@ -47,9 +180,9 @@
    try { localStorage.removeItem(EMAIL_KEY); } catch {}
  }
  
