@@ -37,7 +37,10 @@ const pins = {
   "src/pages/DashboardInsights.tsx": ["79746953f1d4407e436208e861b5315cb2590fd6", "f4b9a8f6e743bfe9396adcf2a96ba14797d51f56"],
   "src/pages/MyModules.tsx": ["a325e6fc5380c116062b6ff50aab4363c731707e", "561f234ac30a870fcd75679a586adabcfee3bc3a"],
   "src/pages/MathsMockTest.tsx": ["385c279287aab3979e46ff75aa6e2070ec297631", "79db0ac87ecb7944ac7196a70caea7cff11808b8"],
-  "src/pages/MockExams.tsx": ["7182a5c2a2e88ac2cd54fd9357d09a35d9c71e9e", "2bae62ad322e292f1735755f25749ccf5e042fdf"]
+  "src/pages/MockExams.tsx": ["7182a5c2a2e88ac2cd54fd9357d09a35d9c71e9e", "2bae62ad322e292f1735755f25749ccf5e042fdf"],
+  "src/pages/ModuleDetail.tsx": ["52113b94cb8079dee0511901c4d65827610e3236", "b07987593e684d14e1775a1c8056a946fe64880d"],
+  "src/components/practice/ApiLessonCard.tsx": ["189ecda444a09429d04b71a5525061e6cb29fb47", "45b77353ae0e8008385c4d3ba874d8fe6d844dbb"],
+  "src/lib/comprehension.ts": ["46d613b1857f7a7f9519a427e6570e54d2259102", "46d613b1857f7a7f9519a427e6570e54d2259102"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -2051,5 +2054,221 @@ for(const mode of ["success","server-zero","preview","empty","invalid-answer","s
   assert.ok(patched[mockPath].includes("<MathsMockTestContent key={attempt}"));
   assert.ok(patched[mockPath].includes("if (live()) setError(\"Submission or grade unconfirmed."));
   assert.ok(patched[catalogPath].includes("mathTests === null"));repair++;
+}
+// Module detail: exact source course parser, mastery helper and effect, pinned
+// existing subject endpoints; no real user, curriculum or network.
+const detailPath="src/pages/ModuleDetail.tsx", cardPath="src/components/practice/ApiLessonCard.tsx";
+const compContext=vm.createContext({});
+const compModule=new vm.SourceTextModule(stripTypeScriptTypes(patched["src/lib/comprehension.ts"]),{context:compContext});
+await compModule.link(()=>assert.fail("Unexpected comprehension import"));
+await compModule.evaluate();
+const compHelpers=Object.fromEntries(Object.keys(compModule.namespace).map(k=>[k,compModule.namespace[k]]));
+const detailMap=vm.runInNewContext("("+patched[detailPath].match(/const API_MODULE_MAP:.*? = (\{[\s\S]*?\});/)[1]+")");
+const detailCtx={...compHelpers,MODULE_API_KEY:verifiedModuleMap};
+for(const name of ["readDetailGrant","readCurriculumId","readCurriculumText","readDetailCourses","readPassageMastery"]){
+  detailCtx[name]=vm.runInNewContext(extractPlain(patched[detailPath],name),detailCtx);
+}
+const {readDetailGrant:detailGrant,readDetailCourses:detailCourses,readCurriculumId:detailId,readPassageMastery:passageMastery}=detailCtx;
+const detailLesson={lesson_id:"synthetic-1",lesson_name:"Synthetic lesson"};
+const detailCourse={course_id:1,course_name:"Synthetic course",lessons:[detailLesson]};
+const detailComp=["Foundation","Intermediate","Advanced"].map((level,i)=>({course_id:i+1,course_name:level,
+  lessons:[{lesson_id:"synthetic-passage-"+(i+1),lesson_name:"Synthetic passage "+(i+1)}]}));
+const detailEndpoint={wordsprint:"/practice/courses",spellingsprint:"/practice/spelling/courses",mathsprint:"/practice/math/lessons",
+  nvrsprint:"/practice/nvr/lessons",comprehensionsprint:"/practice/comprehension/courses",grammarsprint:"/practice/grammar/courses"};
+const detailPayload=slug=>slug==="mathsprint"||slug==="nvrsprint"?{lessons:[detailLesson]}:
+  {courses:slug==="comprehensionsprint"?detailComp:[detailCourse]};
+{
+  // Existing effect publishes late curriculum for a replaced token and invents positional lesson IDs.
+  const p=await load(original);seed(p,"student");const d=deferred(),calls=[],events=[];
+  const oldCtx={usesApi:true,token:p.a.getToken(),apiConfig:detailMap.wordsprint,API_BASE:"https://synthetic.invalid",
+    testUser:false,apiFetch:async url=>{calls.push(url);return d.promise;},useEffect:f=>f(),
+    setApiLoading:v=>events.push(["Loading",v]),setApiError:v=>events.push(["Error",v]),setApiCourses:v=>events.push(["Courses",v]),
+    ...compHelpers};
+  runMockEffect(original[detailPath],oldCtx,"  }, [usesApi, token, apiConfig]");
+  p.a.storeToken("replacement");
+  d.resolve({ok:true,json:async()=>[{course_id:1,course_name:"Synthetic course",lessons:[{lesson_name:"Synthetic missing identity"}]}]});
+  await tick();await tick();
+  const result=events.find(([k])=>k==="Courses")[1];
+  assert.equal(result[0].lessons[0].id,"1");baseline++;
+  assert.equal(calls.length,1);assert.equal(p.a.getToken(),"replacement");assert.equal(result.length,1);baseline++;
+  // A string "false" is truthy in the old summary handling, opening the next level.
+  for(const admin of [false,true]){
+    const seen=[],old={...oldCtx,apiConfig:detailMap.comprehensionsprint,testUser:admin,
+      apiFetch:async url=>({ok:true,json:async()=>url.includes("passage-summary")?{mastered:admin?false:"false"}:detailComp}),
+      setApiCourses:v=>seen.push(v)};
+    runMockEffect(original[detailPath],old,"  }, [usesApi, token, apiConfig]");
+    await tick();await tick();
+    assert.equal(seen[0][1].locked,false);baseline++;
+  }
+  assert.ok(original[detailPath].includes("const hasFullAccess = testUser || access === \"full\""));baseline++;
+  assert.ok(original[detailPath].includes("mockProgress.find"));baseline++;
+  assert.ok(original[cardPath].includes("${queryParam}=${lesson.id}"));baseline++;
+}
+{
+  for(const slug of Object.keys(detailMap)){
+    const row={unlocked:true,completed_lessons:1,total_lessons:4,completion_percent:25};
+    assert.deepEqual(plain(detailGrant({modules:{[verifiedModuleMap[slug]]:row}},slug)),{unlocked:true,progress:{completed:1,total:4,percentage:25}});repair++;
+    assert.deepEqual(plain(detailGrant({modules:{[verifiedModuleMap[slug]]:{...row,unlocked:false}}},slug)),{unlocked:false});repair++;
+  }
+  for(const raw of [null,{},[],{modules:null},{modules:[]},{modules:{spelling:{unlocked:"true"}}},
+    {modules:{maths:{unlocked:true},math:{unlocked:false}}},{modules:{maths:{unlocked:true},math:[]}},
+    {modules:{words:{unlocked:true}}}]){
+    assert.equal(detailGrant(raw,"mathsprint"),null);repair++;
+  }
+  assert.equal(detailGrant({modules:{math:{unlocked:true}}},"mathsprint").unlocked,true);repair++;
+  assert.equal(detailGrant({modules:{spelling:{unlocked:true}}},"__proto__"),null);repair++;
+  for(const invalid of [{completed_lessons:-1,total_lessons:4},{completed_lessons:5,total_lessons:4},
+    {completed_lessons:0,total_lessons:0},{completed_lessons:0.5,total_lessons:4}]){
+    assert.deepEqual(plain(detailGrant({modules:{spelling:{unlocked:true,...invalid}}},"spellingsprint")),{unlocked:true});repair++;
+  }
+  assert.deepEqual(plain(detailGrant({modules:{spelling:{unlocked:true,completed_lessons:0,total_lessons:4,completion_percent:100}}},"spellingsprint")),
+    {unlocked:true,progress:{completed:0,total:4}});repair++;
+  assert.deepEqual(plain(detailGrant({modules:{spelling:{unlocked:true,completed_lessons:0,total_lessons:4,completion_percent:0}}},"spellingsprint")),
+    {unlocked:true,progress:{completed:0,total:4,percentage:0}});repair++;
+  for(const id of [null,{},[],0,-1,1.5,NaN,Infinity,""," "," trailing ","a\x00b","\ud800"]){assert.equal(detailId(id),null);repair++;}
+  for(const id of [1,"1","synthetic&mode=preview","__proto__"]){assert.equal(detailId(id),String(id));repair++;}
+  for(const mode of ["math","nvr","words","spelling","grammar","comprehension"]){
+    for(const raw of [null,{},[null],[{}]]){assert.equal(detailCourses(raw,mode),null);repair++;}
+    assert.deepEqual(plain(detailCourses([],mode)),[]);repair++;
+  }
+  assert.equal(detailCourses([], "other"),null);repair++;
+  for(const mode of ["math","nvr"]){
+    for(const raw of [[{lesson_name:"Missing id"}],[{lesson_id:1}],[detailLesson,{...detailLesson}]]){
+      assert.equal(detailCourses(raw,mode),null);repair++;
+    }
+    const rows=[{lesson_id:1,display_name:"Synthetic A",topic:{name:"__proto__"}},{lesson_id:2,lesson_name:"Synthetic B",topic_name:"__proto__"},
+      {lesson_id:3,lesson_name:"E2E synthetic"},{lesson_id:4,lesson_name:"Synthetic C",topic_name:"Topic"}];
+    const parsed=detailCourses({lessons:rows},mode);
+    assert.deepEqual(plain(parsed.find(c=>c.id==="__proto__").lessons.map(l=>l.id)),["1","2"]);repair++;
+    assert.equal(parsed.flatMap(c=>c.lessons).length,3);repair++;
+  }
+  for(const mode of ["words","spelling","grammar","comprehension"]){
+    const name=mode==="comprehension"?"Foundation":"Synthetic course";
+    const course={course_id:1,course_name:name,lessons:[detailLesson]};
+    for(const raw of [[{...course,lessons:null}],[{...course,lessons:[{lesson_name:"Missing id"}]}],
+      [{...course,lessons:[{lesson_id:1}]}],[course,{...course,course_id:2}],[course,{...course,lessons:[]}]]){
+      assert.equal(detailCourses(raw,mode),null);repair++;
+    }
+    assert.equal(detailCourses({data:[course]},mode)[0].lessons[0].id,"synthetic-1");repair++;
+    assert.deepEqual(plain(detailCourses([{...course,lessons:[{lesson_id:2,lesson_name:"Second",lesson_order:2},
+      {...detailLesson,lesson_order:1},{lesson_id:3,lesson_name:"E2E synthetic",lesson_order:3}]}],mode)[0].lessons.map(l=>l.id)),["synthetic-1","2"]);repair++;
+  }
+  assert.equal(detailCourses([{...detailCourse,course_name:"Unrecognized level"}],"comprehension"),null);repair++;
+  assert.equal(detailCourses([{...detailCourse,course_name:"beginner"}],"comprehension")[0].name,"Foundation");repair++;
+  for(const value of [null,{},[],{mastered:"false"},{mastered:"true",accuracy:100},{accuracy:"100"},{accuracy:-1},{accuracy:101},{accuracy:NaN},{mastered:true,attempted:0},{accuracy:80,attempted:0},
+    {mastered:true,attempted:"1"},{mastered:true,attempted:1,correct:2},{mastered:true,accuracy:101}]){
+    assert.equal(passageMastery(value),null);repair++;
+  }
+  for(const [value,result] of [[{mastered:false},false],[{mastered:true},true],[{accuracy:0},false],[{accuracy:79},false],[{accuracy:80},true],[{accuracy:100},true],[{mastered:true,attempted:3,correct:3},true],[{accuracy:0,attempted:0,correct:0},false]]){
+    assert.equal(passageMastery(value),result);repair++;
+  }
+}
+function detailEnv(p,slug){
+  const token=p.a.getToken(),revision=p.a.getSessionRevision(),events=[];
+  let cleanup;
+  const c={...detailCtx,API_BASE:p.api.API_BASE,apiFetch:p.api.apiFetch,fetchMe:p.api.fetchMe,
+    verifyUatSessionIdentity:p.b.verifyUatSessionIdentity,token,revision,session:p.a.bindUatSession(token,revision),
+    moduleSlug:slug,apiConfig:detailMap[slug],module:detailMap[slug]?{}:undefined,COMPREHENSION_LOCK_MESSAGE:"Previous level mastery has not been confirmed",
+    useEffect:f=>{cleanup=f()},setGrant:x=>events.push(["Grant",x]),setApiCourses:x=>events.push(["Courses",x]),
+    setApiLoading:x=>events.push(["Loading",x]),setApiError:x=>events.push(["Error",x])};
+  return {events,run:()=>runMockEffect(patched[detailPath],c,"  }, [token, revision, moduleSlug, apiConfig, module]"),cancel:()=>cleanup?.()};
+}
+// Run the exact effect for all subjects and all three identities, including explicit denies.
+for(const slug of Object.keys(detailMap)){
+  for(const role of ["student","teacher","admin"]){
+    for(const unlocked of [true,false]){
+      const calls=[];
+      const p=await load(enabled,testOrigin,async (u,o)=>{
+        const url=new URL(u);calls.push(url.pathname);assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+        if(url.pathname==="/me")return {ok:true,json:async()=>identity(role)};
+        if(url.pathname==="/dashboard")return {ok:true,json:async()=>({modules:{[verifiedModuleMap[slug]]:{unlocked}}})};
+        if(url.pathname==="/practice/comprehension/passage-summary"){
+          assert.equal(slug,"comprehensionsprint");assert.ok(detailComp.some(c=>c.lessons[0].lesson_id===url.searchParams.get("passage_id")));
+          return {ok:true,json:async()=>({mastered:false})};
+        }
+        assert.equal(url.pathname,detailEndpoint[slug]);return {ok:true,json:async()=>detailPayload(slug)};
+      });
+      seed(p,role);const h=detailEnv(p,slug);h.run();await tick();await tick();
+      assert.equal(h.events.filter(([k])=>k==="Grant").length,1);
+      const result=h.events.filter(([k])=>k==="Courses");
+      assert.equal(result.length,unlocked?1:0);
+      if(unlocked&&slug==="comprehensionsprint")assert.deepEqual(plain(result[0][1].map(c=>c.locked)),[false,true,true]);
+      const expected=unlocked?["/me","/dashboard",detailEndpoint[slug]]:["/me","/dashboard"];
+      if(unlocked&&slug==="comprehensionsprint")expected.push(...Array(3).fill("/practice/comprehension/passage-summary"));
+      assert.deepEqual(calls,expected);repair++;
+    }
+  }
+}
+for(const mode of ["anonymous","stale-anonymous","disabled","unknown-slug","invalid-identity","me-error","me-response-late","me-body-late",
+  "dashboard-error","dashboard-response-late","dashboard-body-late","dashboard-unknown","dashboard-contradiction",
+  "curriculum-error","curriculum-response-late","curriculum-body-late","curriculum-aba","curriculum-malformed","curriculum-empty",
+  "summary-response-late","summary-body-late","summary-aba","summary-cancelled","summary-error","summary-malformed","summary-partial","summary-success"]){
+  const d=deferred(),calls=[];
+  const isSummary=mode.startsWith("summary");
+  const slug=mode==="unknown-slug"?"not-authorized":isSummary?"comprehensionsprint":"mathsprint";
+  const p=await load(mode==="disabled"?patched:enabled,testOrigin,async(u,o)=>{
+    const url=new URL(u);calls.push(url.pathname);assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+    if(url.pathname==="/me"){
+      if(mode==="me-response-late")return d.promise;
+      return {ok:mode!=="me-error",json:()=>mode==="me-body-late"?d.promise:Promise.resolve(identity(mode==="invalid-identity"?"owner":"student"))};
+    }
+    if(url.pathname==="/dashboard"){
+      if(mode==="dashboard-response-late")return d.promise;
+      return {ok:mode!=="dashboard-error",json:()=>mode==="dashboard-body-late"?d.promise:Promise.resolve(
+        mode==="dashboard-unknown"?{modules:{}}:mode==="dashboard-contradiction"?{modules:{maths:{unlocked:true},math:{unlocked:false}}}:
+        {modules:{[verifiedModuleMap[slug]]:{unlocked:true}}})};
+    }
+    if(url.pathname==="/practice/comprehension/passage-summary"){
+      assert.equal(slug,"comprehensionsprint");
+      const id=url.searchParams.get("passage_id");
+      if(mode==="summary-response-late")return d.promise;
+      const value=mode==="summary-malformed"?{mastered:"false"}:{mastered:mode!=="summary-partial"||id.endsWith("-1")};
+      return {ok:mode!=="summary-error",json:()=>["summary-body-late","summary-aba","summary-cancelled"].includes(mode)?d.promise:Promise.resolve(value)};
+    }
+    assert.equal(url.pathname,detailEndpoint[slug]);
+    if(mode==="curriculum-response-late")return d.promise;
+    return {ok:mode!=="curriculum-error",json:()=>["curriculum-body-late","curriculum-aba"].includes(mode)?d.promise:
+      Promise.resolve(mode==="curriculum-malformed"?{}:mode==="curriculum-empty"?[]:detailPayload(slug))};
+  });
+  if(!mode.includes("anonymous"))seed(p,"student");
+  const h=detailEnv(p,slug);if(mode==="stale-anonymous")p.a.storeToken("replacement");
+  h.run();await tick();
+  if(mode.endsWith("late"))p.a.storeToken("replacement");
+  if(mode.endsWith("aba")){const t=p.a.getToken();p.a.logout();p.a.storeToken(t);}
+  if(mode==="summary-cancelled")h.cancel();
+  const response=body=>({ok:true,json:async()=>body});
+  d.resolve(mode==="me-response-late"?response(identity("student")):mode==="me-body-late"?identity("student"):
+    mode==="dashboard-response-late"?response({modules:{maths:{unlocked:true}}}):mode==="dashboard-body-late"?{modules:{maths:{unlocked:true}}}:
+    mode==="curriculum-response-late"?response(detailPayload(slug)):mode.startsWith("curriculum")?detailPayload(slug):
+    mode==="summary-response-late"?response({mastered:true}):{mastered:true});
+  await tick();await tick();
+  const success=["curriculum-empty","summary-error","summary-malformed","summary-partial","summary-success"].includes(mode);
+  const data=h.events.filter(([k])=>k==="Courses");
+  assert.equal(data.length,success?1:0,mode);
+  if(mode==="curriculum-empty")assert.deepEqual(plain(data[0][1]),[]);
+  if(isSummary&&success){
+    const expected=mode==="summary-success"?[false,false,false]:mode==="summary-partial"?[false,false,true]:[false,true,true];
+    assert.deepEqual(plain(data[0][1].map(c=>c.locked)),expected,mode);
+  }
+  const noCall=["anonymous","stale-anonymous","disabled","unknown-slug"].includes(mode);
+  const onlyMe=["invalid-identity","me-error","me-response-late","me-body-late"].includes(mode);
+  const onlyDashboard=mode.startsWith("dashboard");
+  const expected=noCall?[]:onlyMe?["/me"]:onlyDashboard?["/me","/dashboard"]:["/me","/dashboard",detailEndpoint[slug]];
+  if(isSummary)expected.push(...Array(3).fill("/practice/comprehension/passage-summary"));
+  assert.deepEqual(calls,expected,mode);repair++;
+}
+{
+  const src=patched[detailPath];
+  assert.ok(src.includes("JSON.stringify([revision, moduleSlug])"));
+  assert.ok(src.includes("if (token && !session.isCurrent()) return null"));
+  assert.ok(!/mockProgress|module\.courses|isAdmin\(|purchaseConfig|\/pricing|\bfetch\(|\?mode=preview/.test(src));
+  assert.ok(src.includes("apiCourses === null"));
+  assert.ok(src.includes("encodeURIComponent(firstApiLesson.id)"));
+  assert.ok(patched[cardPath].includes("encodeURIComponent(lesson.id)"));
+  const old=vm.runInNewContext("`/practice/session/wordsprint?lesson_id=${lesson.id}`",{lesson:{id:"synthetic&mode=preview"}});
+  const fixed=vm.runInNewContext("`/practice/session/wordsprint?lesson_id=${encodeURIComponent(lesson.id)}`",{lesson:{id:"synthetic&mode=preview"}});
+  assert.equal(new URL(old,"https://synthetic.invalid").searchParams.get("mode"),"preview");
+  assert.equal(new URL(fixed,"https://synthetic.invalid").searchParams.get("mode"),null);
+  assert.equal(new URL(fixed,"https://synthetic.invalid").searchParams.get("lesson_id"),"synthetic&mode=preview");repair++;
 }
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");

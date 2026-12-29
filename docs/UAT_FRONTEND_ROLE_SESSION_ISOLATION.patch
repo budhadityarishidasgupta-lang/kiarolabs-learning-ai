@@ -6120,3 +6120,701 @@ diff --git a/src/pages/MockExams.tsx b/src/pages/MockExams.tsx
                </Button>
                <Button variant="outline" size="lg" asChild className="h-11 px-7 font-semibold border-primary-foreground/30 text-primary-foreground hover:bg-primary-foreground/10 transition-all">
                  <Link to="/practice">Explore practice modules <ArrowRight size={14} className="ml-1" /></Link>
+diff --git a/src/pages/ModuleDetail.tsx b/src/pages/ModuleDetail.tsx
+--- a/src/pages/ModuleDetail.tsx
++++ b/src/pages/ModuleDetail.tsx
+@@ -1,35 +1,25 @@
+ import { useParams, Link } from "react-router-dom";
+-import { useState, useEffect } from "react";
++import { useState, useEffect, useSyncExternalStore } from "react";
+ import { Button } from "@/components/ui/button";
+ import { Badge } from "@/components/ui/badge";
+ import { Card, CardContent } from "@/components/ui/card";
+ import { Progress } from "@/components/ui/progress";
+ import { Skeleton } from "@/components/ui/skeleton";
+ import { ProductLayout } from "@/components/layouts/ProductLayout";
+-import { LessonCard } from "@/components/practice/LessonCard";
+ import { ApiLessonCard } from "@/components/practice/ApiLessonCard";
+ import { ModuleIcon } from "@/components/practice/ModuleIcon";
+-import { isAuthenticated, getToken } from "@/lib/auth";
+-import { isAdmin } from "@/lib/access";
+-import { API_BASE, apiFetch } from "@/lib/api";
+-import { useDashboardData } from "@/hooks/useDashboardData";
+-import { PRACTICE_MODULE_PURCHASES } from "@/lib/practiceModulePurchases";
++import { bindUatSession, getToken, getSessionRevision, subscribeSessionRevision } from "@/lib/auth";
++import { verifyUatSessionIdentity } from "@/lib/access";
++import { API_BASE, apiFetch, fetchMe } from "@/lib/api";
++import { MODULE_API_KEY } from "@/hooks/useDashboardData";
+ import {
+   getComprehensionLevelMastery,
+   getComprehensionLevelUnlocks,
+   normalizeComprehensionLevel,
+   sortByComprehensionLevel,
+ } from "@/lib/comprehension";
+-import { getModuleBySlug, mockProgress } from "@/lib/mockData";
+-import {
+-  ArrowRight,
+-  Eye,
+-  Lock,
+-  Clock,
+-  BarChart3,
+-  ChevronRight,
+-  Play,
+-} from "lucide-react";
++import { getModuleBySlug } from "@/lib/mockData";
++import { ArrowRight, Lock, Clock, BarChart3, ChevronRight } from "lucide-react";
+ import {
+   Collapsible,
+   CollapsibleContent,
+@@ -45,22 +35,6 @@
+   nvrsprint: { apiModule: "nvr", sessionPath: "/practice/session/nvrsprint", queryParam: "lesson_id" },
+ };
+ 
+-interface ApiLesson {
+-  lesson_id?: number | string;
+-  id?: number | string;
+-  lesson_name?: string;
+-  name?: string;
+-  description?: string;
+-  lesson_order?: number;
+-}
+-
+-interface ApiCourse {
+-  course_id?: number | string;
+-  id?: number | string;
+-  course_name: string;
+-  lessons: ApiLesson[];
+-}
+-
+ interface TransformedLesson {
+   id: string;
+   name: string;
+@@ -76,38 +50,170 @@
+   locked?: boolean;
+ }
+ 
+-const COMPREHENSION_LOCK_MESSAGE = "Score 80% in the previous level to unlock";
++const COMPREHENSION_LOCK_MESSAGE = "Previous level mastery has not been confirmed";
++
++type ModuleDetailGrant = {
++  unlocked: boolean;
++  progress?: { completed: number; total: number; percentage?: number };
++};
++
++function readDetailGrant(raw: unknown, slug: string): ModuleDetailGrant | null {
++  if (!Object.prototype.hasOwnProperty.call(MODULE_API_KEY, slug) ||
++      !raw || typeof raw !== "object" || Array.isArray(raw)) return null;
++  const modules = (raw as Record<string, unknown>).modules;
++  if (!modules || typeof modules !== "object" || Array.isArray(modules)) return null;
++  const rows = modules as Record<string, unknown>;
++  const key = MODULE_API_KEY[slug];
++  const row = rows[key] ?? (key === "maths" ? rows.math : undefined);
++  if (!row || typeof row !== "object" || Array.isArray(row)) return null;
++  const r = row as Record<string, unknown>;
++  if (typeof r.unlocked !== "boolean") return null;
++  if (key === "maths" && rows.maths != null && rows.math != null) {
++    const alias = rows.math as Record<string, unknown>;
++    if (!alias || typeof alias !== "object" || Array.isArray(alias) || alias.unlocked !== r.unlocked) return null;
++  }
++  const grant: ModuleDetailGrant = { unlocked: r.unlocked };
++  const completed = r.completed_lessons;
++  const total = r.total_lessons;
++  if (grant.unlocked && typeof completed === "number" && Number.isSafeInteger(completed) && completed >= 0 &&
++      typeof total === "number" && Number.isSafeInteger(total) && total > 0 && completed <= total) {
++    grant.progress = { completed, total };
++    const percentage = r.completion_percent;
++    if (typeof percentage === "number" && Number.isFinite(percentage) && percentage >= 0 && percentage <= 100 &&
++        Math.abs(percentage - 100 * completed / total) <= 1) grant.progress.percentage = percentage;
++  }
++  return grant;
++}
++
++function readCurriculumId(value: unknown): string | null {
++  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return String(value);
++  // No invented positional IDs or invisible normalization. IDs are encoded in links.
++  if (typeof value === "string" && value.length > 0 && value === value.trim() &&
++      !/[\u0000-\u001f\u007f]/.test(value)) {
++    try { encodeURIComponent(value); return value; } catch { return null; }
++  }
++  return null;
++}
++
++function readCurriculumText(value: unknown): string | null {
++  return typeof value === "string" && value.trim() ? value.trim() : null;
++}
++
++function readDetailCourses(raw: unknown, apiModule: string): TransformedCourse[] | null {
++  if (!["math", "nvr", "words", "spelling", "grammar", "comprehension"].includes(apiModule)) return null;
++  const container = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
++  const topicMode = apiModule === "math" || apiModule === "nvr";
++  const values = Array.isArray(raw) ? raw : topicMode ? container?.lessons :
++    Array.isArray(container?.courses) ? container.courses : container?.data;
++  if (!Array.isArray(values)) return null;
++  const lessonIds = new Set<string>();
++  const courseIds = new Set<string>();
++  const courses: TransformedCourse[] = [];
++  const groups = new Map<string, TransformedLesson[]>();
++  if (topicMode) {
++    for (const value of values) {
++      if (!value || typeof value !== "object" || Array.isArray(value)) return null;
++      const row = value as Record<string, unknown>;
++      const name = readCurriculumText(row.display_name ?? row.displayName ?? row.lesson_name ?? row.lessonName ?? row.name);
++      const rawTopic = row.topic ?? row.topic_name ?? row.topicName;
++      const topic = readCurriculumText(rawTopic) ??
++        (rawTopic && typeof rawTopic === "object" ? readCurriculumText((rawTopic as Record<string, unknown>).name) : null) ??
++        "General";
++      if (name && (/^e2e/i.test(name) || /^e2e/i.test(topic))) continue;
++      const id = readCurriculumId(row.lesson_id ?? row.id);
++      if (!id || !name || lessonIds.has(id)) return null;
++      lessonIds.add(id);
++      const description = readCurriculumText(row.description);
++      const group = groups.get(topic) ?? [];
++      group.push({ id, name, ...(description ? { description } : {}) });
++      groups.set(topic, group);
++    }
++    return [...groups.entries()].sort(([a],[b]) => a.localeCompare(b))
++      .map(([topic, lessons]) => ({ id: topic, name: topic, lessons }));
++  }
++  for (const value of values) {
++    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
++    const row = value as Record<string, unknown>;
++    const courseName = readCurriculumText(row.course_name);
++    if (!courseName || !Array.isArray(row.lessons)) return null;
++    // The existing course_name fallback is a display key only, never a request ID.
++    const id = readCurriculumId(row.course_id ?? row.id ?? courseName);
++    if (!id || courseIds.has(id)) return null;
++    courseIds.add(id);
++    if (apiModule === "comprehension" &&
++        !["foundation","easy","beginner","intermediate","medium","advanced","hard","challenging"].includes(courseName.toLowerCase())) return null;
++    const name = apiModule === "comprehension" ? normalizeComprehensionLevel(courseName) : courseName;
++    const lessons: TransformedLesson[] = [];
++    const ordered = [...row.lessons].sort((a,b) => {
++      const order = (v: any) => typeof v?.lesson_order === "number" && Number.isFinite(v.lesson_order) ? v.lesson_order : 0;
++      return order(a) - order(b);
++    });
++    for (const value of ordered) {
++      if (!value || typeof value !== "object" || Array.isArray(value)) return null;
++      const row = value as Record<string, unknown>;
++      const name = readCurriculumText(row.lesson_name ?? row.name);
++      if (name && /^e2e/i.test(name)) continue;
++      const id = readCurriculumId(row.lesson_id ?? row.id);
++      if (!id || !name || lessonIds.has(id)) return null;
++      lessonIds.add(id);
++      const description = readCurriculumText(row.description);
++      lessons.push({ id, name, ...(description ? { description } : {}) });
++    }
++    if (lessons.length) courses.push({ id, name, lessons });
++  }
++  return apiModule === "comprehension" ? sortByComprehensionLevel(courses, course => course.name) : courses;
++}
++
++function readPassageMastery(raw: unknown): boolean | null {
++  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
++  const row = raw as Record<string, unknown>;
++  // The existing passage summary may also carry attempt/correct counts.
++  // Contradictory or malformed provided evidence must not unlock a level.
++  const attempted = row.attempted;
++  const correct = row.correct;
++  if (attempted != null && (typeof attempted !== "number" || !Number.isSafeInteger(attempted) || attempted < 0)) return null;
++  if (correct != null && (typeof correct !== "number" || !Number.isSafeInteger(correct) || correct < 0 ||
++      (typeof attempted === "number" && correct > attempted))) return null;
++  const accuracy = row.accuracy;
++  if (accuracy != null && (typeof accuracy !== "number" || !Number.isFinite(accuracy) || accuracy < 0 || accuracy > 100)) return null;
++  const mastered = typeof row.mastered === "boolean" ? row.mastered :
++    row.mastered == null && typeof accuracy === "number" ? accuracy >= 80 : null;
++  return mastered === true && attempted === 0 ? null : mastered;
++}
+ 
+ const ModuleDetail = () => {
+   const { moduleSlug } = useParams<{ moduleSlug: string }>();
+-  const module = getModuleBySlug(moduleSlug || "");
+-  const loggedIn = isAuthenticated();
+-  const token = getToken();
+-  const testUser = isAdmin();
+-  const { getAccess, loading: dashboardLoading } = useDashboardData();
+-  const access = loggedIn ? getAccess(moduleSlug || "") : "locked";
+-  const hasFullAccess = testUser || access === "full";
+-  const isPreview = !loggedIn && !testUser;
+-  const isLockedLoggedIn = loggedIn && !testUser && !dashboardLoading && access !== "full";
+-  const progress = mockProgress.find((p) => p.moduleSlug === moduleSlug);
+-  const purchaseConfig = moduleSlug ? PRACTICE_MODULE_PURCHASES[moduleSlug] : undefined;
+-
+-  const apiConfig = moduleSlug ? API_MODULE_MAP[moduleSlug] : undefined;
+-  const usesApi = !!apiConfig && hasFullAccess;
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <ModuleDetailContent key={JSON.stringify([revision, moduleSlug])} revision={revision} moduleSlug={moduleSlug} />;
++};
+ 
+-  const [apiCourses, setApiCourses] = useState<TransformedCourse[]>([]);
+-  const [apiLoading, setApiLoading] = useState(false);
++function ModuleDetailContent({ revision, moduleSlug }: { revision: number; moduleSlug?: string }) {
++  const module = getModuleBySlug(moduleSlug || "");
++  const apiConfig = moduleSlug && Object.prototype.hasOwnProperty.call(API_MODULE_MAP, moduleSlug)
++    ? API_MODULE_MAP[moduleSlug] : undefined;
++  const [token] = useState(getToken);
++  const [session] = useState(() => bindUatSession(token, revision));
++  const [grant, setGrant] = useState<ModuleDetailGrant | null>(null);
++  const [apiCourses, setApiCourses] = useState<TransformedCourse[] | null>(null);
++  const [apiLoading, setApiLoading] = useState(!!token && !!apiConfig);
+   const [apiError, setApiError] = useState("");
+-
+   useEffect(() => {
+-    if (!usesApi || !token || !apiConfig) return;
+     let cancelled = false;
+-
+-    const fetchApiCourses = async () => {
+-      setApiLoading(true);
+-      setApiError("");
+-
++    const current = () => !cancelled && session.isCurrent();
++    if (!token || !moduleSlug || !apiConfig || !module) return;
++    (async () => {
+       try {
++        if (!current()) return;
++        const identity = await verifyUatSessionIdentity(token, fetchMe, current);
++        if (!current() || !identity) return;
++        const headers = { Authorization: `Bearer ${token}` };
++        const dashboard = await apiFetch(`${API_BASE}/dashboard`, { headers });
++        if (!current() || !dashboard.ok) return;
++        const confirmed = readDetailGrant(await dashboard.json(), moduleSlug);
++        if (!current() || !confirmed) return;
++        setGrant(confirmed);
++        if (!confirmed.unlocked) return;
++
+         const endpoint = apiConfig.apiModule === "words"
+           ? `${API_BASE}/practice/courses`
+           : apiConfig.apiModule === "math"
+@@ -117,150 +223,53 @@
+               : apiConfig.apiModule === "comprehension"
+                 ? `${API_BASE}/practice/comprehension/courses`
+                 : `${API_BASE}/practice/${apiConfig.apiModule}/courses`;
+-
+-        const res = await apiFetch(endpoint);
+-        if (!res.ok) throw new Error("Failed to load courses");
+-
+-        const data = await res.json();
+-
+-        if (apiConfig.apiModule === "math" || apiConfig.apiModule === "nvr") {
+-          const rawLessons = Array.isArray(data)
+-            ? data
+-            : Array.isArray((data as { lessons?: any[] }).lessons)
+-              ? (data as { lessons: any[] }).lessons
+-              : [];
+-
+-          const grouped = rawLessons.reduce<Record<string, TransformedLesson[]>>((acc, lesson) => {
+-            const lessonId = String(lesson.lesson_id ?? lesson.id ?? "").trim();
+-            const displayName = lesson.display_name ?? lesson.displayName ?? undefined;
+-            const lessonName = String(displayName ?? lesson.lesson_name ?? lesson.lessonName ?? lesson.name ?? "").trim();
+-            const rawTopic = lesson.topic ?? lesson.topic_name ?? lesson.topicName ?? "";
+-            const topic = typeof rawTopic === "string"
+-              ? rawTopic.trim()
+-              : typeof rawTopic?.name === "string"
+-                ? rawTopic.name.trim()
+-                : "";
+-            const key = topic || "General";
+-
+-            if (!lessonId || !lessonName) return acc;
+-            if (/^e2e/i.test(lessonName) || /^e2e/i.test(topic)) return acc;
+-            const description = typeof lesson.description === "string" ? lesson.description.trim() : undefined;
+-            if (!acc[key]) acc[key] = [];
+-            acc[key].push({ id: lessonId, name: lessonName, ...(description ? { description } : {}) });
+-            return acc;
+-          }, {});
+-
+-          const topicCourses: TransformedCourse[] = Object.entries(grouped)
+-            .sort(([a], [b]) => a.localeCompare(b))
+-            .map(([topic, lessons]) => ({
+-              id: topic.toLowerCase().replace(/\s+/g, "-") || "general",
+-              name: topic,
+-              lessons,
+-            }));
+-
+-          if (!cancelled) setApiCourses(topicCourses);
+-          return;
+-        }
+-
+-        const rawCourses: ApiCourse[] = Array.isArray(data)
+-          ? data
+-          : Array.isArray(data?.courses)
+-            ? data.courses
+-            : Array.isArray(data?.data)
+-              ? data.data
+-              : [];
+-
+-        const transformedCourses = rawCourses
+-          .map((course) => ({
+-            id: String(course.course_id ?? course.id ?? course.course_name ?? "").trim(),
+-            name: apiConfig.apiModule === "comprehension"
+-              ? normalizeComprehensionLevel(course.course_name)
+-              : course.course_name,
+-            lessons: (course.lessons ?? [])
+-              .slice()
+-              .sort((a, b) => (a.lesson_order ?? 0) - (b.lesson_order ?? 0))
+-              .map((lesson, index) => ({
+-                id: String(lesson.lesson_id ?? lesson.id ?? index + 1).trim(),
+-                name: String(lesson.lesson_name ?? lesson.name ?? `Lesson ${lesson.lesson_id ?? lesson.id ?? index + 1}`),
+-                ...(lesson.description ? { description: String(lesson.description) } : {}),
+-              }))
+-              .filter((lesson) => lesson.id && lesson.name)
+-              // Hide legacy E2E test/dummy lessons/passages
+-              .filter((lesson) => !/^e2e/i.test(lesson.name.trim())),
+-          }))
+-          .filter((course) => course.id && course.lessons.length > 0);
+-
+-        const orderedCourses = apiConfig.apiModule === "comprehension"
+-          ? sortByComprehensionLevel(transformedCourses, (course) => course.name)
+-          : transformedCourses;
+-
++        const response = await apiFetch(endpoint, { headers });
++        if (!current()) return;
++        if (!response.ok) throw new Error("Unverified curriculum");
++        const courses = readDetailCourses(await response.json(), apiConfig.apiModule);
++        if (!current()) return;
++        if (!courses) throw new Error("Unverified curriculum");
+         if (apiConfig.apiModule !== "comprehension") {
+-          if (!cancelled) setApiCourses(orderedCourses);
++          setApiCourses(courses);
+           return;
+         }
+-
+-        const masteredById = Object.fromEntries(
+-          orderedCourses.flatMap((course) => course.lessons.map((lesson) => [lesson.id, false])),
+-        ) as Record<string, boolean>;
+-
+-        await Promise.all(
+-          orderedCourses.flatMap((course) =>
+-            course.lessons.map(async (lesson) => {
+-              try {
+-                const summaryRes = await apiFetch(
+-                  `${API_BASE}/practice/comprehension/passage-summary?passage_id=${encodeURIComponent(lesson.id)}`,
+-                );
+-
+-                if (!summaryRes.ok) return;
+-
+-                const summaryData = await summaryRes.json();
+-                masteredById[lesson.id] = Boolean(
+-                  summaryData.mastered ?? (summaryData.accuracy != null && summaryData.accuracy >= 80),
+-                );
+-              } catch {
+-                masteredById[lesson.id] = false;
+-              }
+-            }),
+-          ),
+-        );
+-
+-        const levelMastery = getComprehensionLevelMastery(
+-          orderedCourses.flatMap((course) =>
+-            course.lessons.map((lesson) => ({ id: lesson.id, level: course.name })),
+-          ),
++        // Only this course's verified passage IDs. Unknown/failed summaries are
++        // not mastery or progress. No role-based override of learning unlocks.
++        const masteredById: Record<string, boolean> = Object.create(null);
++        await Promise.all(courses.flatMap(course => course.lessons.map(async lesson => {
++          if (!current()) return;
++          try {
++            const summary = await apiFetch(
++              `${API_BASE}/practice/comprehension/passage-summary?passage_id=${encodeURIComponent(lesson.id)}`,
++              { headers },
++            );
++            if (!current() || !summary.ok) return;
++            const mastered = readPassageMastery(await summary.json());
++            if (current() && mastered !== null) masteredById[lesson.id] = mastered;
++          } catch { /* Leave unknown. */ }
++        })));
++        if (!current()) return;
++        const mastery = getComprehensionLevelMastery(
++          courses.flatMap(course => course.lessons.map(lesson => ({ id: lesson.id, level: course.name }))),
+           masteredById,
+         );
+-        const levelUnlocks = testUser
+-          ? { Foundation: true as const, Intermediate: true as const, Advanced: true as const }
+-          : getComprehensionLevelUnlocks(levelMastery);
+-
+-        const comprehensionCourses = orderedCourses.map((course) => {
+-          const isUnlocked = levelUnlocks[normalizeComprehensionLevel(course.name)];
+-          return {
+-            ...course,
+-            locked: !isUnlocked,
+-            lessons: course.lessons.map((lesson) => ({
+-              ...lesson,
+-              locked: !isUnlocked,
+-              helperText: isUnlocked ? undefined : COMPREHENSION_LOCK_MESSAGE,
+-            })),
+-          };
+-        });
+-
+-        if (!cancelled) setApiCourses(comprehensionCourses);
+-      } catch (err: any) {
+-        if (!cancelled) setApiError(err.message);
++        const unlocks = getComprehensionLevelUnlocks(mastery);
++        setApiCourses(courses.map(course => {
++          const locked = !unlocks[normalizeComprehensionLevel(course.name)];
++          return { ...course, locked, lessons: course.lessons.map(lesson => ({
++            ...lesson, locked, helperText: locked ? COMPREHENSION_LOCK_MESSAGE : undefined,
++          })) };
++        }));
++      } catch {
++        if (current()) setApiError("Module curriculum is unavailable or unverified.");
+       } finally {
+-        if (!cancelled) setApiLoading(false);
++        if (current()) setApiLoading(false);
+       }
+-    };
+-
+-    void fetchApiCourses();
++    })();
++    return () => { cancelled = true; };
++  }, [token, revision, moduleSlug, apiConfig, module]);
+ 
+-    return () => {
+-      cancelled = true;
+-    };
+-  }, [usesApi, token, apiConfig]);
++  if (token && !session.isCurrent()) return null;
+ 
+   if (!module) {
+     return (
+@@ -275,24 +284,10 @@
+     );
+   }
+ 
+-  const ctaLabel = isLockedLoggedIn
+-    ? "Unlock module"
+-    : isPreview
+-    ? "Start preview"
+-    : progress && progress.completionPercent > 0
+-      ? "Continue practice"
+-      : "Start practice";
+-
+-  const ctaIcon = isLockedLoggedIn
+-    ? <Lock size={12} className="ml-1" />
+-    : isPreview
+-    ? <Eye size={12} className="ml-1" />
+-    : progress && progress.completionPercent > 0
+-      ? <Play size={12} className="ml-1" />
+-      : <ArrowRight size={12} className="ml-1" />;
+-
+-  const firstApiLesson = apiCourses.find((course) => !course.locked)?.lessons.find((lesson) => !lesson.locked);
+-
++  const firstApiLesson = grant?.unlocked === true && !apiLoading && !apiError
++    ? apiCourses?.find(course => !course.locked && course.lessons.some(lesson => !lesson.locked))?.lessons.find(lesson => !lesson.locked)
++    : undefined;
++  const progress = grant?.unlocked === true ? grant.progress : undefined;
+ 
+   return (
+     <ProductLayout>
+@@ -319,133 +314,64 @@
+                 <Badge variant="secondary" className="text-[9px]">{module.difficulty}</Badge>
+                 <span className="flex items-center gap-1"><Clock size={10} /> {module.estimatedTime}</span>
+                 <span className="flex items-center gap-1"><BarChart3 size={10} /> {module.ageBand}</span>
+-                <span>{module.questionCount} questions</span>
+               </div>
+             </div>
+             <div className="flex flex-col items-start gap-2 lg:items-end">
+-              {progress && progress.completionPercent > 0 && (
++              {progress && (
+                 <div className="w-full lg:w-56">
+                   <div className="flex justify-between text-[10px] text-muted-foreground mb-1">
+-                    <span>Progress</span><span>{progress.completionPercent}%</span>
++                    <span>Server-reported lessons</span><span>{progress.completed}/{progress.total}</span>
+                   </div>
+-                  <Progress value={progress.completionPercent} className="h-1.5" />
++                  {progress.percentage !== undefined && <Progress value={progress.percentage} className="h-1.5" />}
+                 </div>
+               )}
+-              {isLockedLoggedIn ? (
+-                <Button asChild size="sm" className="font-bold shadow-sm hover:shadow-md hover:-translate-y-0.5 transition-all h-9 text-xs">
+-                  <a href={purchaseConfig?.url ?? "/pricing"} target={purchaseConfig?.url ? "_blank" : undefined} rel={purchaseConfig?.url ? "noreferrer" : undefined}>
+-                    {ctaLabel} {ctaIcon}
+-                  </a>
+-                </Button>
+-              ) : (
+-                <Button asChild size="sm" className="font-bold shadow-sm hover:shadow-md hover:-translate-y-0.5 transition-all h-9 text-xs">
+-                  <Link to={usesApi
+-                    ? `${apiConfig!.sessionPath}${firstApiLesson ? `?${apiConfig!.queryParam}=${firstApiLesson.id}` : ""}`
+-                    : `/practice/session/${module.slug}${isPreview ? "?mode=preview" : ""}`
+-                  }>
+-                    {ctaLabel} {ctaIcon}
++              {!token ? (
++                <Button asChild size="sm"><Link to="/login">Sign in to UAT</Link></Button>
++              ) : firstApiLesson && apiConfig ? (
++                <Button asChild size="sm">
++                  <Link to={`${apiConfig.sessionPath}?${apiConfig.queryParam}=${encodeURIComponent(firstApiLesson.id)}`}>
++                    Start practice <ArrowRight size={12} />
+                   </Link>
+                 </Button>
++              ) : (
++                <span role="status" className="text-xs text-muted-foreground">
++                  {apiLoading ? "Checking module access…" : grant?.unlocked === false ? "Access not granted" :
++                    grant?.unlocked === true ? "No verified unlocked lesson" : "Access unverified"}
++                </span>
+               )}
+             </div>
+           </div>
+         </div>
+       </section>
+ 
+-      {/* Course / Lesson Structure */}
+-      {!isLockedLoggedIn && (
+       <section className="py-6 lg:py-8">
+         <div className="container px-6 lg:px-8">
+           <h2 className="text-base font-bold tracking-tight text-foreground mb-5">
+             {apiConfig?.apiModule === "comprehension" ? "Levels and passages" : "Courses and lessons"}
+           </h2>
+-
+-          {usesApi && (
+-            <>
+-              {apiLoading && (
+-                <div className="space-y-3">
+-                  {[1, 2, 3].map((i) => (<div key={i} className="space-y-2"><Skeleton className="h-4 w-36" /><Skeleton className="h-14 w-full" /></div>))}
+-                </div>
+-              )}
+-              {apiError && (
+-                <div className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-xs text-destructive">{apiError}</div>
+-              )}
+-              {!apiLoading && !apiError && (
+-                  <div className="space-y-4">
+-                    {apiCourses.map((course) => (
+-                      apiConfig!.apiModule === "comprehension" ? (
+-                        <ComprehensionCourseSection
+-                          key={course.id}
+-                          course={course}
+-                          sessionPath={apiConfig!.sessionPath}
+-                          queryParam={apiConfig!.queryParam}
+-                        />
+-                      ) : (
+-                        <ApiCourseSection key={course.id} course={course} sessionPath={apiConfig!.sessionPath} />
+-                      )
+-                    ))}
+-                  </div>
+-              )}
+-            </>
+-          )}
+-
+-          {!usesApi && (
++          {!token ? (
++            <p className="text-sm text-muted-foreground">Sign in with an assigned UAT account to view verified curriculum.</p>
++          ) : apiLoading ? (
++            <div className="space-y-3"><Skeleton className="h-4 w-36" /><Skeleton className="h-14 w-full" /></div>
++          ) : grant?.unlocked !== true ? (
++            <p role="status" className="text-sm text-muted-foreground">
++              {grant?.unlocked === false ? "Access is not granted to this UAT account." : "Module access is unverified."}
++            </p>
++          ) : apiError || apiCourses === null ? (
++            <p role="status" className="text-sm text-muted-foreground">{apiError || "Module curriculum is unverified."}</p>
++          ) : apiCourses.length === 0 ? (
++            <p role="status" className="text-sm text-muted-foreground">No eligible lessons were returned.</p>
++          ) : (
+             <div className="space-y-4">
+-              {module.courses.map((course) => (
+-                <MockCourseSection key={course.id} course={course} moduleSlug={module.slug} isPreview={isPreview} />
+-              ))}
++              {apiCourses.map(course => apiConfig?.apiModule === "comprehension" ? (
++                <ComprehensionCourseSection key={course.id} course={course} sessionPath={apiConfig.sessionPath} queryParam={apiConfig.queryParam} />
++              ) : apiConfig ? (
++                <ApiCourseSection key={course.id} course={course} sessionPath={apiConfig.sessionPath} />
++              ) : null)}
+             </div>
+           )}
+         </div>
+       </section>
+-      )}
+-
+-      {isLockedLoggedIn && (
+-        <section className="py-6 lg:py-8">
+-          <div className="container px-6 lg:px-8">
+-            <Card className="border-primary/20 bg-primary/5">
+-              <CardContent className="p-6 text-center">
+-                <Lock size={20} className="mx-auto mb-2 text-primary" />
+-                <h3 className="text-base font-bold text-foreground">Unlock full access to {module.title}</h3>
+-                <p className="mt-1.5 text-xs text-muted-foreground max-w-md mx-auto">
+-                  Purchase this module to access its full lesson path, session flow, and progress tracking.
+-                </p>
+-                <div className="mt-4 flex flex-col sm:flex-row gap-2 justify-center">
+-                  <Button asChild size="sm" className="font-bold h-9 text-xs">
+-                    <a href={purchaseConfig?.url ?? "/pricing"} target={purchaseConfig?.url ? "_blank" : undefined} rel={purchaseConfig?.url ? "noreferrer" : undefined}>
+-                      Unlock module
+-                    </a>
+-                  </Button>
+-                  <Button asChild size="sm" variant="outline" className="font-bold h-9 text-xs">
+-                    <Link to="/practice">Back to Practice Hub</Link>
+-                  </Button>
+-                </div>
+-              </CardContent>
+-            </Card>
+-          </div>
+-        </section>
+-      )}
+-
+-      {/* Upsell for preview users */}
+-      {isPreview && (
+-        <section className="pb-10 lg:pb-14">
+-          <div className="container px-6 lg:px-8">
+-            <Card className="border-primary/20 bg-primary/5">
+-              <CardContent className="p-6 text-center">
+-                <Lock size={20} className="mx-auto mb-2 text-primary" />
+-                <h3 className="text-base font-bold text-foreground">Unlock full access to {module.title}</h3>
+-                <p className="mt-1.5 text-xs text-muted-foreground max-w-md mx-auto">
+-                  Get all courses, lessons, progress tracking, and achievement badges.
+-                </p>
+-                <div className="mt-4 flex flex-col sm:flex-row gap-2 justify-center">
+-                  <Button asChild size="sm" className="font-bold h-9 text-xs"><Link to="/pricing">Unlock module</Link></Button>
+-                  <Button asChild size="sm" variant="outline" className="font-bold h-9 text-xs"><Link to="/account?tab=register">Create free account</Link></Button>
+-                </div>
+-              </CardContent>
+-            </Card>
+-          </div>
+-        </section>
+-      )}
+     </ProductLayout>
+   );
+ };
+@@ -516,36 +442,6 @@
+             ))}
+           </div>
+         </CollapsibleContent>
+-      </Card>
+-    </Collapsible>
+-  );
+-}
+-
+-function MockCourseSection({ course, moduleSlug, isPreview }: { course: any; moduleSlug: string; isPreview: boolean }) {
+-  const [open, setOpen] = useState(true);
+-  return (
+-    <Collapsible open={open} onOpenChange={setOpen}>
+-      <Card className="border border-border bg-card">
+-        <CollapsibleTrigger className="w-full">
+-          <CardContent className="flex items-center justify-between p-4 cursor-pointer hover:bg-secondary/50 transition-colors">
+-            <h3 className="text-sm font-bold text-foreground">{course.title}</h3>
+-            <ChevronRight size={14} className={`text-muted-foreground transition-transform ${open ? "rotate-90" : ""}`} />
+-          </CardContent>
+-        </CollapsibleTrigger>
+-        <CollapsibleContent>
+-          <div className="border-t border-border">
+-            {course.topics.map((topic: any) => (
+-              <div key={topic.id} className="px-4 py-3 border-b border-border last:border-0">
+-                <p className="text-[10px] font-semibold text-muted-foreground tracking-wide mb-2">{topic.title}</p>
+-                <div className="space-y-1.5">
+-                  {topic.lessons.map((lesson: any) => (
+-                    <LessonCard key={lesson.id} lesson={lesson} moduleSlug={moduleSlug} isPreview={isPreview} />
+-                  ))}
+-                </div>
+-              </div>
+-            ))}
+-          </div>
+-        </CollapsibleContent>
+       </Card>
+     </Collapsible>
+   );
+diff --git a/src/components/practice/ApiLessonCard.tsx b/src/components/practice/ApiLessonCard.tsx
+--- a/src/components/practice/ApiLessonCard.tsx
++++ b/src/components/practice/ApiLessonCard.tsx
+@@ -50,7 +50,7 @@
+             </Button>
+           ) : (
+             <Button size="sm" asChild className="text-xs font-bold">
+-              <Link to={`${sessionPath}?${queryParam}=${lesson.id}`}>
++              <Link to={`${sessionPath}?${queryParam}=${encodeURIComponent(lesson.id)}`}>
+                 {ctaLabel} <ArrowRight size={12} className="ml-1" />
+               </Link>
+             </Button>
