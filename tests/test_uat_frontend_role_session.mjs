@@ -1,4 +1,4 @@
-// Offline executable regression for seventeen reviewed role-session source blobs plus the prior API boundary patch.
+// Offline executable regression for nineteen reviewed role-session source blobs plus the prior API boundary patch.
 // Run with Node 24: node --experimental-vm-modules tests/test_uat_frontend_role_session.mjs /path/to/original/frontend
 import assert from "node:assert/strict";
 import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
@@ -28,7 +28,9 @@ const pins = {
   "src/pages/PracticeSession.tsx": ["a8a2e295914d96b061159820a28e70f800f270d4", "af2381715eed2e301b205367103d613222bf101a"],
   "src/hooks/useDashboardData.ts": ["31444fa614207df7ca5848e8d32ba361844b8925", "c940e58ff92ddd0206ca9f7293946b7c5cd55315"],
   "src/components/practice/MathSprintCurriculumRail.tsx": ["f4d61fb663f2b54a13eddacc4051eabdd008af68", "be19ebbc9af7e03ad9a92b9f7cfb2a4c4ca34070"],
-  "src/pages/Dashboard.tsx": ["a56cf64a732c15dd3322ccd701567320cda093e3", "521584d66c7c53e7efdcc6c7847c645eddc653ab"]
+  "src/pages/Dashboard.tsx": ["a56cf64a732c15dd3322ccd701567320cda093e3", "521584d66c7c53e7efdcc6c7847c645eddc653ab"],
+  "src/pages/ComprehensionSprintSession.tsx": ["2528d5a847200f25e3bfe9fbc81037acfca63f14", "67778291ff59d035959f2ca049b00e604315f72e"],
+  "src/pages/GrammarSprintSession.tsx": ["dbdbe14f9773a7e6bb6414344d49022f4f72dc43", "18435a6e5a700449ebe3a966d1c015c1ec340857"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -1085,4 +1087,272 @@ for(const mode of ["current","replacement","aba","logout","unmounted"]){
   queueMicrotask(()=>p.a.storeToken("replacement-synthetic-token"));
   assert.equal(await result,false);assert.equal(p.b.isAdmin(),false);repair++;
 }
+// Comprehension/Grammar exact source handlers: synthetic fixtures and the
+// actual shared API in memory only. Verify historical defect and write parity.
+const compPath="src/pages/ComprehensionSprintSession.tsx",grammarPath="src/pages/GrammarSprintSession.tsx";
+function extractPlain(src,name){
+  const m=new RegExp("^([ ]*)function "+name+"\\(","m").exec(src);assert.ok(m,name);
+  const begin=m.index+m[1].length,end=src.indexOf("\n"+m[1]+"}\n",begin);assert.ok(end>begin,name);
+  return stripTypeScriptTypes("("+src.slice(begin,end+m[1].length+2)+")");
+}
+const plain=(v)=>JSON.parse(JSON.stringify(v));
+function subjectEnv(src,p,subject,request=p.api.apiFetch){
+  const path=subject==="comprehension"?compPath:grammarPath,source=src[path];
+  const cq={id:17,question_text:"Synthetic passage question",options:["a","b"],hint:"synthetic"};
+  const gq={question_id:17,lesson_id:11,question_text:"Synthetic grammar question",options:["a","b"]};
+  const question=subject==="comprehension"?cq:gq;
+  const guard=p.a.bindUatSession(p.a.getToken(),p.a.getSessionRevision()),events=[],mounted={current:true};
+  const c={API_BASE:p.api.API_BASE,apiFetch:request,fetch:()=>assert.fail("raw fetch"),session:guard,mounted,
+    isLiveCurrent:()=>mounted.current&&guard.isCurrent(),getToken:p.a.getToken,getSessionRevision:p.a.getSessionRevision,
+    token:p.a.getToken(),revision:p.a.getSessionRevision(),navigator:{},navigate:v=>events.push(["Navigate",v]),
+    currentPassageId:11,currentIdx:0,questions:[cq,{...cq,id:18}],passageTitle:"Synthetic passage",
+    question,currentLessonId:"11",sessionIdRef:{current:"synthetic-session"},selectedOption:"A",loading:false,submitting:false,submitted:false,
+    loadedQuestion:{current:subject==="comprehension"?{passageId:"11",question}:question},
+    submissionClaimed:{current:false},submissionInFlight:{current:false},passageRequest:{current:0},lessonRequest:{current:0},catalogRequest:{current:0},summaryRequest:{current:0},
+    getPassageState:()=>"new",initialPassageId:null,requestedLessonId:null,phase:"reading",score:1,totalAnswered:1,MASTERY_THRESHOLD:80,
+    passages:[],unlockStatus:{"12":true},sessionSummary:{mastered:true},summaries:{},lessonProgress:null,queuedQuestion:null,totalQuestions:2,
+    getGrammarLessonMeta:()=>null,normalizeComprehensionLevel:()=>"Foundation",sortByComprehensionLevel:x=>x,
+    getComprehensionLevelMastery:()=>({}),getComprehensionLevelUnlocks:()=>({Foundation:true,Intermediate:false,Advanced:false}),isAdmin:p.b.isAdmin,
+    console:{error:()=>{}},
+  };
+  for(const key of ["Loading","Submitting","Error","Phase","CurrentPassageId","PassageTitle","PassageText","CurrentIdx","Score","TotalAnswered","Answers","SelectedOption","Submitted","IsCorrect","CorrectAnswer","FeedbackHint","FeedbackExplanation","Questions","SessionSummary","PassagesLoading","PassagesError","Passages","Summaries","UnlockStatus","SelectedPassageId","Courses","LessonMeta","CurrentLessonId","QuestionNumber","TotalQuestions","Question","QueuedQuestion","Completed","CorrectOption","LessonProgress"])c["set"+key]=v=>events.push([key,v]);
+  const fn=(name)=>vm.runInNewContext(extractLearner(source,name),c);
+  if(subject==="comprehension"){
+    c.normalizeCompQuestion=vm.runInNewContext(extractPlain(source,"normalizeCompQuestion"),c);
+    c.resolveInitialPassageId=vm.runInNewContext(extractPlain(source,"resolveInitialPassageId"),c);
+    c.getNextUnlockedPassage=vm.runInNewContext(extractPlain(source,"getNextUnlockedPassage"),c);
+    c.fetchAllSummaries=fn("fetchAllSummaries");c.finishAndFetchSummary=fn("finishAndFetchSummary");c.startPassage=fn("startPassage");
+    c.backToSelect=vm.runInNewContext(extractPlain(source,"backToSelect"),c);
+  } else {
+    for(const name of ["normalizeGrammarQuestion","normalizeGrammarCourses","flattenLessons","normalizeCorrectLetter"])c[name]=vm.runInNewContext(extractPlain(source,name),c);
+    c.loadQuestion=fn("loadQuestion");
+  }
+  return {c,events,fn};
+}
+const subjectGrade=(events)=>events.filter(([k,v])=>k==="Submitted"&&v===true);
+for(const subject of ["comprehension","grammar"]){
+  const endpoint=subject==="comprehension"?"/practice/comprehension/answer":"/practice/grammar/submit";
+  const expected=subject==="comprehension"?{passage_id:11,question_id:17,selected_answer:"A"}:{lesson_id:11,question_id:17,selected_option:"A",session_id:"synthetic-session"};
+  const response=subject==="comprehension"?{correct:true,correct_answer:"A"}:{correct:true,correct_option:"A",lesson_progress:{completed:false},next_question:{question_id:18,lesson_id:11,question_text:"Synthetic next",options:["a","b"]}};
+  const calls=[];
+  const old=await load(enabled,testOrigin,async(u,o)=>{calls.push({path:new URL(u).pathname,body:JSON.parse(o.body),token:new Headers(o.headers).get("Authorization")});return {ok:true,json:async()=>response};});
+  seed(old);const originalEnv=subjectEnv(original,old,subject);
+  old.a.storeToken("replacement-synthetic-token");
+  await originalEnv.fn("submitAnswer")();
+  assert.deepEqual(calls,[{path:endpoint,body:expected,token:"Bearer replacement-synthetic-token"}]);assert.equal(subjectGrade(originalEnv.events).length,1);baseline++;
+  calls.length=0;const same=subjectEnv(original,old,subject);
+  await Promise.all([same.fn("submitAnswer")(),same.fn("submitAnswer")()]);
+  assert.equal(calls.length,2);baseline++;
+  for(const mode of ["success","disabled","replacement","aba","body-replacement","response-replacement","unmounted","scope","http-error","network-error","missing-grade","double-click","old-question","wrong-id","already-submitted","loading"]){
+    const arrived=deferred(),posts=[];
+    const p=await load(mode==="disabled"?patched:enabled,testOrigin,async(u,o)=>{
+      const h=new Headers(o.headers);
+      assert.equal(h.get("Authorization"),"Bearer old-synthetic-token");assert.equal(o.credentials,"omit");assert.equal(o.redirect,"error");
+      posts.push({path:new URL(u).pathname,method:o.method,body:JSON.parse(o.body)});
+      if(mode==="network-error")throw Error("synthetic outage");
+      if(mode==="response-replacement"||mode==="double-click")return arrived.promise;
+      return {ok:mode!=="http-error",status:mode==="http-error"?503:200,json:()=>["aba","body-replacement","scope"].includes(mode)?arrived.promise:Promise.resolve(mode==="missing-grade"?{}:response)};
+    });
+    seed(p);const h=subjectEnv(patched,p,subject),c=h.c;
+    if(mode==="replacement")p.a.storeToken("replacement-synthetic-token");
+    if(mode==="unmounted")h.c.mounted.current=false;
+    if(mode==="old-question")c.loadedQuestion.current=null;
+    if(mode==="wrong-id"){if(subject==="comprehension")c.currentPassageId=99;else c.currentLessonId="99";}
+    if(mode==="already-submitted")c.submitted=true;
+    if(mode==="loading")c.loading=true;
+    const run=h.fn("submitAnswer"),first=run();
+    if(["aba","body-replacement","scope","response-replacement","double-click"].includes(mode)){
+      await tick();assert.equal(posts.length,1);
+      if(mode==="double-click")await run();
+      else if(mode==="aba"){p.dispatchStorage("access_token","alternate");p.dispatchStorage("access_token","old-synthetic-token");}
+      else if(mode==="scope"){if(subject==="comprehension")c.passageRequest.current++;else c.lessonRequest.current++;}
+      else p.a.storeToken("replacement-synthetic-token");
+      arrived.resolve(["response-replacement","double-click"].includes(mode)?{ok:true,json:async()=>response}:response);
+    }
+    await first;await run();
+    const called=!["disabled","replacement","unmounted","old-question","wrong-id","already-submitted","loading"].includes(mode);
+    assert.deepEqual(posts,called?[{path:endpoint,method:"POST",body:expected}]:[]);
+    assert.equal(subjectGrade(h.events).length,["success","double-click"].includes(mode)?1:0);
+    repair++;
+  }
+}
+
+// Grammar wrong-lesson responses cannot load/queue another lesson or
+// report completion based merely on absence of a queued question.
+{
+  const p=await load(patched);seed(p);
+  const sample={question_id:18,lesson_id:99,question_text:"Wrong lesson",options:["a"]};
+  const old=subjectEnv(original,p,"grammar",async()=>({ok:true,json:async()=>sample}));
+  await old.fn("loadQuestion")("11",null);
+  assert.equal(old.events.find(([k,v])=>k==="Question"&&v)[1].lesson_id,99);baseline++;
+  const plainOld=vm.runInNewContext(extractPlain(original[grammarPath],"advanceQuestion"),old.c);
+  plainOld();assert.ok(old.events.some(([k,v])=>k==="Completed"&&v===true));baseline++;
+  const h=subjectEnv(patched,p,"grammar",async()=>({ok:true,json:async()=>sample}));
+  await h.fn("loadQuestion")("11",null);
+  assert.equal(h.events.filter(([k,v])=>k==="Question"&&v).length,0);
+  assert.ok(h.events.some(([k])=>k==="Error"));repair++;
+  const submit=subjectEnv(patched,p,"grammar",async()=>({ok:true,json:async()=>({correct:true,next_question:sample})}));
+  await submit.fn("submitAnswer")();assert.equal(subjectGrade(submit.events).length,0);assert.equal(submit.c.submissionClaimed.current,true);repair++;
+}
+for(const mode of ["complete","unconfirmed","next","wrong-next","stale","inflight"]){
+  const p=await load(patched);seed(p);const h=subjectEnv(patched,p,"grammar");
+  const c=h.c;c.submitted=true;c.lessonProgress=mode==="complete"?{completed:true}:null;
+  if(mode==="next"||mode==="wrong-next")c.queuedQuestion={...c.question,question_id:18,lesson_id:mode==="wrong-next"?99:11};
+  if(mode==="stale")p.a.logout();
+  if(mode==="inflight")c.submissionInFlight.current=true;
+  const run=vm.runInNewContext(extractPlain(patched[grammarPath],"advanceQuestion"),c);run();run();
+  assert.equal(h.events.filter(([k,v])=>k==="Completed"&&v===true).length,mode==="complete"?1:0);
+  assert.equal(h.events.filter(([k,v])=>k==="Question"&&v).length,mode==="next"?1:0);
+  repair++;
+}
+
+// Exact loader/next/summary code, including current generation checks.
+const readSpecs=[
+  {subject:"comprehension",name:"startPassage",args:[{passage_id:11,title:"Synthetic"}],route:"/practice/comprehension/start?passage_id=11",value:{passage_text:"Synthetic",questions:[{id:17,question_text:"Synthetic",options:["a","b"]}]},delivered:e=>e.some(([k,v])=>k==="Questions"&&Array.isArray(v)&&v.length>0)},
+  {subject:"comprehension",name:"nextQuestion",args:[],route:"/practice/comprehension/question?passage_id=11&exclude_question_id=17",value:{id:18,question_text:"Synthetic next",options:["a","b"]},delivered:e=>e.some(([k,v])=>k==="Questions"&&Array.isArray(v)&&v.length>0)},
+  {subject:"comprehension",name:"finishAndFetchSummary",args:[],route:"/practice/comprehension/passage-summary?passage_id=11",value:{correct:2,attempted:3,accuracy:67,mastered:false},delivered:e=>e.some(([k,v])=>k==="SessionSummary"&&v!=null)},
+  {subject:"grammar",name:"loadQuestion",args:["11",null],route:"/practice/grammar/question?lesson_id=11&session_id=synthetic-session",value:{question_id:17,lesson_id:11,question_text:"Synthetic",options:["a","b"]},delivered:e=>e.some(([k,v])=>k==="Question"&&v!=null)},
+];
+for(const spec of readSpecs)for(const mode of ["success","disabled","replacement","late-response","late-body","superseded","unmounted","http-error"]){
+  const d=deferred(),calls=[];
+  const p=await load(mode==="disabled"?patched:enabled,testOrigin,async(u,o)=>{
+    assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+    assert.equal(o.credentials,"omit");assert.equal(o.redirect,"error");assert.equal(o.method??"GET","GET");
+    const path=new URL(u);calls.push(path.pathname+path.search);
+    if(mode==="late-response")return d.promise;
+    return {ok:mode!=="http-error",status:mode==="http-error"?503:200,json:()=>["late-body","superseded"].includes(mode)?d.promise:Promise.resolve(spec.value)};
+  });
+  seed(p);const h=subjectEnv(patched,p,spec.subject),c=h.c;
+  c.submitted=true;c.submissionClaimed.current=true;
+  if(mode==="replacement")p.a.storeToken("replacement");
+  if(mode==="unmounted")c.mounted.current=false;
+  const active=h.fn(spec.name)(...spec.args);
+  if(["late-response","late-body","superseded"].includes(mode)){
+    await tick();assert.deepEqual(calls,[spec.route]);
+    if(mode==="superseded"){if(spec.subject==="comprehension")c.passageRequest.current++;else c.lessonRequest.current++;}
+    else p.a.storeToken("replacement");
+    d.resolve(mode==="late-response"?{ok:true,json:async()=>spec.value}:spec.value);
+  }
+  await active;
+  assert.deepEqual(calls,["disabled","replacement","unmounted"].includes(mode)?[]:[spec.route]);
+  assert.equal(spec.delivered(h.events),mode==="success");
+  if(spec.name==="nextQuestion"&&mode==="success"){
+    assert.equal(c.loadedQuestion.current.question.id,18);
+    assert.ok(h.events.some(([k,v])=>k==="CurrentIdx"&&v===1));
+  }
+  if(spec.name==="finishAndFetchSummary"&&mode==="http-error")assert.ok(h.events.some(([k,v])=>k==="Error"&&/could not be confirmed/.test(v)));
+  repair++;
+}
+{
+  const p=await load(patched);seed(p);
+  const old=subjectEnv(original,p,"comprehension",async()=>{throw Error("synthetic outage");});
+  await old.fn("finishAndFetchSummary")();
+  assert.ok(old.events.some(([k,v])=>k==="SessionSummary"&&v?.mastered));baseline++;
+  const fixed=subjectEnv(patched,p,"comprehension",async()=>{throw Error("synthetic outage");});fixed.c.submitted=true;
+  await fixed.fn("finishAndFetchSummary")();
+  assert.ok(!fixed.events.some(([k,v])=>k==="SessionSummary"&&v?.mastered));repair++;
+}
+
+// Actual chained catalog/summary effects: never start a second request from
+// old principal data or publish delayed unlocks and selections.
+for(const mode of ["success","disabled","catalog-late","summary-late","summary-superseded","unmounted"]){
+  const d=deferred(),calls=[];
+  const passages=[{passage_id:11,title:"Synthetic A",difficulty:"Foundation"},{passage_id:12,title:"Synthetic B",difficulty:"Foundation"}];
+  const p=await load(mode==="disabled"?patched:enabled,testOrigin,async(u,o)=>{
+    assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+    const path=new URL(u);calls.push(path.pathname+path.search);
+    if(path.pathname.endsWith("/passages"))return {ok:true,json:()=>mode==="catalog-late"?d.promise:Promise.resolve(passages)};
+    return {ok:true,json:()=>["summary-late","summary-superseded","unmounted"].includes(mode)?d.promise:Promise.resolve({correct:1,attempted:2,accuracy:50,mastered:false})};
+  });
+  seed(p);const h=subjectEnv(patched,p,"comprehension");
+  const run=h.fn("fetchPassages")();
+  await tick();
+  if(mode==="catalog-late"||mode==="summary-late")p.a.storeToken("replacement");
+  if(mode==="summary-superseded")h.c.summaryRequest.current++;
+  if(mode==="unmounted")h.c.mounted.current=false;
+  d.resolve(mode==="catalog-late"?passages:{correct:2,attempted:2,accuracy:100,mastered:true});
+  await run;
+  const expected=mode==="disabled"?[]:["/practice/comprehension/passages",...(mode==="catalog-late"?[]:passages.map(x=>"/practice/comprehension/passage-summary?passage_id="+x.passage_id))];
+  assert.deepEqual(calls,expected);
+  assert.equal(h.events.filter(([k])=>k==="Summaries").length,mode==="success"?1:0);
+  assert.equal(h.events.filter(([k])=>k==="UnlockStatus").length,mode==="success"?1:0);
+  assert.equal(h.events.filter(([k])=>k==="SelectedPassageId").length,mode==="success"?1:0);
+  if(mode==="success"){
+    const map=h.events.find(([k])=>k==="Summaries")[1];assert.equal(map["11"].mastered,false);assert.equal(map["12"].accuracy,50);
+  }
+  repair++;
+}
+
+// Exact Grammar bootstrap (courses -> resume -> question), mock network only.
+// Pending intermediate response cannot initiate a follow-up under replacement.
+for(const mode of ["success","disabled","courses-late","resume-late","question-late","cancelled","anonymous","stale-anonymous"]){
+  const d=deferred(),calls=[],course=[{course_name:"Synthetic grammar",lessons:[{lesson_id:11,lesson_name:"Synthetic lesson"}]}];
+  const q={question_id:17,lesson_id:11,question_text:"Synthetic",options:["a","b"]};
+  const p=await load(mode==="disabled"?patched:enabled,testOrigin,async(u,o)=>{
+    assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+    const path=new URL(u),label=path.pathname.split("/").at(-1);calls.push(path.pathname+path.search);
+    const value=label==="courses"?course:label==="resume"?{lesson_id:11}:q;
+    return {ok:true,json:()=>mode===label+"-late"||mode==="cancelled"&&label==="resume"?d.promise:Promise.resolve(value)};
+  });
+  if(!mode.includes("anonymous"))seed(p);
+  const h=subjectEnv(patched,p,"grammar"),c=h.c;
+  if(mode==="stale-anonymous")p.a.storeToken("replacement");
+  let cleanup;c.useEffect=f=>{cleanup=f();};
+  const source=patched[grammarPath],begin=source.indexOf("  useEffect(() => {"),end=source.indexOf(");",source.indexOf("  }, [navigate, requestedLessonId, token, revision]",begin))+2;
+  assert.ok(begin>=0&&end>begin);
+  vm.runInNewContext(stripTypeScriptTypes(source.slice(begin,end)),c);
+  await tick();
+  if(mode.endsWith("-late"))p.a.storeToken("replacement");
+  if(mode==="cancelled")cleanup();
+  d.resolve(mode==="courses-late"?course:mode==="resume-late"||mode==="cancelled"?{lesson_id:11}:q);await tick();
+  const all=["/practice/grammar/courses","/practice/grammar/resume","/practice/grammar/question?lesson_id=11&session_id=synthetic-session"];
+  const count=["disabled","anonymous","stale-anonymous"].includes(mode)?0:mode==="courses-late"?1:["resume-late","cancelled"].includes(mode)?2:3;
+  assert.deepEqual(calls,all.slice(0,count));
+  assert.equal(h.events.filter(([k,v])=>k==="Question"&&v!=null).length,mode==="success"?1:0);
+  assert.deepEqual(h.events.filter(([k])=>k==="Navigate").map(([,v])=>v),mode==="anonymous"?["/login"]:[]);
+  repair++;
+}
+
+// Actual second load supersedes the first (not merely a mock generation bump).
+for(const subject of ["comprehension","grammar"]){
+  const d=deferred(),calls=[];
+  const p=await load(enabled,testOrigin,async(u,o)=>{
+    const path=new URL(u);calls.push(path.search);
+    const id=Number(path.searchParams.get(subject==="comprehension"?"passage_id":"lesson_id"));
+    const value=subject==="comprehension"?{passage_text:"Synthetic "+id,questions:[{id,question_text:"Synthetic",options:["a","b"]}]}:{question_id:id,lesson_id:id,question_text:"Synthetic",options:["a","b"]};
+    return {ok:true,json:()=>id===11?d.promise:Promise.resolve(value)};
+  });
+  seed(p);const h=subjectEnv(patched,p,subject);
+  const run=h.fn(subject==="comprehension"?"startPassage":"loadQuestion");
+  const old=run(...(subject==="comprehension"?[{passage_id:11,title:"A"}]:["11",null]));await tick();
+  await run(...(subject==="comprehension"?[{passage_id:12,title:"B"}]:["12",null]));
+  d.resolve(subject==="comprehension"?{passage_text:"Old",questions:[{id:11,question_text:"Old",options:["a"]}]}:{question_id:11,lesson_id:11,question_text:"Old",options:["a"]});await old;
+  const delivered=h.events.filter(([k,v])=>subject==="comprehension"?k==="Questions"&&Array.isArray(v)&&v.length:k==="Question"&&v);
+  assert.equal(delivered.length,1);assert.equal(subject==="comprehension"?delivered[0][1][0].id:delivered[0][1].lesson_id,12);
+  assert.equal(calls.length,2);repair++;
+}
+
+// The old UI must neither select another passage nor fall back after a stale
+// next-passage response/rejection.
+for(const mode of ["success","fallback","replacement","late-response","late-body","late-rejection","superseded","not-mastered"]){
+  const p=await load(patched);seed(p);const d=deferred(),calls=[],starts=[];
+  const h=subjectEnv(patched,p,"comprehension",async(u,o)=>{
+    calls.push(u);assert.equal(u,p.api.API_BASE+"/practice/comprehension/next-passage?current_passage_id=11");
+    if(["late-response","late-rejection"].includes(mode))return d.promise;
+    return {ok:mode!=="fallback",json:()=>["late-body","superseded"].includes(mode)?d.promise:Promise.resolve({passage_id:12})};
+  });
+  h.c.phase="finished";h.c.passages=[{passage_id:11,title:"A"},{passage_id:12,title:"B"}];
+  h.c.startPassage=async x=>starts.push(x.passage_id);
+  if(mode==="replacement")p.a.logout();
+  if(mode==="not-mastered")h.c.sessionSummary={mastered:false};
+  const active=h.fn("handleNextPassage")();await tick();
+  if(mode.startsWith("late"))p.a.storeToken("replacement");
+  if(mode==="superseded")h.c.passageRequest.current++;
+  if(mode==="late-rejection")d.reject(Error("obsolete"));
+  else d.resolve(mode==="late-response"?{ok:true,json:async()=>({passage_id:12})}:{passage_id:12});
+  await active;
+  assert.deepEqual(starts,["success","fallback"].includes(mode)?[12]:[]);
+  assert.equal(calls.length,["replacement","not-mastered"].includes(mode)?0:1);repair++;
+}
+
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");

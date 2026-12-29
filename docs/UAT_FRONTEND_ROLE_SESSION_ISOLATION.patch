@@ -2662,3 +2662,708 @@
                        window.open(purchase.url, "_blank", "noopener");
                      }
                    };
+--- a/src/pages/ComprehensionSprintSession.tsx
++++ b/src/pages/ComprehensionSprintSession.tsx
+@@ -1,4 +1,4 @@
+-import { useState, useEffect } from "react";
++import { useState, useEffect, useRef, useSyncExternalStore } from "react";
+ import { useNavigate, useSearchParams } from "react-router-dom";
+ import { Badge } from "@/components/ui/badge";
+ import { Card, CardContent } from "@/components/ui/card";
+@@ -17,7 +17,7 @@
+   ActionBar,
+ } from "@/components/practice/session";
+ import { EncouragementBanner } from "@/components/practice/EncouragementBanner";
+-import { getToken } from "@/lib/auth";
++import { getToken, bindUatSession, getSessionRevision, subscribeSessionRevision } from "@/lib/auth";
+ import { isAdmin } from "@/lib/access";
+ import { API_BASE, apiFetch } from "@/lib/api";
+ import {
+@@ -138,11 +138,25 @@
+ }
+ 
+ const ComprehensionSprintSession = () => {
+-  const navigate = useNavigate();
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
+   const [searchParams] = useSearchParams();
+-  const token = getToken();
+-  const isMobile = useIsMobile();
+   const initialPassageId = searchParams.get("passage_id");
++  return <ComprehensionSprintSessionContent key={revision + ":" + (initialPassageId ?? "")} revision={revision} initialPassageId={initialPassageId} />;
++};
++
++function ComprehensionSprintSessionContent({ revision, initialPassageId }: { revision: number; initialPassageId: string | null }) {
++  const navigate = useNavigate();
++  const [token] = useState(getToken);
++  const [session] = useState(() => bindUatSession(token, revision));
++  const mounted = useRef(true);
++  const isLiveCurrent = () => mounted.current && session.isCurrent();
++  const catalogRequest = useRef(0);
++  const summaryRequest = useRef(0);
++  const passageRequest = useRef(0);
++  const loadedQuestion = useRef<{ passageId: string; question: CompQuestion } | null>(null);
++  const submissionClaimed = useRef(false);
++  const submissionInFlight = useRef(false);
++  const isMobile = useIsMobile();
+ 
+   const [phase, setPhase] = useState<"select" | "reading" | "finished">("select");
+   const [passages, setPassages] = useState<Passage[]>([]);
+@@ -174,20 +188,33 @@
+   const [sessionSummary, setSessionSummary] = useState<PassageSummary | null>(null);
+ 
+   useEffect(() => {
++    mounted.current = true;
++    const cleanup = () => {
++      mounted.current = false;
++      catalogRequest.current++;
++      summaryRequest.current++;
++      passageRequest.current++;
++    };
+     if (!token) {
+-      navigate("/login");
+-      return;
++      if (!getToken() && getSessionRevision() === revision) navigate("/login");
++      return cleanup;
+     }
+     void fetchPassages();
+-  }, [navigate, token, initialPassageId]);
++    return cleanup;
++  }, [navigate, token, revision, initialPassageId]);
+ 
+   async function fetchPassages() {
++    if (!isLiveCurrent()) return;
++    const request = ++catalogRequest.current;
++    const current = () => isLiveCurrent() && catalogRequest.current === request;
+     setPassagesLoading(true);
+     setPassagesError("");
+     try {
+       const res = await apiFetch(`${API_BASE}/practice/comprehension/passages`);
++      if (!current()) return;
+       if (!res.ok) throw new Error("Failed to load passages");
+       const data = await res.json();
++      if (!current()) return;
+       const rawList: RawPassage[] = Array.isArray(data) ? data : data.passages ?? data.data ?? [];
+       const list: Passage[] = sortByComprehensionLevel(
+         rawList
+@@ -201,7 +228,9 @@
+       );
+ 
+       setPassages(list);
+-      const { unlockMap } = await fetchAllSummaries(list);
++      const result = await fetchAllSummaries(list, current);
++      if (!current() || !result) return;
++      const { unlockMap } = result;
+       const nextSelection = resolveInitialPassageId(list, unlockMap, initialPassageId);
+ 
+       setSelectedPassageId((current) => {
+@@ -215,25 +244,31 @@
+         return nextSelection || current;
+       });
+     } catch (err: any) {
+-      setPassagesError(err.message);
++      if (current()) setPassagesError(err.message);
+     } finally {
+-      setPassagesLoading(false);
++      if (current()) setPassagesLoading(false);
+     }
+   }
+ 
+-  async function fetchAllSummaries(passageList: Passage[]) {
++  async function fetchAllSummaries(passageList: Passage[], ownerCurrent = isLiveCurrent) {
++    if (!ownerCurrent() || !isLiveCurrent()) return null;
++    const request = ++summaryRequest.current;
++    const current = () => ownerCurrent() && isLiveCurrent() && summaryRequest.current === request;
+     const newSummaries: Record<string, PassageSummary> = {};
+     const masteredById: Record<string, boolean> = {};
+ 
+     await Promise.all(
+       passageList.map(async (p) => {
++        if (!current()) return;
+         const passageId = String(p.passage_id);
+         try {
+           const res = await apiFetch(
+             `${API_BASE}/practice/comprehension/passage-summary?passage_id=${encodeURIComponent(passageId)}`,
+           );
++          if (!current()) return;
+           if (res.ok) {
+             const data = await res.json();
++            if (!current()) return;
+             const mastered = data.mastered ?? (data.accuracy != null && data.accuracy >= MASTERY_THRESHOLD);
+             newSummaries[passageId] = {
+               correct: data.correct ?? 0,
+@@ -249,6 +284,7 @@
+       }),
+     );
+ 
++    if (!current()) return null;
+     const levelMastery = getComprehensionLevelMastery(
+       passageList.map((passage) => ({
+         id: String(passage.passage_id),
+@@ -295,7 +331,10 @@
+ 
+   function handleRailSelect(passageId: string) {
+     const state = getPassageState(passageId);
+-    if (state === "locked") return;
++    if (!isLiveCurrent() || submissionInFlight.current || state === "locked") return;
++    passageRequest.current++;
++    loadedQuestion.current = null;
++    setLoading(false);
+     setSelectedPassageId(passageId);
+     if (phase !== "select") {
+       setPhase("select");
+@@ -310,7 +349,11 @@
+   const selectedSummary = selectedPassageId ? summaries[selectedPassageId] : undefined;
+ 
+   async function startPassage(passage: Passage) {
+-    if (getPassageState(String(passage.passage_id)) === "locked") return;
++    if (!isLiveCurrent() || submissionInFlight.current || getPassageState(String(passage.passage_id)) === "locked") return;
++    const request = ++passageRequest.current;
++    const current = () => isLiveCurrent() && passageRequest.current === request;
++    loadedQuestion.current = null;
++    setPassageText("");
+ 
+     setLoading(true);
+     setError("");
+@@ -333,8 +376,10 @@
+       const res = await apiFetch(
+         `${API_BASE}/practice/comprehension/start?passage_id=${encodeURIComponent(String(passage.passage_id))}`,
+       );
++      if (!current()) return;
+       if (!res.ok) throw new Error("Failed to start passage");
+       const data = await res.json();
++      if (!current()) return;
+       const passageObj = data.passage || {};
+       const normalizedQuestions = Array.isArray(data.questions)
+         ? data.questions
+@@ -350,18 +395,27 @@
+         : 0;
+ 
+       setPassageText(data.passage_text || passageObj.text || passageObj.passage_text || passageObj.content || "");
++      const next = normalizedQuestions[startIdx];
++      loadedQuestion.current = next ? { passageId: String(passage.passage_id), question: next } : null;
++      submissionClaimed.current = false;
+       setQuestions(normalizedQuestions);
+       setCurrentIdx(startIdx);
+     } catch (err: any) {
+-      setError(err.message);
++      if (current()) setError(err.message);
+     } finally {
+-      setLoading(false);
++      if (current()) setLoading(false);
+     }
+   }
+ 
+   async function submitAnswer() {
+-    if (selectedOption === null || !questions[currentIdx]) return;
+     const q = questions[currentIdx];
++    if (!isLiveCurrent() || loading || submitted || submissionClaimed.current || submissionInFlight.current ||
++        selectedOption === null || !q || !loadedQuestion.current || loadedQuestion.current.question !== q ||
++        loadedQuestion.current.passageId !== String(currentPassageId)) return;
++    const request = passageRequest.current;
++    const current = () => isLiveCurrent() && passageRequest.current === request;
++    submissionClaimed.current = true;
++    submissionInFlight.current = true;
+     setLoading(true);
+     try {
+       const res = await apiFetch(`${API_BASE}/practice/comprehension/answer`, {
+@@ -372,8 +426,11 @@
+           selected_answer: selectedOption,
+         }),
+       });
++      if (!current()) return;
+       if (!res.ok) throw new Error("Failed to submit answer");
+       const data = await res.json();
++      if (!current()) return;
++      if (data?.correct == null) throw new Error("Unconfirmed grade");
+       const correct = !!data.correct;
+       setIsCorrect(correct);
+       setCorrectAnswer(data.correct_answer || "");
+@@ -383,14 +440,18 @@
+       setTotalAnswered((n) => n + 1);
+       if (correct) setScore((s) => s + 1);
+       setAnswers((prev) => [...prev, { topic: passageTitle, correct }]);
+-    } catch (err: any) {
+-      setError(err.message);
++    } catch {
++      if (current()) setError("Attempt not confirmed. Return to passages to continue; do not resubmit this attempt.");
+     } finally {
+-      setLoading(false);
++      submissionInFlight.current = false;
++      if (current()) setLoading(false);
+     }
+   }
+ 
+   async function nextQuestion() {
++    if (!isLiveCurrent() || loading || !submitted || submissionInFlight.current ||
++        !loadedQuestion.current || loadedQuestion.current.question !== questions[currentIdx] ||
++        loadedQuestion.current.passageId !== String(currentPassageId)) return;
+     if (currentIdx + 1 >= questions.length) {
+       void finishAndFetchSummary();
+       return;
+@@ -413,76 +474,87 @@
+       return;
+     }
+ 
++    const request = ++passageRequest.current;
++    const current = () => isLiveCurrent() && passageRequest.current === request;
++    loadedQuestion.current = null;
+     setLoading(true);
+     try {
+       const nextQuestionRes = await apiFetch(
+         `${API_BASE}/practice/comprehension/question?passage_id=${encodeURIComponent(String(currentPassageId))}&exclude_question_id=${encodeURIComponent(String(currentQuestion.id))}`,
+       );
+ 
++      if (!current()) return;
+       if (!nextQuestionRes.ok) {
+         throw new Error("Failed to load next question");
+       }
+ 
+       const nextQuestionData = await nextQuestionRes.json();
++      if (!current()) return;
+       const normalizedNextQuestion = normalizeCompQuestion(nextQuestionData);
+ 
+       if (!normalizedNextQuestion) {
+         throw new Error("Invalid next question payload");
+       }
+ 
+-      let nextIndex = currentIdx + 1;
+-      setQuestions((prev) => {
+-        const existingIndex = prev.findIndex(
+-          (question) => String(question.id) === String(normalizedNextQuestion.id),
+-        );
+-
+-        if (existingIndex >= 0) {
+-          nextIndex = existingIndex;
+-          return prev.map((question, index) =>
+-            index === existingIndex ? normalizedNextQuestion : question,
+-          );
+-        }
+-
+-        nextIndex = Math.min(currentIdx + 1, prev.length);
+-        const updatedQuestions = [...prev];
+-        updatedQuestions.splice(nextIndex, 0, normalizedNextQuestion);
+-        return updatedQuestions;
+-      });
++      const existingIndex = questions.findIndex(
++        (question) => String(question.id) === String(normalizedNextQuestion.id),
++      );
++      const nextIndex = existingIndex >= 0 ? existingIndex : Math.min(currentIdx + 1, questions.length);
++      const updatedQuestions = [...questions];
++      if (existingIndex >= 0) updatedQuestions[nextIndex] = normalizedNextQuestion;
++      else updatedQuestions.splice(nextIndex, 0, normalizedNextQuestion);
++      loadedQuestion.current = { passageId: String(currentPassageId), question: normalizedNextQuestion };
++      submissionClaimed.current = false;
++      setQuestions(updatedQuestions);
+       setCurrentIdx(nextIndex);
+       resetQuestionUi();
+     } catch (err: any) {
+-      setError(err.message || "Failed to load next question");
++      if (current()) {
++        loadedQuestion.current = { passageId: String(currentPassageId), question: currentQuestion };
++        setError(err.message || "Failed to load next question");
++      }
+     } finally {
+-      setLoading(false);
++      if (current()) setLoading(false);
+     }
+   }
+ 
+   async function finishAndFetchSummary() {
++    if (!isLiveCurrent() || loading || !submitted || submissionInFlight.current ||
++        !loadedQuestion.current || loadedQuestion.current.question !== questions[currentIdx] ||
++        loadedQuestion.current.passageId !== String(currentPassageId)) return;
++    const request = ++passageRequest.current;
++    const current = () => isLiveCurrent() && passageRequest.current === request;
++    loadedQuestion.current = null;
+     setPhase("finished");
++    setSessionSummary(null);
++    setError("");
+     try {
+       const res = await apiFetch(
+         `${API_BASE}/practice/comprehension/passage-summary?passage_id=${encodeURIComponent(String(currentPassageId))}`,
+       );
+-      if (res.ok) {
+-        const data = await res.json();
+-        setSessionSummary({
+-          correct: data.correct ?? score,
+-          attempted: data.attempted ?? totalAnswered,
+-          accuracy: data.accuracy ?? (totalAnswered > 0 ? Math.round((score / totalAnswered) * 100) : 0),
+-          mastered:
+-            data.mastered ??
+-            (data.accuracy != null
+-              ? data.accuracy >= MASTERY_THRESHOLD
+-              : totalAnswered > 0 && (score / totalAnswered) * 100 >= MASTERY_THRESHOLD),
+-        });
+-      }
++      if (!current()) return;
++      if (!res.ok) throw new Error("Unconfirmed summary");
++      const data = await res.json();
++      if (!current()) return;
++      // Only server attempt aggregates may confirm mastery. Local score is
++      // still displayed as this session's feedback, not durable progress.
++      if (!Number.isFinite(data?.correct) || !Number.isFinite(data?.attempted) ||
++          data.correct < 0 || data.attempted < 0 || data.correct > data.attempted) throw new Error("Unconfirmed summary");
++      const accuracy = Number.isFinite(data.accuracy) ? data.accuracy :
++        (data.attempted > 0 ? Math.round((data.correct / data.attempted) * 100) : 0);
++      if (accuracy < 0 || accuracy > 100) throw new Error("Unconfirmed summary");
++      setSessionSummary({
++        correct: data.correct,
++        attempted: data.attempted,
++        accuracy,
++        mastered: typeof data.mastered === "boolean" ? data.mastered : accuracy >= MASTERY_THRESHOLD,
++      });
+     } catch {
+-      const acc = totalAnswered > 0 ? Math.round((score / totalAnswered) * 100) : 0;
+-      setSessionSummary({ correct: score, attempted: totalAnswered, accuracy: acc, mastered: acc >= MASTERY_THRESHOLD });
++      if (current()) setError("Passage progress could not be confirmed.");
+     }
+ 
+-    if (passages.length > 0) {
+-      await fetchAllSummaries(passages);
++    if (current() && passages.length > 0) {
++      await fetchAllSummaries(passages, current);
+     }
+   }
+ 
+@@ -505,14 +577,19 @@
+   }
+ 
+   async function handleNextPassage() {
++    if (!isLiveCurrent() || submissionInFlight.current || phase !== "finished" || !sessionSummary?.mastered) return;
++    const request = ++passageRequest.current;
++    const current = () => isLiveCurrent() && passageRequest.current === request;
+     const currentId = String(currentPassageId);
+ 
+     try {
+       const res = await apiFetch(
+         `${API_BASE}/practice/comprehension/next-passage?current_passage_id=${encodeURIComponent(currentId)}`,
+       );
++      if (!current()) return;
+       if (res.ok) {
+         const data = await res.json();
++        if (!current()) return;
+         const nextId = data.passage_id ?? data.next_passage_id ?? data.id;
+         if (nextId) {
+           const nextPassage = passages.find((p) => String(p.passage_id) === String(nextId));
+@@ -527,6 +604,7 @@
+       // fallback
+     }
+ 
++    if (!current()) return;
+     const next = getNextUnlockedPassage(currentId);
+     if (next) {
+       setSelectedPassageId(String(next.passage_id));
+@@ -537,6 +615,10 @@
+   }
+ 
+   function backToSelect() {
++    if (!isLiveCurrent() || submissionInFlight.current) return;
++    passageRequest.current++;
++    loadedQuestion.current = null;
++    setLoading(false);
+     setPhase("select");
+     setPassageText("");
+     setQuestions([]);
+@@ -545,6 +627,8 @@
+     if (passages.length > 0) void fetchAllSummaries(passages);
+   }
+ 
++  if (!session.isCurrent()) return null;
++
+   const strengths: string[] = [];
+   const weaknesses: string[] = [];
+   if (phase === "finished") {
+@@ -771,7 +855,7 @@
+                       <ActionBar
+                         submitted={submitted}
+                         onSubmit={submitAnswer}
+-                        submitDisabled={!selectedOption || loading}
++                        submitDisabled={!selectedOption || loading || submissionClaimed.current}
+                         onNext={nextQuestion}
+                         onFinish={handleFinish}
+                         nextLabel={currentIdx + 1 >= questions.length ? "See results" : "Next question"}
+@@ -786,6 +870,7 @@
+ 
+           {phase === "finished" && (
+             <>
++              {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+               <ResultsSummaryCard
+                 score={score}
+                 total={totalAnswered}
+--- a/src/pages/GrammarSprintSession.tsx
++++ b/src/pages/GrammarSprintSession.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useRef, useState } from "react";
++import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+ import { Link, useNavigate, useSearchParams } from "react-router-dom";
+ import { AlertCircle, ArrowLeft, CheckCircle2, Loader2, Menu, X } from "lucide-react";
+ import { Button } from "@/components/ui/button";
+@@ -19,7 +19,7 @@
+ } from "@/components/practice/GrammarSprintCurriculumRail";
+ import { useIsMobile } from "@/hooks/use-mobile";
+ import { API_BASE, apiFetch } from "@/lib/api";
+-import { getToken } from "@/lib/auth";
++import { getToken, bindUatSession, getSessionRevision, subscribeSessionRevision } from "@/lib/auth";
+ import { getGrammarLessonMeta } from "@/lib/grammarLessons";
+ import { getGrammarTeachingContent } from "@/lib/grammarTeachingContent";
+ import { GrammarTeachingPanel } from "@/components/practice/GrammarTeachingPanel";
+@@ -158,15 +158,26 @@
+ }
+ 
+ const GrammarSprintSession = () => {
+-  const navigate = useNavigate();
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
+   const [searchParams] = useSearchParams();
+-  const token = getToken();
++  const requestedLessonId = searchParams.get("lesson_id");
++  return <GrammarSprintSessionContent key={revision + ":" + (requestedLessonId ?? "")} revision={revision} requestedLessonId={requestedLessonId} />;
++};
++
++function GrammarSprintSessionContent({ revision, requestedLessonId }: { revision: number; requestedLessonId: string | null }) {
++  const navigate = useNavigate();
++  const [token] = useState(getToken);
++  const [session] = useState(() => bindUatSession(token, revision));
++  const mounted = useRef(true);
++  const isLiveCurrent = () => mounted.current && session.isCurrent();
++  const lessonRequest = useRef(0);
++  const loadedQuestion = useRef<GrammarQuestion | null>(null);
++  const submissionClaimed = useRef(false);
++  const submissionInFlight = useRef(false);
+   const isMobile = useIsMobile();
+   const [sidebarOpen, setSidebarOpen] = useState(false);
+   const sessionIdRef = useRef<string>(typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `grammar-${Date.now()}`);
+ 
+-  const requestedLessonId = searchParams.get("lesson_id");
+-
+   const [loading, setLoading] = useState(true);
+   const [submitting, setSubmitting] = useState(false);
+   const [error, setError] = useState("");
+@@ -186,30 +197,39 @@
+   const [totalQuestions, setTotalQuestions] = useState(1);
+ 
+   useEffect(() => {
++    mounted.current = true;
++    let cancelled = false;
++    const cleanup = () => { cancelled = true; mounted.current = false; lessonRequest.current++; };
+     if (!token) {
+-      navigate("/login");
+-      return;
++      if (!getToken() && getSessionRevision() === revision) navigate("/login");
++      return cleanup;
+     }
+-
+-    let cancelled = false;
++    const request = ++lessonRequest.current;
++    const ownerCurrent = () => !cancelled && isLiveCurrent();
++    const current = () => ownerCurrent() && lessonRequest.current === request;
+ 
+     const bootstrap = async () => {
++      if (!current()) return;
+       setLoading(true);
+       setError("");
+       try {
+         const coursesRes = await apiFetch(`${API_BASE}/practice/grammar/courses`);
++        if (!current()) return;
+         if (!coursesRes.ok) {
+           throw new Error("Failed to load GrammarSprint lessons");
+         }
+ 
+         const coursesData = await coursesRes.json();
++        if (!current()) return;
+         const courseList = normalizeGrammarCourses(coursesData);
+ 
+-        if (cancelled) return;
+         setCourses(courseList);
+ 
++        if (!current()) return;
+         const resumeRes = await apiFetch(`${API_BASE}/practice/grammar/resume`);
++        if (!current()) return;
+         const resumeData = resumeRes.ok ? await resumeRes.json() : null;
++        if (!current()) return;
+         const resumeLessonId = resumeData?.lesson_id != null ? String(resumeData.lesson_id) : "";
+ 
+         const lessons = flattenLessons(courseList);
+@@ -230,13 +250,13 @@
+         setQuestionNumber(1);
+         setTotalQuestions(1);
+ 
+-        await loadQuestion(nextLessonId, selectedLesson, cancelled);
++        await loadQuestion(nextLessonId, selectedLesson, ownerCurrent);
+       } catch (err: any) {
+-        if (!cancelled) {
++        if (current()) {
+           setError(err?.message || "Failed to load GrammarSprint");
+         }
+       } finally {
+-        if (!cancelled) {
++        if (current()) {
+           setLoading(false);
+         }
+       }
+@@ -244,28 +264,34 @@
+ 
+     void bootstrap();
+ 
+-    return () => {
+-      cancelled = true;
+-    };
+-  }, [navigate, requestedLessonId, token]);
++    return cleanup;
++  }, [navigate, requestedLessonId, token, revision]);
+ 
+-  async function loadQuestion(lessonId: string, meta: GrammarLessonMeta | null, cancelled = false) {
++  async function loadQuestion(lessonId: string, meta: GrammarLessonMeta | null, ownerCurrent = isLiveCurrent) {
++    if (!ownerCurrent() || !isLiveCurrent() || submissionInFlight.current) return;
++    const request = ++lessonRequest.current;
++    const current = () => ownerCurrent() && isLiveCurrent() && lessonRequest.current === request;
++    loadedQuestion.current = null;
++    setQuestion(null);
+     setLoading(true);
+     setError("");
+     try {
+       const res = await apiFetch(
+         `${API_BASE}/practice/grammar/question?lesson_id=${encodeURIComponent(lessonId)}&session_id=${encodeURIComponent(sessionIdRef.current)}`,
+       );
++      if (!current()) return;
+       if (!res.ok) {
+         throw new Error("Failed to load grammar question");
+       }
+       const data = await res.json();
++      if (!current()) return;
+       const normalized = normalizeGrammarQuestion(data);
+-      if (!normalized) {
++      if (!normalized || String(normalized.lesson_id) !== lessonId) {
+         throw new Error("No grammar question available for this lesson");
+       }
+ 
+-      if (cancelled) return;
++      loadedQuestion.current = normalized;
++      submissionClaimed.current = false;
+       setQuestion(normalized);
+       setQueuedQuestion(null);
+       setSelectedOption(null);
+@@ -290,17 +316,18 @@
+         }));
+       }
+     } catch (err: any) {
+-      if (!cancelled) {
++      if (current()) {
+         setError(err?.message || "Failed to load grammar question");
+       }
+     } finally {
+-      if (!cancelled) {
++      if (current()) {
+         setLoading(false);
+       }
+     }
+   }
+ 
+   async function selectLesson(lessonId: string) {
++    if (!isLiveCurrent() || submissionInFlight.current) return;
+     const lessons = flattenLessons(courses);
+     const selectedLesson = lessons.find((lesson) => lesson.lessonId === lessonId) || null;
+     if (!selectedLesson) return;
+@@ -308,7 +335,7 @@
+     setLessonMeta(selectedLesson);
+     setQuestionNumber(1);
+     setTotalQuestions(Math.max(1, selectedLesson.questionCount ?? 1));
+-    await loadQuestion(lessonId, selectedLesson, false);
++    await loadQuestion(lessonId, selectedLesson);
+   }
+ 
+   function normalizeCorrectLetter(value: string | null | undefined) {
+@@ -317,7 +344,13 @@
+   }
+ 
+   async function submitAnswer() {
+-    if (!question || !selectedOption || submitting) return;
++    if (!isLiveCurrent() || loading || submitted || submissionClaimed.current || submissionInFlight.current ||
++        !question || !selectedOption || submitting || loadedQuestion.current !== question ||
++        String(question.lesson_id) !== currentLessonId) return;
++    const request = lessonRequest.current;
++    const current = () => isLiveCurrent() && lessonRequest.current === request;
++    submissionClaimed.current = true;
++    submissionInFlight.current = true;
+     setSubmitting(true);
+     setError("");
+ 
+@@ -332,13 +365,18 @@
+         }),
+       });
+ 
++      if (!current()) return;
+       if (!res.ok) {
+-        const data = await res.json().catch(() => null);
+-        throw new Error(data?.detail || "Failed to submit answer");
++        throw new Error("Failed to submit answer");
+       }
+ 
+       const data: GrammarSubmitResponse = await res.json();
++      if (!current()) return;
++      if (typeof data?.correct !== "boolean") throw new Error("Unconfirmed grade");
+       const nextQuestion = normalizeGrammarQuestion(data.next_question);
++      if (data.next_question && (!nextQuestion || String(nextQuestion.lesson_id) !== currentLessonId)) {
++        throw new Error("Unexpected next lesson");
++      }
+       const correctLetter = normalizeCorrectLetter(data.correct_option);
+ 
+       setSubmitted(true);
+@@ -347,16 +385,22 @@
+       setFeedbackExplanation(typeof data.explanation === "string" ? data.explanation : question.explanation || "");
+       setLessonProgress(data.lesson_progress ?? null);
+       setQueuedQuestion(nextQuestion);
+-    } catch (err: any) {
+-      setError(err?.message || "Failed to submit answer");
++    } catch {
++      if (current()) setError("Attempt not confirmed. Choose the lesson again to continue; do not resubmit this attempt.");
+     } finally {
+-      setSubmitting(false);
++      submissionInFlight.current = false;
++      if (current()) setSubmitting(false);
+     }
+   }
+ 
+   function advanceQuestion() {
++    if (!isLiveCurrent() || loading || !submitted || submissionInFlight.current ||
++        !question || loadedQuestion.current !== question || String(question.lesson_id) !== currentLessonId) return;
+     if (queuedQuestion) {
+       const nextQuestion = queuedQuestion;
++      if (String(nextQuestion.lesson_id) !== currentLessonId) return;
++      loadedQuestion.current = nextQuestion;
++      submissionClaimed.current = false;
+       setQuestion(nextQuestion);
+       setQueuedQuestion(null);
+       setSelectedOption(null);
+@@ -369,14 +413,21 @@
+       return;
+     }
+ 
+-    setCompleted(true);
++    if (lessonProgress?.completed === true) {
++      loadedQuestion.current = null;
++      setCompleted(true);
++    } else {
++      setError("Lesson completion could not be confirmed. Choose the lesson again to continue.");
++    }
+   }
+ 
++  if (!session.isCurrent()) return null;
++
+   const currentOptions = question?.options ?? [];
+   const correctText = correctOption && currentOptions.length >= 4
+     ? currentOptions[correctOption.charCodeAt(0) - 65]
+     : "";
+-  const showCompletion = completed || (!queuedQuestion && submitted && lessonProgress?.completed);
++  const showCompletion = completed || (!queuedQuestion && submitted && lessonProgress?.completed === true);
+   const progressPercent = lessonProgress?.progress_percent ?? lessonMeta?.progressPercent ?? 0;
+ 
+   if (loading && !question) {
+@@ -571,7 +622,7 @@
+             <ActionBar
+               submitted={submitted}
+               onSubmit={submitAnswer}
+-              submitDisabled={!selectedOption || submitting}
++              submitDisabled={!selectedOption || submitting || loading || submissionClaimed.current}
+               onNext={advanceQuestion}
+               onFinish={advanceQuestion}
+               hideFinish
