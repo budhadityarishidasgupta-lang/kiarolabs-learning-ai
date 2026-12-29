@@ -1,4 +1,4 @@
-// Offline executable regression for eight reviewed role-session source blobs plus the prior API boundary patch.
+// Offline executable regression for thirteen reviewed role-session source blobs plus the prior API boundary patch.
 // Run with Node 24: node --experimental-vm-modules tests/test_uat_frontend_role_session.mjs /path/to/original/frontend
 import assert from "node:assert/strict";
 import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
@@ -12,14 +12,19 @@ import vm from "node:vm";
 
 const pins = {
   "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "4a5f4ea8351957bd02760fe1b5f6432b1caf6feb"],
-  "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "56eef6bb18caac7cdacd3fe01e082939b2185e2b"],
+  "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "ee874305738a75e376ec3be0e7349134e3b350e6"],
   "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "0eb6e8f8d1f962659af68da514b942598fb4260b"],
   "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "38f562b2427d9bde749eb7d4a18b6a993ee480b0"],
   "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "6530dceadaa197cdf59c426e96645f54f75342bd"],
   "src/pages/AdminComprehensionUpload.tsx": ["f10ea91e28d27c1711f8fe9f941a71c4860d9b39", "87fc7a200732ae055001ddc20b64a4d97891f9aa"],
   "src/pages/AdminGrammarUpload.tsx": ["ba804dfeaddddc8853ac9805c498ed0972e3e5b6", "087ec123ca531dda46626e986d50e4dd156db483"],
   "src/pages/AdminMathsUpload.tsx": ["9107302408df483f706951d6c6f0440e60a50499", "76e88457acde83124164bf65a9a948d98b7c7e4d"],
-  "src/pages/AdminNVRUpload.tsx": ["99a0fc181f3ff56a100e0e25fa0a484944111554", "81d5e928b509750e2192e2abdd50a5ef20ce94dd"]
+  "src/pages/AdminNVRUpload.tsx": ["99a0fc181f3ff56a100e0e25fa0a484944111554", "81d5e928b509750e2192e2abdd50a5ef20ce94dd"],
+  "src/pages/SpellingSprintSession.tsx": ["fdc068885cef2c27f1dd924b5e4c8b0a1268bfd9", "f192b8fee8a76dea019e576d43e50faf522f5d31"],
+  "src/pages/WordSprintSession.tsx": ["cab9ddd6233b4ffeb38eef429252c257ff44300f", "8f0914550c1b17f8f87fc65192335e32931350f3"],
+  "src/components/practice/MicroChallengeFlow.tsx": ["ece89d054c64f91a18376b23d4356bfddd0dd1d4", "3d13f3aadbef1cc4cc7422bb032b641d0db0f91b"],
+  "src/components/practice/WordSprintMicroChallenge.tsx": ["ade7d290f09f571b3717ca8261903638878eb6df", "c534473b5c47f11b9d0df05edf4efc50146f3a39"],
+  "src/components/practice/WordSprintCurriculumRail.tsx": ["e6407e5d0ec10c3dabb9e875172323196d8beec3", "d9d2131ac43681b7dce43ff70c36228e1d6879ef"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -506,6 +511,164 @@ for(const path of managerPaths){
     await vm.runInNewContext(extractHandler(source,handlerName),env.context)(env.guard);await tick();
     if(handlerName==="loadLessons")assert.equal(env.lessonStates.length,1);
     else assert.deepEqual(env.downloads,["url","click"]);
+    repair++;
+  }
+}
+const learnerPaths=["src/pages/SpellingSprintSession.tsx","src/pages/WordSprintSession.tsx","src/components/practice/MicroChallengeFlow.tsx","src/components/practice/WordSprintMicroChallenge.tsx","src/components/practice/WordSprintCurriculumRail.tsx"];
+function extractLearner(source,name){
+  const marker=new RegExp("^([ ]*)async function "+name+"\\(","m").exec(source);
+  assert.ok(marker,name);
+  const start=marker.index+marker[1].length,end=source.indexOf("\n"+marker[1]+"}\n",start);
+  assert.ok(end>start,name);
+  return stripTypeScriptTypes("("+source.slice(start,end+marker[1].length+2)+")");
+}
+function learnerContext(p,request,session,old=false){
+  const events=[];
+  const record=key=>value=>events.push([key,typeof value==="function"?"state-update":value]);
+  const roleGuard=p.a.bindUatSession?.(session.token,session.revision);
+  const c={API_BASE:p.api.API_BASE,apiFetch:request,fetch:request,session:roleGuard,
+    getToken:p.a.getToken,headers:{...(old?{Authorization:"Bearer "+session.token}:{}),"Content-Type":"application/json",Accept:"application/json"},
+    question:{word_id:7,word:"synthetic",lesson_id:11,question_id:"synthetic-question",session_id:"synthetic-session",selection_mode:"single"},currentQuestion:{word_id:7,word:"synthetic"},answer:"synthetic",selectedOptions:["synthetic"],selectedOption:"synthetic",
+    loading:false,submitting:false,wordId:"7",activeLessonId:"11",lessonName:"Synthetic Lesson",activeLessonName:"Synthetic Lesson",answers:[{word_id:7,answer:"synthetic",correct:true}],questionStartedAtRef:{current:0},startTimeRef:{current:0},completionRequested:{current:false},initialLessonId:"11",cancelled:false,
+    cleanText:x=>String(x??""),sanitizeCurriculumLabel:x=>x,normalizeSessionPayload:x=>({question:x,access:"full",previewLocked:false}),handleSelectLesson:(...x)=>events.push(["SelectLesson",x]),sanitizeExampleSentence:x=>String(x??""),console:{error:()=>{}},
+  };
+  for(const key of ["Feedback","Answers","TotalAnswered","Score","Result","Error","Loading","Submitting","PreviewLocked","AccessMode","IsCorrect","IsPartiallyCorrect","IsFullyCorrect","CorrectAnswer","CorrectAnswers","FeedbackHint","FeedbackExplanation","Submitted","Question","QuestionNumber","LessonQuestionCount","Answer","ShowHint","HintReady","Questions","CurrentIndex","SelectedOption","SelectedOptions","Finished","ActiveLessonId","LessonName","CourseName","CompletionUnavailable","Completing"])c["set"+key]=record(key);
+  return {c,events};
+}
+
+// Learner session guard denies logged-out, re-issued and cross-tab ABA sessions.
+{
+  const p=await load(patched);const anonymous=p.a.bindUatSession(null,p.a.getSessionRevision());
+  assert.equal(anonymous.isCurrent(),false);assert.throws(anonymous.assertCurrent,/session changed/);
+  seed(p);const guard=p.a.bindUatSession(p.a.getToken(),p.a.getSessionRevision());
+  assert.equal(guard.isCurrent(),true);
+  p.dispatchStorage("access_token","replacement-synthetic-token");
+  p.dispatchStorage("access_token","old-synthetic-token");
+  assert.equal(guard.isCurrent(),false);assert.throws(guard.assertCurrent,/session changed/);
+  repair++;
+}
+
+for(const path of learnerPaths){
+  const name=path.split("/").at(-1).replace(".tsx",""),source=patched[path];
+  assert.ok(!/\bfetch\(/.test(source),"no raw fetch in reviewed source");
+  assert.ok(!source.includes("Authorization:"),"no caller-built bearer");
+  assert.ok(source.includes("const [session] = useState(() => bindUatSession(getToken(), getSessionRevision()))"));
+  assert.ok(source.includes("useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision)"));
+  const qualifier=path.includes("MicroChallenge")?' + ":" + props.wordId':name==="WordSprintCurriculumRail"?' + ":" + props.module':"";
+  assert.ok(source.includes("<"+name+"Content key={revision"+qualifier+"}"));
+  repair++;
+}
+
+// Exact original write handlers sent old work with replacement credentials and
+// bypassed the already-disconnected shared API module (mock fetch only).
+for(const [path,name] of [[learnerPaths[0],"handleSubmit"],[learnerPaths[2],"submitMicroChallengeResult"],[learnerPaths[3],"finishChallenge"]]){
+  const p=await load(patched);seed(p);const session={token:p.a.getToken(),revision:p.a.getSessionRevision()},calls=[];
+  const env=learnerContext(p,async(target,opts)=>{
+    calls.push({target,token:opts.headers.Authorization,method:opts.method});return {ok:true,json:async()=>({correct:true})};
+  },session,true);
+  p.a.storeToken("replacement-synthetic-token");
+  await vm.runInNewContext(extractLearner(original[path],name),env.c)();
+  assert.equal(calls.length,1);assert.equal(calls[0].token,"Bearer replacement-synthetic-token");
+  assert.ok(calls[0].target.startsWith("https://uat-api-not-configured.invalid/"));baseline++;
+}
+
+const entries=[
+  [learnerPaths[0],"bootstrapLesson","read"],
+  [learnerPaths[0],"handleSelectLesson","read"],
+  [learnerPaths[0],"loadNextQuestion","read"],
+  [learnerPaths[0],"handleSubmit","grade"],
+  [learnerPaths[1],"startSession","read"],
+  [learnerPaths[1],"nextQuestion","read"],
+  [learnerPaths[1],"submitAnswer","grade"],
+  [learnerPaths[2],"loadMicroChallenge","read"],
+  [learnerPaths[2],"handleSubmit","grade"],
+  [learnerPaths[2],"submitMicroChallengeResult","complete"],
+  [learnerPaths[3],"loadChallenge","read"],
+  [learnerPaths[3],"handleSubmit","grade"],
+  [learnerPaths[3],"finishChallenge","complete"],
+];
+const deliveredKeys=new Set(["Feedback","Answers","TotalAnswered","Score","Result","Question","Questions","SelectLesson"]);
+const delivered=events=>events.filter(([key,value])=>deliveredKeys.has(key)&&value!==null&&!(Array.isArray(value)&&value.length===0)&&value!==0);
+const parameters=name=>name==="handleSelectLesson"?["11","Synthetic Lesson","Synthetic Course"]:name==="startSession"?["11"]:[];
+for(const [path,name,kind] of entries){
+  const expr=extractLearner(patched[path],name);
+  // A queued old closure must never reach actual request after replacement.
+  {
+    const p=await load(patched);seed(p);const session={token:p.a.getToken(),revision:p.a.getSessionRevision()};
+    const env=learnerContext(p,()=>assert.fail("old learner request"),session);
+    p.a.storeToken("replacement-synthetic-token");
+    await vm.runInNewContext(expr,env.c)(...parameters(name));
+    assert.deepEqual(delivered(env.events),[]);repair++;
+  }
+  // Existing shared API remains fail-closed when origin is not approved.
+  {
+    const p=await load(patched);seed(p);const session={token:p.a.getToken(),revision:p.a.getSessionRevision()};
+    const env=learnerContext(p,p.api.apiFetch,session);
+    env.c.fetch=()=>assert.fail("raw fetch must not bypass intake");
+    await vm.runInNewContext(expr,env.c)(...parameters(name));
+    assert.deepEqual(delivered(env.events),[]);repair++;
+  }
+  // Delayed body or completion response after a delivered cross-tab ABA
+  // cannot update old grades/questions/results or auto-select another lesson.
+  {
+    const p=await load(patched);seed(p);const session={token:p.a.getToken(),revision:p.a.getSessionRevision()},d=deferred(),calls=[];
+    const env=learnerContext(p,async(target,opts)=>{
+      calls.push({target,method:opts?.method});
+      assert.ok(!opts?.headers?.Authorization);
+      return kind==="complete"?d.promise:{ok:true,json:()=>d.promise};
+    },session);
+    const active=vm.runInNewContext(expr,env.c)(...parameters(name));
+    await tick();assert.equal(calls.length,1);
+    // Reset recorded local pre-request loading/reset state.
+    env.events.length=0;
+    p.dispatchStorage("access_token","replacement-synthetic-token");
+    p.dispatchStorage("access_token","old-synthetic-token");
+    d.resolve(kind==="complete"?{ok:true}:{correct:true,fully_correct:true,word_id:7,lesson_item_count:3});
+    await active;assert.deepEqual(delivered(env.events),[]);repair++;
+  }
+  if(kind==="grade"||kind==="complete"){
+    // HTTP errors cannot become accepted grades/completion receipts.
+    const p=await load(patched);seed(p);const session={token:p.a.getToken(),revision:p.a.getSessionRevision()},calls=[];
+    const env=learnerContext(p,async(target,opts)=>{calls.push({target,method:opts?.method});return {ok:false,status:503,json:async()=>({correct:true})};},session);
+    const run=vm.runInNewContext(expr,env.c);
+    await run(...parameters(name));assert.equal(calls.length,1);assert.deepEqual(delivered(env.events),[]);
+    if(kind==="complete"){
+      assert.ok(env.events.some(([key,val])=>key==="CompletionUnavailable"&&val===true));
+      await run(...parameters(name));assert.equal(calls.length,1,"no ambiguous completion retry");
+    }repair++;
+  }
+  if(kind==="grade"||kind==="complete"){
+    // Successful mocked same-session requests preserve the original endpoint/payload path.
+    const p=await load(patched);seed(p);const session={token:p.a.getToken(),revision:p.a.getSessionRevision()},calls=[];
+    const env=learnerContext(p,async(target,opts)=>{calls.push({target,method:opts?.method,body:JSON.parse(opts.body)});return {ok:true,status:200,json:async()=>({correct:true,fully_correct:true,correct_word:"synthetic",correct_answer:"synthetic"})};},session);
+    const run=vm.runInNewContext(expr,env.c);await run(...parameters(name));
+    assert.equal(calls.length,1);assert.equal(calls[0].method,"POST");
+    assert.ok(delivered(env.events).some(([key])=>key===(kind==="complete"?"Result":path===learnerPaths[1]?"Answers":"Feedback")));
+    if(kind==="complete"){await run(...parameters(name));assert.equal(calls.length,1,"one completion request per loaded challenge");}
+    repair++;
+  }
+}
+
+// Rail auto-selection is subject-specific and cannot run from a stale result.
+for(const module of ["words","spelling"]){
+  const source=patched[learnerPaths[4]],begin=source.indexOf("  useEffect(() => {\n    if (!session.isCurrent())"),end=source.indexOf("  }, [token, module]);",begin)+"  }, [token, module]);".length;
+  assert.ok(begin>=0&&end>begin);
+  for(const mode of ["unchanged","replacement","disabled","cancelled"]){
+    const p=await load(patched);seed(p);const token=p.a.getToken(),session=p.a.bindUatSession(token,p.a.getSessionRevision()),d=deferred(),calls=[],selections=[];
+    const apiFetch=mode==="disabled"?p.api.apiFetch:async(target,options)=>{calls.push(target);assert.ok(!options.headers.Authorization);return {ok:true,json:()=>d.promise};};
+    const noop=()=>{};let cleanup;
+    vm.runInNewContext(stripTypeScriptTypes(source.slice(begin,end)),{session,module,token,API_BASE:p.api.API_BASE,apiFetch,
+      setLoading:noop,setError:noop,setInitialised:noop,setCourses:noop,setExpandedCourses:noop,
+      activeLessonId:null,onSelectLesson:(...args)=>selections.push(args),formatCurriculumLabel:x=>x,sanitizeLabels:false,
+      useEffect:fn=>{cleanup=fn();}});
+    await tick();
+    if(mode==="replacement")p.a.storeToken("replacement-synthetic-token");
+    if(mode==="cancelled"){assert.equal(typeof cleanup,"function");cleanup();}
+    d.resolve([{course_id:1,course_name:"Synthetic Course",lessons:[{lesson_id:11,lesson_name:"Synthetic Lesson",lesson_order:1}]}]);await tick();
+    if(mode==="disabled")assert.deepEqual(calls,[]);
+    else assert.deepEqual(calls,[p.api.API_BASE+(module==="words"?"/practice/courses":"/practice/spelling/courses")]);
+    if(mode==="unchanged")assert.deepEqual(selections,[["11","Synthetic Lesson","Synthetic Course"]]);
+    else assert.deepEqual(selections,[]);
     repair++;
   }
 }

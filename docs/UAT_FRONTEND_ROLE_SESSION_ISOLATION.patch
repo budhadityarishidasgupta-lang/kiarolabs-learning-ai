@@ -1,6 +1,6 @@
 --- a/src/lib/auth.ts
 +++ b/src/lib/auth.ts
-@@ -1,24 +1,59 @@
+@@ -1,24 +1,68 @@
  const PRIMARY_TOKEN_KEY = "access_token";
  const LEGACY_TOKEN_KEYS = ["kiarolabs_token", "token"] as const;
  
@@ -54,6 +54,15 @@
 +      null
 +    );
 +  } catch { return null; }
++}
++
++// Bind learner data and async actions to one exact token/revision lifetime.
++export function bindUatSession(token: string | null, revision: number) {
++  const isCurrent = () => !!token && getToken() === token && getSessionRevision() === revision;
++  const assertCurrent = () => {
++    if (!isCurrent()) throw new Error("UAT session changed");
++  };
++  return { isCurrent, assertCurrent };
  }
  
  export function logout() {
@@ -1091,3 +1100,790 @@
 +};
 +
  export default AdminNVRUpload;
+--- a/src/pages/SpellingSprintSession.tsx
++++ b/src/pages/SpellingSprintSession.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useMemo, useRef, useState } from "react";
++import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+ import { useSearchParams } from "react-router-dom";
+ import { Button } from "@/components/ui/button";
+ import { Progress } from "@/components/ui/progress";
+@@ -19,8 +19,8 @@
+ import { MicroChallengeFlow } from "@/components/practice/MicroChallengeFlow";
+ import { ResultsSummaryCard } from "@/components/practice/ResultsSummaryCard";
+ 
+-import { getToken } from "@/lib/auth";
+-import { API_BASE } from "@/lib/api";
++import { bindUatSession, getSessionRevision, getToken, subscribeSessionRevision } from "@/lib/auth";
++import { API_BASE, apiFetch } from "@/lib/api";
+ import { useIsMobile } from "@/hooks/use-mobile";
+ import { getQuestions } from "@/lib/mockData";
+ import { QuestionCard } from "@/components/practice/QuestionCard";
+@@ -193,7 +193,8 @@
+   );
+ }
+ 
+-export default function SpellingSprintSession() {
++function SpellingSprintSessionContent() {
++  const [session] = useState(() => bindUatSession(getToken(), getSessionRevision()));
+   const [searchParams] = useSearchParams();
+   const isMobile = useIsMobile();
+   const inputRef = useRef<HTMLInputElement | null>(null);
+@@ -253,19 +254,20 @@
+ 
+     async function bootstrapLesson() {
+       try {
+-        const token = getToken();
+-        if (!token) return;
++        if (!session.isCurrent()) return;
+ 
+-        const res = await fetch(`${API_BASE}/practice/spelling/courses`, {
++        session.assertCurrent();
++        const res = await apiFetch(`${API_BASE}/practice/spelling/courses`, {
+           headers: {
+-            Authorization: `Bearer ${token}`,
+             Accept: "application/json",
+           },
+         });
++        session.assertCurrent();
+ 
+         if (!res.ok) return;
+ 
+         const data = await res.json();
++        session.assertCurrent();
+         const courses = Array.isArray(data) ? data : data?.courses;
+         if (!Array.isArray(courses) || !courses.length) return;
+ 
+@@ -295,6 +297,7 @@
+           await handleSelectLesson(nextLesson.lessonId, nextLesson.lessonName, nextLesson.courseName);
+         }
+       } catch (err) {
++        if (!session.isCurrent()) return;
+         console.error("Failed to bootstrap spelling lesson", err);
+       }
+     }
+@@ -332,6 +335,7 @@
+     nextLessonName: string,
+     nextCourseName: string,
+   ) {
++    if (!session.isCurrent()) return;
+     setActiveLessonId(lessonId);
+     setLessonName(nextLessonName);
+     setCourseName(nextCourseName);
+@@ -345,21 +349,21 @@
+     setAnswers([]);
+ 
+     try {
+-      const token = getToken();
+-
+-      const res = await fetch(
++      session.assertCurrent();
++      const res = await apiFetch(
+         `${API_BASE}/practice/spelling/question?lesson_id=${lessonId}&t=${Date.now()}`,
+         {
+           headers: {
+-            Authorization: `Bearer ${token}`,
+             Accept: "application/json",
+           },
+         },
+       );
++      session.assertCurrent();
+ 
+       if (!res.ok) throw new Error("Failed to fetch question");
+ 
+       const data = await res.json();
++      session.assertCurrent();
+       setQuestion(data);
+       setQuestionNumber(
+         typeof data?.next_question_number === "number" && data.next_question_number > 0
+@@ -378,6 +382,7 @@
+       setHintReady(false);
+       questionStartedAtRef.current = Date.now();
+     } catch (err) {
++      if (!session.isCurrent()) return;
+       console.error("Failed to load spelling question", err);
+     } finally {
+       setLoading(false);
+@@ -385,17 +390,16 @@
+   }
+ 
+   async function handleSubmit() {
++    if (!session.isCurrent()) return;
+     if (!answer || !question || loading) return;
+ 
+     try {
+       setLoading(true);
+ 
+-      const token = getToken();
+-
+-      const res = await fetch(`${API_BASE}/practice/spelling/submit`, {
++      session.assertCurrent();
++      const res = await apiFetch(`${API_BASE}/practice/spelling/submit`, {
+         method: "POST",
+         headers: {
+-          Authorization: `Bearer ${token}`,
+           "Content-Type": "application/json",
+         },
+         body: JSON.stringify({
+@@ -407,8 +411,11 @@
+           response_ms: questionStartedAtRef.current ? Math.max(Date.now() - questionStartedAtRef.current, 0) : 0,
+         }),
+       });
++      session.assertCurrent();
+ 
++      if (!res.ok) throw new Error("Failed to submit spelling answer");
+       const result = await res.json();
++      session.assertCurrent();
+       const correct = !!result.correct;
+ 
+       setFeedback({
+@@ -422,6 +429,7 @@
+       if (correct) setScore((s) => s + 1);
+       setAnswers((prev) => [...prev, { topic: lessonName, correct }]);
+     } catch (err) {
++      if (!session.isCurrent()) return;
+       console.error("Submit failed", err);
+     } finally {
+       setLoading(false);
+@@ -429,24 +437,26 @@
+   }
+ 
+   async function loadNextQuestion() {
++    if (!session.isCurrent()) return;
+     if (!activeLessonId) return;
+ 
+     try {
+       setLoading(true);
+ 
+-      const token = getToken();
+-
+-      const res = await fetch(
++      session.assertCurrent();
++      const res = await apiFetch(
+         `${API_BASE}/practice/spelling/question?lesson_id=${activeLessonId}&t=${Date.now()}`,
+         {
+           headers: {
+-            Authorization: `Bearer ${token}`,
+             Accept: "application/json",
+           },
+         },
+       );
++      session.assertCurrent();
+ 
++      if (!res.ok) throw new Error("Failed to load next question");
+       const data = await res.json();
++      session.assertCurrent();
+ 
+       setQuestion(data);
+       setQuestionNumber(
+@@ -467,6 +477,7 @@
+       setHintReady(false);
+       questionStartedAtRef.current = Date.now();
+     } catch (err) {
++      if (!session.isCurrent()) return;
+       console.error("Failed to load next question", err);
+     } finally {
+       setLoading(false);
+@@ -811,3 +822,8 @@
+     </div>
+   );
+ }
++
++export default function SpellingSprintSession() {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <SpellingSprintSessionContent key={revision} />;
++}
+--- a/src/pages/WordSprintSession.tsx
++++ b/src/pages/WordSprintSession.tsx
+@@ -1,4 +1,4 @@
+-import { useState, useEffect, useRef } from "react";
++import { useState, useEffect, useRef, useSyncExternalStore } from "react";
+ import { useNavigate, useSearchParams } from "react-router-dom";
+ import { WordSprintMicroChallenge } from "@/components/practice/WordSprintMicroChallenge";
+ import { Menu, X } from "lucide-react";
+@@ -15,8 +15,8 @@
+ } from "@/components/practice/session";
+ import { EncouragementBanner } from "@/components/practice/EncouragementBanner";
+ import { HintPopover } from "@/components/practice/HintPopover";
+-import { getToken } from "@/lib/auth";
+-import { API_BASE } from "@/lib/api";
++import { bindUatSession, getSessionRevision, getToken, subscribeSessionRevision } from "@/lib/auth";
++import { API_BASE, apiFetch } from "@/lib/api";
+ import { useIsMobile } from "@/hooks/use-mobile";
+ import { PRACTICE_MODULE_PURCHASES } from "@/lib/practiceModulePurchases";
+ import { handleGumroadBuy } from "@/lib/gumroadRedirect";
+@@ -120,7 +120,8 @@
+   };
+ }
+ 
+-const WordSprintSession = () => {
++const WordSprintSessionContent = () => {
++  const [session] = useState(() => bindUatSession(getToken(), getSessionRevision()));
+   const navigate = useNavigate();
+   const [searchParams] = useSearchParams();
+   const token = getToken();
+@@ -167,12 +168,12 @@
+   const [previewLocked, setPreviewLocked] = useState(false);
+ 
+   const headers = {
+-    Authorization: `Bearer ${token}`,
+     "Content-Type": "application/json",
+     Accept: "application/json",
+   };
+ 
+   async function startSession(lessonId?: string) {
++    if (!session.isCurrent()) return;
+     setLoading(true);
+     setError("");
+     setSelectedOptions([]);
+@@ -194,10 +195,13 @@
+       const url = lessonId
+         ? `${API_BASE}/practice/session/start?lesson_id=${encodeURIComponent(lessonId)}`
+         : `${API_BASE}/practice/session/start`;
+-      const res = await fetch(url, { method: "GET", headers });
++      session.assertCurrent();
++      const res = await apiFetch(url, { method: "GET", headers });
++      session.assertCurrent();
+       if (!res.ok) throw new Error("Failed to start session");
+ 
+       const data = await res.json();
++      session.assertCurrent();
+       const normalizedSession = normalizeSessionPayload(data);
+       const normalizedQuestion = normalizedSession.question;
+       if (!normalizedQuestion) throw new Error("No question available for this lesson yet");
+@@ -208,6 +212,7 @@
+       setLessonQuestionCount(normalizedQuestion.lesson_item_count ?? 0);
+       startTimeRef.current = Date.now();
+     } catch (err: any) {
++      if (!session.isCurrent()) return;
+       setQuestion(null);
+       setError(err.message);
+     } finally {
+@@ -216,11 +221,13 @@
+   }
+ 
+   async function submitAnswer() {
++    if (!session.isCurrent()) return;
+     if (selectedOptions.length === 0 || !question) return;
+     const responseMs = Date.now() - startTimeRef.current;
+     const isMultiAnswer = question.selection_mode === "multiple" && (question.required_answers_count ?? 1) > 1;
+     try {
+-      const res = await fetch(`${API_BASE}/practice/synonym/answer`, {
++      session.assertCurrent();
++      const res = await apiFetch(`${API_BASE}/practice/synonym/answer`, {
+         method: "POST",
+         headers,
+         body: JSON.stringify({
+@@ -230,6 +237,7 @@
+           lesson_id: activeLessonId ? Number(activeLessonId) : null,
+         }),
+       });
++      session.assertCurrent();
+       if (res.status === 403) {
+         setPreviewLocked(true);
+         setAccessMode("locked");
+@@ -237,6 +245,7 @@
+       }
+       if (!res.ok) throw new Error("Failed to submit answer");
+       const data = await res.json();
++      session.assertCurrent();
+       const correct = !!data.correct;
+       const partialCorrect = !!data.partial_correct;
+       const fullyCorrect = !!data.fully_correct;
+@@ -258,11 +267,13 @@
+       if (fullyCorrect || correct) setScore((s) => s + (fullyCorrect ? 1 : 0.5));
+       setAnswers((prev) => [...prev, { topic: activeLessonName, correct: fullyCorrect || correct }]);
+     } catch (err: any) {
++      if (!session.isCurrent()) return;
+       setError(err.message);
+     }
+   }
+ 
+   async function nextQuestion() {
++    if (!session.isCurrent()) return;
+     setLoading(true);
+     setSelectedOptions([]);
+     setSubmitted(false);
+@@ -278,13 +289,16 @@
+       const url = activeLessonId
+         ? `${API_BASE}/practice/session/next?lesson_id=${encodeURIComponent(activeLessonId)}`
+         : `${API_BASE}/practice/session/next`;
+-      const res = await fetch(url, {
++      session.assertCurrent();
++      const res = await apiFetch(url, {
+         method: "GET",
+         headers,
+       });
++      session.assertCurrent();
+       if (!res.ok) throw new Error("Failed to load next question");
+ 
+       const data = await res.json();
++      session.assertCurrent();
+       const normalizedSession = normalizeSessionPayload(data);
+       const normalizedQuestion = normalizedSession.question;
+       if (!normalizedQuestion) throw new Error("No next question available");
+@@ -296,6 +310,7 @@
+       setQuestionNumber((n) => n + 1);
+       startTimeRef.current = Date.now();
+     } catch (err: any) {
++      if (!session.isCurrent()) return;
+       setQuestion(null);
+       setError(err.message);
+     } finally {
+@@ -313,6 +328,7 @@
+   }
+ 
+   function handleSelectLesson(lessonId: string, lessonName: string, courseName: string) {
++    if (!session.isCurrent()) return;
+     setActiveLessonId(lessonId);
+     setActiveLessonName(lessonName);
+     setActiveCourseName(courseName);
+@@ -597,4 +613,9 @@
+   );
+ };
+ 
++const WordSprintSession = () => {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <WordSprintSessionContent key={revision} />;
++};
++
+ export default WordSprintSession;
+--- a/src/components/practice/MicroChallengeFlow.tsx
++++ b/src/components/practice/MicroChallengeFlow.tsx
+@@ -1,4 +1,4 @@
+-import { useState, useEffect } from "react";
++import { useState, useEffect, useRef, useSyncExternalStore } from "react";
+ import { useNavigate } from "react-router-dom";
+ import { Card, CardContent } from "@/components/ui/card";
+ import { Button } from "@/components/ui/button";
+@@ -6,8 +6,8 @@
+ import { Progress } from "@/components/ui/progress";
+ import { CheckCircle, XCircle, Flame } from "lucide-react";
+ import { cn } from "@/lib/utils";
+-import { getToken } from "@/lib/auth";
+-import { API_BASE } from "@/lib/api";
++import { bindUatSession, getSessionRevision, getToken, subscribeSessionRevision } from "@/lib/auth";
++import { API_BASE, apiFetch } from "@/lib/api";
+ import { MicroChallengeResult } from "./MicroChallengeResult";
+ 
+ interface MicroQuestion {
+@@ -28,7 +28,8 @@
+   wordId: string;
+ }
+ 
+-export function MicroChallengeFlow({ wordId }: Props) {
++function MicroChallengeFlowContent({ wordId }: Props) {
++  const [session] = useState(() => bindUatSession(getToken(), getSessionRevision()));
+   const navigate = useNavigate();
+   const [questions, setQuestions] = useState<MicroQuestion[]>([]);
+   const [currentIndex, setCurrentIndex] = useState(0);
+@@ -38,27 +39,37 @@
+   const [feedback, setFeedback] = useState<{ correct: boolean; correctWord: string } | null>(null);
+   const [answers, setAnswers] = useState<{ word_id: number; answer: string; correct: boolean }[]>([]);
+   const [result, setResult] = useState<MicroResult | null>(null);
++  const completionRequested = useRef(false);
++  const [completionUnavailable, setCompletionUnavailable] = useState(false);
++  const [completing, setCompleting] = useState(false);
+ 
+   useEffect(() => {
+     loadMicroChallenge();
+   }, [wordId]);
+ 
+   async function loadMicroChallenge() {
++    if (!session.isCurrent()) { setLoading(false); return; }
+     try {
+       setLoading(true);
+-      const token = getToken();
+-      const res = await fetch(
++      session.assertCurrent();
++      const res = await apiFetch(
+         `${API_BASE}/practice/spelling/micro-challenge?word_id=${wordId}`,
+-        { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } }
++        { headers: { Accept: "application/json" } }
+       );
++      session.assertCurrent();
+       if (!res.ok) throw new Error("Failed to load micro-challenge");
+       const data = await res.json();
++      session.assertCurrent();
+       const qs = Array.isArray(data) ? data : data.questions ?? [data];
+       setQuestions(qs);
+       setCurrentIndex(0);
+       setAnswers([]);
+       setResult(null);
++      completionRequested.current = false;
++      setCompletionUnavailable(false);
++      setCompleting(false);
+     } catch (err) {
++      if (!session.isCurrent()) return;
+       console.error("Micro-challenge load failed", err);
+     } finally {
+       setLoading(false);
+@@ -70,20 +81,25 @@
+   const progressPercent = ((currentIndex + 1) / totalQuestions) * 100;
+ 
+   async function handleSubmit() {
++    if (!session.isCurrent()) return;
+     if (!answer || !currentQuestion || submitting) return;
+     try {
+       setSubmitting(true);
+-      const token = getToken();
+-      const res = await fetch(`${API_BASE}/practice/spelling/submit`, {
++      session.assertCurrent();
++      const res = await apiFetch(`${API_BASE}/practice/spelling/submit`, {
+         method: "POST",
+-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
++        headers: { "Content-Type": "application/json" },
+         body: JSON.stringify({ word_id: currentQuestion.word_id, answer }),
+       });
++      session.assertCurrent();
++      if (!res.ok) throw new Error("Failed to submit micro-challenge answer");
+       const data = await res.json();
++      session.assertCurrent();
+       const correct = !!data.correct;
+       setFeedback({ correct, correctWord: data.correct_word ?? answer });
+       setAnswers((prev) => [...prev, { word_id: currentQuestion.word_id, answer, correct }]);
+     } catch (err) {
++      if (!session.isCurrent()) return;
+       console.error("Submit failed", err);
+     } finally {
+       setSubmitting(false);
+@@ -91,6 +107,7 @@
+   }
+ 
+   async function handleNext() {
++    if (!session.isCurrent()) return;
+     const nextIndex = currentIndex + 1;
+     if (nextIndex < questions.length) {
+       setCurrentIndex(nextIndex);
+@@ -102,22 +119,34 @@
+   }
+ 
+   async function submitMicroChallengeResult() {
++    if (!session.isCurrent() || completionRequested.current) return;
++    completionRequested.current = true;
++    setCompleting(true);
+     const allAnswers = answers;
+     const correctCount = allAnswers.filter((a) => a.correct).length;
+     const total = allAnswers.length;
+     const accuracy = total > 0 ? Math.round((correctCount / total) * 100) : 0;
+ 
+     try {
+-      const token = getToken();
+-      await fetch(`${API_BASE}/practice/spelling/micro-challenge/submit`, {
++      session.assertCurrent();
++      const res = await apiFetch(`${API_BASE}/practice/spelling/micro-challenge/submit`, {
+         method: "POST",
+-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
++        headers: { "Content-Type": "application/json" },
+         body: JSON.stringify({ word_id: wordId, answers: allAnswers }),
+       });
+-    } catch {
+-      // non-blocking
++      session.assertCurrent();
++      if (!res.ok) throw new Error("Failed to complete micro-challenge");
++    } catch (err) {
++      if (session.isCurrent()) {
++        setCompletionUnavailable(true);
++        console.error("Micro-challenge completion failed", err);
++      }
++      return;
++    } finally {
++      if (session.isCurrent()) setCompleting(false);
+     }
+ 
++    if (!session.isCurrent()) return;
+     setResult({ correct: correctCount, total, accuracy, xp_earned: correctCount * 5 });
+   }
+ 
+@@ -204,13 +233,18 @@
+           </div>
+         )}
+ 
++        {completionUnavailable && (
++          <p role="status" className="text-sm text-destructive mb-2">
++            Challenge completion could not be verified. Check your progress before starting another challenge.
++          </p>
++        )}
+         <div className="mt-2">
+           {!feedback ? (
+             <Button onClick={handleSubmit} disabled={!answer || submitting} className="w-full font-bold h-10">
+               Submit Answer
+             </Button>
+           ) : (
+-            <Button onClick={handleNext} className="w-full font-bold h-10">
++            <Button onClick={handleNext} disabled={completing || completionUnavailable} className="w-full font-bold h-10">
+               {currentIndex + 1 < questions.length ? "Next Question →" : "See Results →"}
+             </Button>
+           )}
+@@ -219,3 +253,8 @@
+     </Card>
+   );
+ }
++
++export function MicroChallengeFlow(props: Props) {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <MicroChallengeFlowContent key={revision + ":" + props.wordId} {...props} />;
++}
+--- a/src/components/practice/WordSprintMicroChallenge.tsx
++++ b/src/components/practice/WordSprintMicroChallenge.tsx
+@@ -1,4 +1,4 @@
+-import { useState, useEffect } from "react";
++import { useState, useEffect, useRef, useSyncExternalStore } from "react";
+ import { useNavigate } from "react-router-dom";
+ import { Card, CardContent } from "@/components/ui/card";
+ import { Button } from "@/components/ui/button";
+@@ -6,8 +6,8 @@
+ import { Progress } from "@/components/ui/progress";
+ import { CheckCircle, XCircle, Flame } from "lucide-react";
+ import { cn } from "@/lib/utils";
+-import { getToken } from "@/lib/auth";
+-import { API_BASE } from "@/lib/api";
++import { bindUatSession, getSessionRevision, getToken, subscribeSessionRevision } from "@/lib/auth";
++import { API_BASE, apiFetch } from "@/lib/api";
+ import { MicroChallengeResult } from "./MicroChallengeResult";
+ 
+ interface MicroQuestion {
+@@ -27,7 +27,8 @@
+   wordId: string;
+ }
+ 
+-export function WordSprintMicroChallenge({ wordId }: Props) {
++function WordSprintMicroChallengeContent({ wordId }: Props) {
++  const [session] = useState(() => bindUatSession(getToken(), getSessionRevision()));
+   const navigate = useNavigate();
+   const [questions, setQuestions] = useState<MicroQuestion[]>([]);
+   const [currentIndex, setCurrentIndex] = useState(0);
+@@ -36,29 +37,39 @@
+   const [feedback, setFeedback] = useState<{ correct: boolean; correctAnswer: string } | null>(null);
+   const [answers, setAnswers] = useState<{ word_id: string; chosen: string; correct: boolean }[]>([]);
+   const [result, setResult] = useState<MicroResult | null>(null);
++  const completionRequested = useRef(false);
++  const [completionUnavailable, setCompletionUnavailable] = useState(false);
++  const [completing, setCompleting] = useState(false);
+ 
+   useEffect(() => {
+     loadChallenge();
+   }, [wordId]);
+ 
+   async function loadChallenge() {
++    if (!session.isCurrent()) { setLoading(false); return; }
+     try {
+       setLoading(true);
+-      const token = getToken();
+-      const res = await fetch(
++      session.assertCurrent();
++      const res = await apiFetch(
+         `${API_BASE}/practice/words/micro-challenge?word_id=${wordId}`,
+-        { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } }
++        { headers: { Accept: "application/json" } }
+       );
++      session.assertCurrent();
+       if (!res.ok) throw new Error("Failed to load");
+       const data = await res.json();
++      session.assertCurrent();
+       const qs = Array.isArray(data) ? data : data.questions ?? [data];
+       setQuestions(qs);
+       setCurrentIndex(0);
+       setAnswers([]);
+       setResult(null);
++      completionRequested.current = false;
++      setCompletionUnavailable(false);
++      setCompleting(false);
+       setSelectedOption(null);
+       setFeedback(null);
+     } catch (err) {
++      if (!session.isCurrent()) return;
+       console.error("WordSprint micro-challenge load failed", err);
+     } finally {
+       setLoading(false);
+@@ -70,25 +81,31 @@
+   const progressPercent = ((currentIndex + 1) / totalQuestions) * 100;
+ 
+   async function handleSubmit() {
++    if (!session.isCurrent()) return;
+     if (!selectedOption || !currentQuestion) return;
+     const wId = String(currentQuestion.word_id ?? currentQuestion.word);
+     try {
+-      const token = getToken();
+-      const res = await fetch(`${API_BASE}/practice/synonym/answer`, {
++      session.assertCurrent();
++      const res = await apiFetch(`${API_BASE}/practice/synonym/answer`, {
+         method: "POST",
+-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
++        headers: { "Content-Type": "application/json" },
+         body: JSON.stringify({ word_id: wId, chosen: selectedOption, response_ms: 0 }),
+       });
++      session.assertCurrent();
++      if (!res.ok) throw new Error("Failed to submit micro-challenge answer");
+       const data = await res.json();
++      session.assertCurrent();
+       const correct = !!data.correct;
+       setFeedback({ correct, correctAnswer: data.correct_answer ?? selectedOption });
+       setAnswers((prev) => [...prev, { word_id: wId, chosen: selectedOption, correct }]);
+     } catch (err) {
++      if (!session.isCurrent()) return;
+       console.error("Submit failed", err);
+     }
+   }
+ 
+   async function handleNext() {
++    if (!session.isCurrent()) return;
+     const nextIndex = currentIndex + 1;
+     if (nextIndex < questions.length) {
+       setCurrentIndex(nextIndex);
+@@ -100,21 +117,33 @@
+   }
+ 
+   async function finishChallenge() {
++    if (!session.isCurrent() || completionRequested.current) return;
++    completionRequested.current = true;
++    setCompleting(true);
+     const correctCount = answers.filter((a) => a.correct).length;
+     const total = answers.length;
+     const accuracy = total > 0 ? Math.round((correctCount / total) * 100) : 0;
+ 
+     try {
+-      const token = getToken();
+-      await fetch(`${API_BASE}/practice/words/micro-challenge/submit`, {
++      session.assertCurrent();
++      const res = await apiFetch(`${API_BASE}/practice/words/micro-challenge/submit`, {
+         method: "POST",
+-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
++        headers: { "Content-Type": "application/json" },
+         body: JSON.stringify({ word_id: wordId, answers }),
+       });
+-    } catch {
+-      // non-blocking
++      session.assertCurrent();
++      if (!res.ok) throw new Error("Failed to complete micro-challenge");
++    } catch (err) {
++      if (session.isCurrent()) {
++        setCompletionUnavailable(true);
++        console.error("Micro-challenge completion failed", err);
++      }
++      return;
++    } finally {
++      if (session.isCurrent()) setCompleting(false);
+     }
+ 
++    if (!session.isCurrent()) return;
+     setResult({ correct: correctCount, total, accuracy, xp_earned: correctCount * 5 });
+   }
+ 
+@@ -217,13 +246,18 @@
+           </div>
+         )}
+ 
++        {completionUnavailable && (
++          <p role="status" className="text-sm text-destructive mb-2">
++            Challenge completion could not be verified. Check your progress before starting another challenge.
++          </p>
++        )}
+         <div className="mt-2">
+           {!feedback ? (
+             <Button onClick={handleSubmit} disabled={!selectedOption} className="w-full font-bold h-10">
+               Submit Answer
+             </Button>
+           ) : (
+-            <Button onClick={handleNext} className="w-full font-bold h-10">
++            <Button onClick={handleNext} disabled={completing || completionUnavailable} className="w-full font-bold h-10">
+               {currentIndex + 1 < questions.length ? "Next Question →" : "See Results →"}
+             </Button>
+           )}
+@@ -232,3 +266,8 @@
+     </Card>
+   );
+ }
++
++export function WordSprintMicroChallenge(props: Props) {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <WordSprintMicroChallengeContent key={revision + ":" + props.wordId} {...props} />;
++}
+--- a/src/components/practice/WordSprintCurriculumRail.tsx
++++ b/src/components/practice/WordSprintCurriculumRail.tsx
+@@ -1,9 +1,9 @@
+-import { useEffect, useState } from "react";
++import { useEffect, useState, useSyncExternalStore } from "react";
+ import { cn } from "@/lib/utils";
+ import { Skeleton } from "@/components/ui/skeleton";
+ import { BookOpen, ChevronDown, ChevronRight } from "lucide-react";
+-import { API_BASE } from "@/lib/api";
+-import { getToken } from "@/lib/auth";
++import { API_BASE, apiFetch } from "@/lib/api";
++import { bindUatSession, getSessionRevision, getToken, subscribeSessionRevision } from "@/lib/auth";
+ import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+ import { Button } from "@/components/ui/button";
+ import { useIsMobile } from "@/hooks/use-mobile";
+@@ -133,7 +133,8 @@
+   );
+ }
+ 
+-export function WordSprintCurriculumRail({ module, activeLessonId, onSelectLesson, sanitizeLabels = false }: Props) {
++function WordSprintCurriculumRailContent({ module, activeLessonId, onSelectLesson, sanitizeLabels = false }: Props) {
++  const [session] = useState(() => bindUatSession(getToken(), getSessionRevision()));
+   const [courses, setCourses] = useState<Course[]>([]);
+   const [loading, setLoading] = useState(true);
+   const [error, setError] = useState("");
+@@ -154,15 +155,17 @@
+   };
+ 
+   const handleSelectLesson = (lessonId: string, lessonName: string, courseName: string) => {
++    if (!session.isCurrent()) return;
+     onSelectLesson(lessonId, lessonName, courseName);
+     if (isMobile) setSheetOpen(false);
+   };
+ 
+   useEffect(() => {
+-    if (!token) {
++    if (!session.isCurrent()) {
+       setLoading(false);
+       return;
+     }
++    let cancelled = false;
+     (async () => {
+       setLoading(true);
+       setError("");
+@@ -171,14 +174,17 @@
+           module === "words"
+             ? `${API_BASE}/practice/courses`
+             : `${API_BASE}/practice/${module}/courses`;
+-        const res = await fetch(endpoint, {
++        session.assertCurrent();
++        const res = await apiFetch(endpoint, {
+           headers: {
+-            Authorization: `Bearer ${token}`,
+             Accept: "application/json",
+           },
+         });
++        session.assertCurrent();
+         if (!res.ok) throw new Error("Failed to load courses");
+         const data: ApiCourse[] = await res.json();
++        session.assertCurrent();
++        if (cancelled) return;
+ 
+         // Transform API response to internal format
+         const transformedCourses: Course[] = data.map((course) => ({
+@@ -207,11 +213,13 @@
+         }
+         setInitialised(true);
+       } catch (err: any) {
++        if (cancelled || !session.isCurrent()) return;
+         setError(err.message);
+       } finally {
+-        setLoading(false);
++        if (!cancelled) setLoading(false);
+       }
+     })();
++    return () => { cancelled = true; };
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+   }, [token, module]);
+ 
+@@ -267,3 +275,8 @@
+     </aside>
+   );
+ }
++
++export function WordSprintCurriculumRail(props: Props) {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <WordSprintCurriculumRailContent key={revision + ":" + props.module} {...props} />;
++}
