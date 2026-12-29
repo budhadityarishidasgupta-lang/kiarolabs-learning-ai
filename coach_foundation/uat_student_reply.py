@@ -11,6 +11,8 @@ from collections.abc import Callable
 from dataclasses import replace
 from enum import Enum
 from fractions import Fraction
+from itertools import combinations
+from types import MethodType
 import re
 import unicodedata
 
@@ -175,6 +177,17 @@ class ProviderCallStage(Enum):
     SAFETY_REVIEW = "safety_review"
 
 
+def _same_callback(left: object, right: object) -> bool:
+    # Each lookup of a Python bound method can produce a fresh wrapper. Check
+    # the underlying instance/function identities as well as direct aliases.
+    # This catches configuration mistakes, not deceptive wrappers or proof of
+    # independent organizations/models. Trusted runtime QC remains mandatory.
+    return left is right or (
+        type(left) is MethodType and type(right) is MethodType
+        and left.__self__ is right.__self__ and left.__func__ is right.__func__
+    )
+
+
 def request_student_reply(
     subject: Subject, lesson_id: str, question_id: str, mode: Mode,
     *, authorize: Callable[[Subject, str, str, Mode], bool] | None = None,
@@ -189,6 +202,10 @@ def request_student_reply(
     trusted admission for that operation and the exact authorized scope.
     Revalidate learner authorization before reserving either call, after
     admission immediately before each callback, and before returning a reply.
+    Authorization, provider, reviewer and operation admission must be distinct
+    callable dependencies; direct and same-bound-method aliases fail closed
+    before handing context/reply to a provider, reviewer or admission control.
+    This is not sufficient evidence of independent external safety review.
     The authorization callback must be a current trusted read-only check, not
     a captured role/entitlement or consumable admission decision. No absolute
     atomicity against concurrent revocation is implied; the real server must
@@ -206,9 +223,9 @@ def request_student_reply(
     context, item = _authorized_student_material(
         subject, lesson_id, question_id, mode, authorize=authorize, enabled=enabled,
     )
-    if (not callable(provider) or not callable(safety_review) or provider is safety_review
-            or not callable(admit_call) or admit_call is provider or admit_call is safety_review
-            or admit_call is authorize):
+    callbacks = (authorize, provider, safety_review, admit_call)
+    if (not all(callable(callback) for callback in callbacks)
+            or any(_same_callback(left, right) for left, right in combinations(callbacks, 2))):
         return _fallback(context)
     scope = (context.subject, context.lesson_id, context.question_id, context.mode)
     try:

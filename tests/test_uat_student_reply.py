@@ -1,6 +1,7 @@
 """Offline adapter tests: synthetic callbacks only, no live provider or login."""
 from dataclasses import replace
 from fractions import Fraction
+from itertools import combinations
 import unittest
 from unittest.mock import Mock, patch
 
@@ -53,6 +54,49 @@ class StudentReplyTests(unittest.TestCase):
         self.assert_fallback(invoke(provider=provider, review=review, authorize=shared, admit_call=shared))
         shared.assert_called_once_with(*SCOPE)
         provider.assert_not_called(); review.assert_not_called()
+
+    def test_aliases_between_any_trusted_dependencies_stop_before_external_operations(self):
+        # A variadic callback reused as learner authorization and safety
+        # reviewer previously affirmed a proposal without independent review.
+        roles = ("authorize", "provider", "review", "admit_call")
+        proposal = CoachReply(Mode.HINT, "932", "Listen carefully before trying again.")
+        for left, right in combinations(roles, 2):
+            for method_alias in (False, True):
+                events = []
+                class Shared:
+                    def callback(self, *args):
+                        events.append(("shared", args))
+                        return proposal if len(args) == 1 else True
+                instance = Shared()
+                first = instance.callback
+                second = instance.callback if method_alias else first
+                if method_alias:
+                    self.assertIsNot(first, second)
+                callbacks = {
+                    "authorize": Mock(side_effect=lambda *args: events.append(("auth", args)) or True),
+                    "provider": Mock(side_effect=lambda *args: events.append(("provider", args)) or proposal),
+                    "review": Mock(side_effect=lambda *args: events.append(("review", args)) or True),
+                    "admit_call": Mock(side_effect=lambda *args: events.append(("admit", args)) or True),
+                }
+                callbacks[left], callbacks[right] = first, second
+                with self.subTest(left=left, right=right, bound_method=method_alias):
+                    result = invoke(**callbacks)
+                    self.assert_fallback(result)
+                    # Only the original exact scope authorization is called;
+                    # no admission, no provider context, no reviewer payload.
+                    self.assertEqual(len(events), 1)
+                    self.assertEqual(events[0][1], SCOPE)
+
+    def test_distinct_bound_methods_keep_valid_offline_workflow(self):
+        proposal = CoachReply(Mode.HINT, "932", "Listen carefully before trying again.")
+        class Callbacks:
+            def auth(self, *scope): return scope == SCOPE
+            def provider(self, context): return proposal
+            def review(self, context, reply): return reply == proposal
+            def admit(self, stage, *scope): return scope == SCOPE
+        callbacks = Callbacks()
+        self.assertEqual(invoke(authorize=callbacks.auth, provider=callbacks.provider,
+                                review=callbacks.review, admit_call=callbacks.admit), proposal)
 
     def test_admission_order_exact_scope_and_no_payload(self):
         for scope in (SCOPE, (Subject.SYNONYMS, "1", "1", Mode.EXPLAIN),
