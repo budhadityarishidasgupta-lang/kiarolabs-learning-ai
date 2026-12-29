@@ -23,7 +23,7 @@ try {
   execFileSync("git", ["apply", patch], {cwd:root});
   patched = readFileSync(join(root, "src/lib/api.ts"), "utf8");
 } finally { rmSync(root, {recursive:true, force:true}); }
-assert.equal(blob(patched), "4a5f4ea8351957bd02760fe1b5f6432b1caf6feb");
+assert.equal(blob(patched), "e3c87219eed24363b4b2322c98627896fbb50de6");
 
 const sentinel = "https://uat-api-not-configured.invalid";
 const simulated = "https://isolated-uat.example.invalid";
@@ -102,4 +102,38 @@ for (const config of [simulated+"/path",simulated+"?query=1",simulated+"#fragmen
   const bad = await load(future, config);
   assert.equal(bad.api.API_BASE,sentinel); cases++;
 }
-console.log("PASS: "+cases+" offline cases (including 2 baseline defect reproductions; no network)");
+// This source-local synthetic origin is never committed to the allowlist.
+// The original API allowed the four self-service identity methods to issue
+// requests (mock only); the hardened API blocks them even after an origin is
+// separately approved, before auth reads or any request.
+const identityOps = a=>[
+  ()=>a.registerUser("student@example.invalid","test-only"),
+  ()=>a.requestPasswordReset("student@example.invalid"),
+  ()=>a.resetPasswordDirect("student@example.invalid","test-only"),
+  ()=>a.resetPasswordWithToken("test-only","test-only")
+];
+const oldIdentity=await load(original,simulated);
+for(const op of identityOps(oldIdentity.api)){await op();cases++;}
+assert.deepEqual(oldIdentity.calls.map(c=>new URL(c.target).pathname),["/register","/auth/request-reset","/auth/reset-password-direct","/auth/reset-password"]);
+const identityProbe=await load(future,simulated),i=identityProbe.api;
+for(const op of identityOps(i)){
+  await assert.rejects(op,/Self-service identity changes are disabled/);cases++;
+}
+for(const route of ["/register","/auth/request-reset","/auth/reset-password-direct","/auth/reset-password"]){
+  for(const path of [route,route+"/",route+"?ignored=1",route.toUpperCase(),route.replace(/-/g,"%2D"),"/%2F"+route.slice(1),"/temporary%2F.."+route,route.replace(/\/auth\//,"/auth%2F")]){
+    for(const method of ["GET","POST"]){
+      await assert.rejects(()=>i.apiFetch(simulated+path,{method,body:method==="POST"?"{}":undefined}),/Self-service identity changes are disabled/);
+      cases++;
+    }
+  }
+}
+assert.equal(identityProbe.calls.length,0);assert.equal(identityProbe.reads(),0);assert.equal(identityProbe.redirects.length,0);
+await i.loginUser("student@example.invalid","test-only");
+await i.fetchMe("synthetic-token");
+await i.apiFetch(simulated+"/practice/spelling/courses?note=%2Fregister");
+assert.deepEqual(identityProbe.calls.map(c=>new URL(c.target).pathname),["/login","/me","/practice/spelling/courses"]);
+assert.equal(identityProbe.calls[0].options.credentials,"omit");
+assert.equal(identityProbe.calls[1].options.headers.Authorization,"Bearer synthetic-token");
+cases+=3;
+
+console.log("PASS: "+cases+" offline cases (including 6 baseline defect reproductions; no network)");

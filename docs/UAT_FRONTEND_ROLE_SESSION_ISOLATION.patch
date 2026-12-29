@@ -235,21 +235,56 @@
  /**
 --- a/src/pages/Login.tsx
 +++ b/src/pages/Login.tsx
-@@ -8,9 +8,8 @@
+@@ -1,5 +1,5 @@
+-import { useState } from "react";
+-import { Link, useNavigate } from "react-router-dom";
++import { useEffect, useRef, useState, useSyncExternalStore } from "react";
++import { useNavigate } from "react-router-dom";
+ import { Eye, EyeOff } from "lucide-react";
+ import Navbar from "@/components/Navbar";
+ import Footer from "@/components/Footer";
+@@ -8,17 +8,25 @@
  import { Label } from "@/components/ui/label";
  import { Card, CardContent } from "@/components/ui/card";
  import { loginUser, fetchMe } from "@/lib/api";
 -import { storeToken } from "@/lib/auth";
 -import { getPurchaseIntent, clearPurchaseIntent } from "@/lib/purchaseIntent";
 -import { storeUserEmail, storeUserRole } from "@/lib/access";
-+import { getToken, getSessionRevision } from "@/lib/auth";
++import { getToken, getSessionRevision, subscribeSessionRevision } from "@/lib/auth";
 +import { authenticateUatPersona } from "@/lib/access";
  
  const Login = () => {
    const navigate = useNavigate();
-@@ -54,22 +53,8 @@
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  const token = getToken();
++  const mounted = useRef(false);
++  const loginInFlight = useRef(false);
++  useEffect(() => {
++    mounted.current = true;
++    return () => { mounted.current = false; };
++  }, []);
+ 
+   const [email, setEmail] = useState("");
+   const [password, setPassword] = useState("");
+   const [showPassword, setShowPassword] = useState(false);
+   const [error, setError] = useState("");
++  const [busy, setBusy] = useState(false);
+ 
+   return (
+     <div className="flex min-h-screen flex-col bg-background">
+@@ -46,6 +54,7 @@
+                 <form
+                   onSubmit={async (e) => {
+                     e.preventDefault();
++                    if (!mounted.current || loginInFlight.current || getSessionRevision() !== revision || getToken() !== token) return;
+                     setError("");
+ 
+                     if (!email || !password) {
+@@ -53,25 +62,16 @@
+                       return;
                      }
  
++                    loginInFlight.current = true;
                      try {
 -                      const data = await loginUser(email, password);
 -                      localStorage.setItem("access_token", data.access_token);
@@ -267,11 +302,63 @@
 -                      } else {
 -                        navigate("/dashboard");
 -                      }
-+                      const result = await authenticateUatPersona(email, password, loginUser, fetchMe);
-+                      if (getToken() === result.token && getSessionRevision() === result.revision) navigate("/dashboard");
-                     } catch (err: any) {
-                       setError(err.message);
+-                    } catch (err: any) {
+-                      setError(err.message);
++                      setBusy(true);
++                      const result = await authenticateUatPersona(email, password, loginUser, fetchMe, () => mounted.current);
++                      if (mounted.current && getToken() === result.token && getSessionRevision() === result.revision) navigate("/dashboard");
++                    } catch {
++                      if (mounted.current && getToken() === null) setError("Unable to verify isolated UAT sign-in");
++                    } finally {
++                      loginInFlight.current = false;
++                      if (mounted.current) setBusy(false);
                      }
+                   }}
+                   className="space-y-6"
+@@ -82,6 +82,7 @@
+                       type="email"
+                       placeholder="you@example.com"
+                       className="h-12"
++                      disabled={busy}
+                       value={email}
+                       onChange={(e) => setEmail(e.target.value)}
+                     />
+@@ -94,6 +95,7 @@
+                         type={showPassword ? "text" : "password"}
+                         placeholder="••••••••"
+                         className="h-12 pr-11"
++                        disabled={busy}
+                         value={password}
+                         onChange={(e) => setPassword(e.target.value)}
+                       />
+@@ -110,10 +112,11 @@
+ 
+                   <Button
+                     type="submit"
++                    disabled={busy}
+                     size="lg"
+                     className="h-13 w-full text-base font-extrabold shadow-md transition-all hover:-translate-y-0.5 hover:shadow-lg"
+                   >
+-                    Sign In
++                    {busy ? "Signing in..." : "Sign In"}
+                   </Button>
+ 
+                   {error && (
+@@ -122,13 +125,7 @@
+                 </form>
+ 
+                 <p className="mt-6 text-center text-sm text-muted-foreground">
+-                  Don’t have an account?{" "}
+-                  <Link
+-                    to="/register"
+-                    className="font-semibold text-accent hover:text-accent/80"
+-                  >
+-                    Create one
+-                  </Link>
++                  Use your assigned isolated UAT test account. Registration and password recovery are unavailable here.
+                 </p>
+               </CardContent>
+             </Card>
 --- a/src/pages/Admin.tsx
 +++ b/src/pages/Admin.tsx
 @@ -1,4 +1,4 @@
@@ -3719,3 +3806,32 @@
  
                  {/* Footer text */}
                  <p className="mt-6 text-center text-xs text-muted-foreground">
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -1,12 +1,9 @@
+ import SpellingSprintSession from "@/pages/SpellingSprintSession";
+ import ComprehensionSprintSession from "@/pages/ComprehensionSprintSession";
+ import GrammarSprintSession from "@/pages/GrammarSprintSession";
+-import Register from "./pages/Register";
+ import MathsMockTest from "./pages/MathsMockTest";
+ import Login from "./pages/Login";
+ import Dashboard from "./pages/Dashboard";
+-import ForgotPassword from "./pages/ForgotPassword";
+-import ResetPassword from "./pages/ResetPassword";
+ 
+ import { Toaster } from "@/components/ui/toaster";
+ import { Toaster as Sonner } from "@/components/ui/sonner";
+@@ -81,10 +78,10 @@
+           <Route path="/admin/grammar-upload" element={<AdminGrammarUpload />} />
+ 
+           {/* Auth */}
+-          <Route path="/register" element={<Register />} />
++          <Route path="/register" element={<Navigate to="/login" replace />} />
+           <Route path="/login" element={<Login />} />
+-          <Route path="/forgot-password" element={<ForgotPassword />} />
+-          <Route path="/reset-password" element={<ResetPassword />} />
++          <Route path="/forgot-password" element={<Navigate to="/login" replace />} />
++          <Route path="/reset-password" element={<Navigate to="/login" replace />} />
+           <Route path="/dashboard" element={<Dashboard />} />
+           <Route path="/dashboard/modules" element={<MyModules />} />
+           <Route path="/dashboard/progress" element={<Navigate to="/dashboard" replace />} />

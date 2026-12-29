@@ -1,4 +1,4 @@
-// Offline executable regression for nineteen reviewed role-session source blobs plus the prior API boundary patch.
+// Offline executable regression for reviewed role-session source blobs plus the prior API boundary patch.
 // Run with Node 24: node --experimental-vm-modules tests/test_uat_frontend_role_session.mjs /path/to/original/frontend
 import assert from "node:assert/strict";
 import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
@@ -11,10 +11,10 @@ import { stripTypeScriptTypes } from "node:module";
 import vm from "node:vm";
 
 const pins = {
-  "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "4a5f4ea8351957bd02760fe1b5f6432b1caf6feb"],
+  "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "e3c87219eed24363b4b2322c98627896fbb50de6"],
   "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "ee874305738a75e376ec3be0e7349134e3b350e6"],
   "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "64dfef97788a2dc81b623de892414960a1e4ce38"],
-  "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "47226885b78d2286bead18eef08f07e06b9cc8a1"],
+  "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "53901dbe10d5a85ed0c277a6db055343ba506884"],
   "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "6530dceadaa197cdf59c426e96645f54f75342bd"],
   "src/pages/AdminComprehensionUpload.tsx": ["f10ea91e28d27c1711f8fe9f941a71c4860d9b39", "87fc7a200732ae055001ddc20b64a4d97891f9aa"],
   "src/pages/AdminGrammarUpload.tsx": ["ba804dfeaddddc8853ac9805c498ed0972e3e5b6", "087ec123ca531dda46626e986d50e4dd156db483"],
@@ -31,7 +31,8 @@ const pins = {
   "src/pages/Dashboard.tsx": ["a56cf64a732c15dd3322ccd701567320cda093e3", "521584d66c7c53e7efdcc6c7847c645eddc653ab"],
   "src/pages/ComprehensionSprintSession.tsx": ["2528d5a847200f25e3bfe9fbc81037acfca63f14", "67778291ff59d035959f2ca049b00e604315f72e"],
   "src/pages/GrammarSprintSession.tsx": ["dbdbe14f9773a7e6bb6414344d49022f4f72dc43", "18435a6e5a700449ebe3a966d1c015c1ec340857"],
-  "src/pages/Account.tsx": ["ef6880fd208f5a933eb4e89a07bde0d1cb8b5736", "9bf95a32d7932c810ba7311ff047ec3bc9c5b49e"]
+  "src/pages/Account.tsx": ["ef6880fd208f5a933eb4e89a07bde0d1cb8b5736", "9bf95a32d7932c810ba7311ff047ec3bc9c5b49e"],
+  "src/App.tsx": ["a03f9e4dc580ab0c8ba05028659c9d3c8d51113e", "53dc6ffac32376de79d56b7390c087a863d99954"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -111,14 +112,15 @@ function handler(src,p,loginUser,fetchMe){
   const start=text.indexOf("onSubmit={async (e) => {")+"onSubmit={".length;
   const end=text.indexOf("                  }}",start);
   assert.ok(start>10&&end>start,"exact Login handler found");
-  const errors=[],nav=[];
+  const errors=[],nav=[],busy=[],mounted={current:true},loginInFlight={current:false};
   const h=vm.runInNewContext(stripTypeScriptTypes("("+text.slice(start,end)+"})"),{
     email,password:"test-only",loginUser,fetchMe,localStorage:p.storage,storeToken:p.a.storeToken,
+    revision:p.a.getSessionRevision?.(),token:p.a.getToken(),mounted,loginInFlight,setBusy:v=>busy.push(v),
     storeUserEmail:p.b.storeUserEmail,storeUserRole:p.b.storeUserRole,authenticateUatPersona:p.b.authenticateUatPersona,
     setError:x=>errors.push(x),navigate:x=>nav.push(x),getToken:p.a.getToken,getSessionRevision:p.a.getSessionRevision,getPurchaseIntent:()=>null,
     clearPurchaseIntent:()=>{},window:{open:()=>assert.fail("no external open")},
   });
-  return {run:()=>h({preventDefault(){}}),errors,nav};
+  return {run:()=>h({preventDefault(){}}),errors,nav,busy,mounted,loginInFlight};
 }
 function mountGuard(src,path,p,fetchMe){
   const text=src[path];
@@ -1448,6 +1450,51 @@ for(const mode of ["student","teacher","admin","invalid","failed","replacement",
   });
   await assert.rejects(()=>p.b.authenticateUatPersona(email,"synthetic",signin,async()=>identity("admin")),/Unable to verify/);
   unsubscribe();assert.equal(p.a.getToken(),"replacement");assert.equal(p.b.isAdmin(),false);assert.equal(p.b.getUserRole(),null);repair++;
+}
+
+// Canonical standalone identity routes must bypass the original registration
+// and recovery pages. Verify the exact App source change, no other route edits.
+{
+  const path="src/App.tsx", before=original[path],after=patched[path];
+  for(const [route,component] of [["register","Register"],["forgot-password","ForgotPassword"],["reset-password","ResetPassword"]]){
+    assert.ok(before.includes('<Route path="/'+route+'" element={<'+component+' />} />'));baseline++;
+    assert.ok(after.includes('<Route path="/'+route+'" element={<Navigate to="/login" replace />} />'));
+    assert.ok(!after.includes('import '+component+' from'));repair++;
+  }
+  const routeLines=s=>s.split("\n").filter(l=>l.includes("<Route path=")&&!['/register','/forgot-password','/reset-password'].some(p=>l.includes('path="'+p+'"')));
+  assert.deepEqual(routeLines(after),routeLines(before));repair++;
+  const login=patched[loginPath];assert.ok(!login.includes('to="/register"'));
+  assert.ok(login.includes("Use your assigned isolated UAT test account"));
+  assert.ok(login.includes("Registration and password recovery are unavailable here."));repair++;
+}
+// Exact primary login callback rejects stale submissions and late sign-in/me;
+// only the original active view may persist and navigate.
+for(const mode of ["signin-unmount","me-unmount","signin-replacement","me-replacement","me-aba","duplicate","stale-token","stale-null-revision","stale-aba"]){
+  const p=await load(patched),d=deferred(),calls=[];
+  if(mode==="stale-aba")seed(p);
+  const h=handler(patched,p,()=>{calls.push("login");return mode.startsWith("signin")?d.promise:signin();},()=>{calls.push("me");return d.promise;});
+  if(mode==="stale-token")p.a.storeToken("replacement");
+  if(mode==="stale-null-revision")p.a.logout();
+  if(mode==="stale-aba"){const t=p.a.getToken();p.a.logout();p.a.storeToken(t);}
+  const run=h.run();await tick();
+  if(mode.endsWith("unmount"))h.mounted.current=false;
+  if(mode.endsWith("replacement"))p.a.storeToken("replacement");
+  if(mode==="me-aba"){p.a.storeToken("replacement");p.a.logout();}
+  if(mode==="duplicate")await h.run();
+  d.resolve(mode.startsWith("signin")?{access_token:bearer}:identity("student"));await run;
+  assert.equal(calls.filter(v=>v==="login").length,mode.startsWith("stale")?0:1);
+  assert.equal(h.nav.length,mode==="duplicate"?1:0);
+  assert.equal(p.a.getToken(),mode==="duplicate"?bearer:mode.endsWith("replacement")||mode==="stale-token"?"replacement":mode==="stale-aba"?"old-synthetic-token":null);
+  if(mode.endsWith("unmount"))assert.deepEqual(h.busy,[true]);
+  if(mode.startsWith("stale"))assert.deepEqual(h.busy,[]);
+  repair++;
+}
+{
+  const source=patched[loginPath],start=source.indexOf("  useEffect(() => {"),end=source.indexOf("  }, []);",start)+("  }, []);".length);
+  assert.ok(start>=0&&end>start);
+  const mounted={current:false};let cleanup;
+  vm.runInNewContext(source.slice(start,end),{mounted,useEffect:f=>{cleanup=f();}});
+  assert.equal(mounted.current,true);cleanup();assert.equal(mounted.current,false);repair++;
 }
 
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");
