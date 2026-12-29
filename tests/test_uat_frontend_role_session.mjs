@@ -55,7 +55,9 @@ const pins = {
   "src/lib/purchaseIntent.ts": ["3fee69ef528bc3ff5008beaa854e7310529c3982", "3fee69ef528bc3ff5008beaa854e7310529c3982"],
   "src/components/Navbar.tsx": ["f301b081e4193d00171ad4e37bc1b69259e47d30", "59c54597a93d8bbbdf3daf29d34c5469ea442f40"],
   "src/lib/navConfig.ts": ["c948dbcdda4fb194e72a390de85247a9c5e1d8a4", "c948dbcdda4fb194e72a390de85247a9c5e1d8a4"],
-  "src/components/layouts/ProductLayout.tsx": ["04d44d0e4fc3cfc780f3ba1ac8acb8012080e35b", "04d44d0e4fc3cfc780f3ba1ac8acb8012080e35b"]
+  "src/components/layouts/ProductLayout.tsx": ["04d44d0e4fc3cfc780f3ba1ac8acb8012080e35b", "04d44d0e4fc3cfc780f3ba1ac8acb8012080e35b"],
+  "src/components/PrintablePapersPreview.tsx": ["78f79c30e30866d970c2c7e862827a276adb8bd8", "b3c84889d772176c3ddfe82a2a74e80c5aff7704"],
+  "src/pages/Index.tsx": ["13760c1f5439cac9009e3c7ca7a654da5b619703", "13760c1f5439cac9009e3c7ca7a654da5b619703"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -2771,5 +2773,63 @@ for(const timing of ["response","body"]){
   assert.ok(patched["src/components/layouts/ProductLayout.tsx"].includes("<Navbar />"));
   assert.ok(patched["src/App.tsx"].includes('path="/admin" element={<Admin />}')&&patched["src/App.tsx"].includes('path="/login" element={<Login />}'));
   repair++;
+}
+
+// Home entry must not promise a subject preview or use an unverified token
+// to route to a protected or self-service identity action. The existing
+// grant-checked hub and static subject-local catalogue own access decisions.
+const homeEntryPath47="src/components/PrintablePapersPreview.tsx";
+function homeCards47(src){
+  const text=src[homeEntryPath47],start=text.indexOf("type PracticeCard ="),end=text.indexOf("const PrintablePapersPreview",start);
+  assert.ok(start>=0&&end>start);
+  return plain(vm.runInNewContext(stripTypeScriptTypes(text.slice(start,end))+"\ncards"));
+}
+{
+  const old=homeCards47(original),fixed=homeCards47(patched);
+  assert.equal(old.length,5);assert.equal(fixed.length,5);
+  for(const card of old.filter(c=>c.title!=="Verbal Reasoning")){
+    assert.match(card.previewTo,/^\/practice\/session\/[a-z]+\?mode=preview$/);baseline++;
+  }
+  for(const [role,token] of [["anonymous",null],["student","synthetic-student"],["teacher","synthetic-teacher"],["admin","synthetic-admin"]]){
+    const p=await load(original);if(token){p.a.storeToken(token);p.b.storeUserRole(role);}
+    const text=original[homeEntryPath47],a=text.indexOf("  const handleViewPapers ="),b=text.indexOf("\n\n  return (",a),calls=[];
+    assert.ok(a>=0&&b>a);
+    const handler=vm.runInNewContext(stripTypeScriptTypes(text.slice(a,b))+"\nhandleViewPapers",
+      {isAuthenticated:p.a.isAuthenticated,navigate:x=>calls.push(x)});
+    handler("/printable-papers/maths");
+    assert.deepEqual(calls,token?["/printable-papers/maths"]:["/account?tab=register"]);baseline++;
+    if(token){
+      handler("https://synthetic.example.invalid/checkout");
+      assert.equal(calls.at(-1),"https://synthetic.example.invalid/checkout");baseline++;
+    }
+  }
+  const expected=[
+    ["Maths","/practice","/printable-papers/maths"],
+    ["Words","/practice",undefined],
+    ["Spelling","/practice",undefined],
+    ["Comprehension","/practice","/printable-papers/comprehension"],
+    ["Verbal Reasoning",undefined,"/printable-papers/verbal-reasoning"],
+  ];
+  const catalogue=await checkoutEnv45(patched,"anonymous");
+  for(const [i,card] of fixed.entries()){
+    assert.deepEqual([card.title,card.practiceTo,card.papersTo],expected[i]);
+    assert.equal(card.title,old[i].title);assert.equal(card.imageSrc,old[i].imageSrc);
+    assert.ok(card.practiceTo||card.papersTo);
+    assert.equal(card.previewTo,undefined);repair++;
+    if(card.papersTo){
+      const slug=card.papersTo.slice("/printable-papers/".length);
+      assert.equal(catalogue.catalogue.subjectPacks.filter(x=>x.slug===slug).length,1);repair++;
+    }
+  }
+  const src=patched[homeEntryPath47];
+  assert.ok(src.includes("{card.practiceTo && (")&&src.includes("<Link to={card.practiceTo}>")&&src.includes("Open practice hub"));
+  assert.ok(src.includes("{card.papersTo && (")&&src.includes("<Link to={card.papersTo}>")&&src.includes("View catalogue"));
+  assert.ok(src.includes("purchases and delivery are not enabled"));
+  assert.ok(!/isAuthenticated|useNavigate|handleViewPapers|onClick=|\/practice\/session|mode=preview|\/account|register|gumroad|window\.open|\bfetch\(|apiFetch|instant feedback|>\s*Preview\s*</.test(src));repair++;
+  const app=patched["src/App.tsx"];
+  assert.ok(patched["src/pages/Index.tsx"].includes("<PrintablePapersPreview />")&&app.includes('path="/" element={<Index />}'));
+  assert.ok(app.includes('path="/practice" element={<PracticeHub />}')&&app.includes('path="/printable-papers/:subject" element={<PrintablePapersSubject />}'));
+  assert.ok(patched["src/pages/PracticeHub.tsx"].includes("verifyUatSessionIdentity(token, fetchMe, current)")&&patched["src/pages/PracticeHub.tsx"].includes("readModuleGrants(await response.json())"));
+  assert.ok(patched["src/pages/PrintablePapersSubject.tsx"].includes("Purchases disabled in UAT")&&patched["src/pages/PrintablePapersSubject.tsx"].includes("p.slug === subject"));repair++;
 }
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");

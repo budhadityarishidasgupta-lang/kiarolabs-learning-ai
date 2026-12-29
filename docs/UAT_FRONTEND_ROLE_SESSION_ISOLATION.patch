@@ -8593,3 +8593,136 @@ diff --git a/src/components/Navbar.tsx b/src/components/Navbar.tsx
 +}
  
  export default Navbar;
+diff --git a/src/components/PrintablePapersPreview.tsx b/src/components/PrintablePapersPreview.tsx
+--- a/src/components/PrintablePapersPreview.tsx
++++ b/src/components/PrintablePapersPreview.tsx
+@@ -1,66 +1,52 @@
+-import { Link, useNavigate } from "react-router-dom";
++import { Link } from "react-router-dom";
+ import { Button } from "@/components/ui/button";
+ import { Card, CardContent } from "@/components/ui/card";
+-import { Eye, ArrowRight } from "lucide-react";
+-import { isAuthenticated } from "@/lib/auth";
++import { ArrowRight } from "lucide-react";
+ 
+ type PracticeCard = {
+   title: string;
+   description: string;
+   imageSrc: string;
+-  previewTo: string;
+-  papersTo: string;
++  practiceTo?: "/practice";
++  papersTo?: "/printable-papers/maths" | "/printable-papers/comprehension" | "/printable-papers/verbal-reasoning";
+ };
+ 
+ const cards: PracticeCard[] = [
+   {
+     title: "Maths",
+-    description: "Adaptive maths practice and printable papers.",
++    description: "Maths practice and printable catalogue.",
+     imageSrc: "/images/subject-maths.jpg",
+-    previewTo: "/practice/session/mathsprint?mode=preview",
++    practiceTo: "/practice",
+     papersTo: "/printable-papers/maths",
+   },
+   {
+     title: "Words",
+-    description: "Vocabulary practice with instant feedback.",
++    description: "Vocabulary practice.",
+     imageSrc: "/images/subject-words.jpg",
+-    previewTo: "/practice/session/wordsprint?mode=preview",
+-    papersTo: "/online-practice#modules",
++    practiceTo: "/practice",
+   },
+   {
+     title: "Spelling",
+-    description: "Targeted spelling drills tuned to 11+.",
++    description: "Spelling practice.",
+     imageSrc: "/images/subject-spelling.jpg",
+-    previewTo: "/practice/session/spellingsprint?mode=preview",
+-    papersTo: "/online-practice#modules",
++    practiceTo: "/practice",
+   },
+   {
+     title: "Comprehension",
+-    description: "Exam-style passages with structured questions.",
++    description: "Comprehension practice and printable catalogue.",
+     imageSrc: "/images/subject-comprehension.jpg",
+-    previewTo: "/practice/session/comprehensionsprint?mode=preview",
++    practiceTo: "/practice",
+     papersTo: "/printable-papers/comprehension",
+   },
+   {
+     title: "Verbal Reasoning",
+-    description: "GL-style verbal reasoning papers.",
++    description: "Verbal reasoning printable catalogue.",
+     imageSrc: "/images/subject-verbal-reasoning.jpg",
+-    previewTo: "/printable-papers/verbal-reasoning",
+     papersTo: "/printable-papers/verbal-reasoning",
+   },
+ ];
+ 
+ const PrintablePapersPreview = () => {
+-  const navigate = useNavigate();
+-
+-  const handleViewPapers = (to: string) => {
+-    if (!isAuthenticated()) {
+-      navigate("/account?tab=register");
+-    } else {
+-      navigate(to);
+-    }
+-  };
+-
+   return (
+     <section className="bg-background py-20 lg:py-28">
+       <div className="container">
+@@ -68,7 +54,7 @@
+           Practice with Online and Printable Papers
+         </h2>
+         <p className="mx-auto mt-5 max-w-2xl text-center text-muted-foreground">
+-          Build confidence through interactive online practice and structured printable papers designed for 11+ preparation.
++          Open the practice hub to check access with your assigned UAT account. Printable listings are catalogue only; purchases and delivery are not enabled.
+         </p>
+         <div className="mt-14 grid gap-6 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+           {cards.map((card) => (
+@@ -86,20 +72,26 @@
+                 <h3 className="text-lg font-bold text-foreground">{card.title}</h3>
+                 <p className="text-sm text-muted-foreground flex-1">{card.description}</p>
+                 <div className="pt-2 flex flex-col gap-2">
+-                  <Button size="sm" variant="outline" className="h-9 gap-1.5 font-semibold whitespace-nowrap" asChild>
+-                    <Link to={card.previewTo}>
+-                      <Eye size={14} />
+-                      Preview
+-                    </Link>
+-                  </Button>
+-                  <Button
+-                    size="sm"
+-                    className="h-9 gap-1.5 font-semibold whitespace-nowrap"
+-                    onClick={() => handleViewPapers(card.papersTo)}
+-                  >
+-                    <ArrowRight size={14} />
+-                    View Papers
+-                  </Button>
++                  {card.practiceTo && (
++                    <Button size="sm" variant="outline" className="h-9 gap-1.5 font-semibold whitespace-nowrap" asChild>
++                      <Link to={card.practiceTo}>
++                        <ArrowRight size={14} />
++                        Open practice hub
++                      </Link>
++                    </Button>
++                  )}
++                  {card.papersTo && (
++                    <Button
++                      size="sm"
++                      className="h-9 gap-1.5 font-semibold whitespace-nowrap"
++                      asChild
++                    >
++                      <Link to={card.papersTo}>
++                        <ArrowRight size={14} />
++                        View catalogue
++                      </Link>
++                    </Button>
++                  )}
+                 </div>
+               </CardContent>
+             </Card>
