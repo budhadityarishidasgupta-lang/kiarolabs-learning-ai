@@ -52,7 +52,10 @@ const pins = {
   "src/lib/printablePurchaseReadiness.ts": ["34534b4de3bed68c7da7cac83c101ab4fb81e12c", "27530f9ff5eb2052eb02fd87d38e69828728c4b2"],
   "src/lib/printablePapersData.ts": ["b26c28c9dc1979135c284d24eadce1ddbb793326", "b26c28c9dc1979135c284d24eadce1ddbb793326"],
   "src/components/practice/PrintableSamplePreviewModal.tsx": ["cf7476704ba30256293b32ac5f7be869ff3783d7", "cf7476704ba30256293b32ac5f7be869ff3783d7"],
-  "src/lib/purchaseIntent.ts": ["3fee69ef528bc3ff5008beaa854e7310529c3982", "3fee69ef528bc3ff5008beaa854e7310529c3982"]
+  "src/lib/purchaseIntent.ts": ["3fee69ef528bc3ff5008beaa854e7310529c3982", "3fee69ef528bc3ff5008beaa854e7310529c3982"],
+  "src/components/Navbar.tsx": ["f301b081e4193d00171ad4e37bc1b69259e47d30", "59c54597a93d8bbbdf3daf29d34c5469ea442f40"],
+  "src/lib/navConfig.ts": ["c948dbcdda4fb194e72a390de85247a9c5e1d8a4", "c948dbcdda4fb194e72a390de85247a9c5e1d8a4"],
+  "src/components/layouts/ProductLayout.tsx": ["04d44d0e4fc3cfc780f3ba1ac8acb8012080e35b", "04d44d0e4fc3cfc780f3ba1ac8acb8012080e35b"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -2611,5 +2614,162 @@ async function checkoutEnv45(src,role){
   assert.equal(vm.runInNewContext(callback,{window:{open:()=>assert.fail("no external open")}})({gumroadUrl:fakeCheckout}),undefined);repair++;
   assert.ok(patched[sampleModalPath].includes("disabled={!paper || continueDisabled}"));
   assert.ok(patched["src/App.tsx"].includes('path="/printable-papers" element={<PrintablePapers />}')&&patched["src/App.tsx"].includes('path="/printable-papers/:subject" element={<PrintablePapersSubject />}')&&patched["src/App.tsx"].includes('path="/printable-papers/:subject/:setId" element={<PrintablePapersSet />}'));repair++;
+}
+
+// Shared navigation is a UI hint only, but it must not advertise an
+// unverified principal/admin or clear a replacement account.
+const navbarPath46="src/components/Navbar.tsx", navConfigPath46="src/lib/navConfig.ts";
+const navModule46=new vm.SourceTextModule(stripTypeScriptTypes(original[navConfigPath46]));
+await navModule46.link(()=>assert.fail("unexpected navigation import"));await navModule46.evaluate();
+const navConfig46=navModule46.namespace;
+function navProjection46(src,context,old=false){
+  const text=src[navbarPath46],start=text.indexOf(old?"  const isLoggedIn =":"  const hasCurrentToken ="),
+    end=text.indexOf("\n\n",start),g=text.indexOf("  const groups = visibleNav(");
+  assert.ok(start>=0&&end>start&&g>=0);
+  const defs=text.slice(start,end),groupsDef=text.slice(g,text.indexOf("\n",g));
+  return plain(vm.runInNewContext(defs+"\n"+groupsDef+"\n({isLoggedIn,isAdminUser,groups:groups.map(g=>g.label)})",
+    {...context,visibleNav:navConfig46.visibleNav,PUBLIC_NAV:navConfig46.PUBLIC_NAV,AUTH_NAV:navConfig46.AUTH_NAV}));
+}
+function navEffect46(p){
+  const events=[],nav=[],dropdown=[],mobile=[],scroll=[],timers=[];
+  const token=p.a.getToken(),revision=p.a.getSessionRevision(),session=p.a.bindUatSession(token,revision);
+  let cleanup,role=null;
+  const c={token,revision,session,verifyUatSessionIdentity:p.b.verifyUatSessionIdentity,fetchMe:p.api.fetchMe,
+    setVerifiedRole:r=>{role=r;events.push(r);},useEffect:f=>{cleanup=f();},
+    logout:p.a.logout,navigate:x=>nav.push(x),setOpenDropdown:x=>dropdown.push(x),setMobileOpen:x=>mobile.push(x),
+    setTimeout:f=>timers.push(f),document:{getElementById:id=>({scrollIntoView:opts=>scroll.push([id,opts])})}};
+  const text=patched[navbarPath46];
+  const logoutStart=text.indexOf("  function handleLogout()"),logoutEnd=text.indexOf("\n\n",logoutStart);
+  const childStart=text.indexOf("  const handleChildNav ="),childEnd=text.indexOf("\n\n  const groups",childStart);
+  assert.ok(logoutStart>=0&&logoutEnd>logoutStart&&childStart>=0&&childEnd>childStart);
+  const logout=vm.runInNewContext(text.slice(logoutStart,logoutEnd)+"\nhandleLogout",c);
+  const child=vm.runInNewContext(stripTypeScriptTypes(text.slice(childStart,childEnd)+"\nhandleChildNav"),c);
+  return {events,nav,dropdown,mobile,scroll,timers,logout,child,
+    project:()=>navProjection46(patched,{token,session,verifiedRole:role}),
+    run:()=>runMockEffect(text,c,"  }, [token, revision, session]"),cancel:()=>cleanup?.(),session};
+}
+const publicGroups46=plain(navConfig46.visibleNav(navConfig46.PUBLIC_NAV).map(x=>x.label));
+const authGroups46=plain(navConfig46.visibleNav(navConfig46.AUTH_NAV).map(x=>x.label));
+function expectProjection46(view,role){
+  const expected={isLoggedIn:role!==null,isAdminUser:role==="admin",groups:role===null?publicGroups46:authGroups46};
+  assert.deepEqual(view,expected);
+}
+{
+  for(const [role,address,admin] of [["student",email,false],["teacher",email,false],["student",legacyEmail,true],["admin",email,true]]){
+    const p=await load(original);seed(p,role,address);
+    // The original token/role/legacy-email values alone produced auth UI.
+    const view=navProjection46(original,{getToken:p.a.getToken,isAdmin:p.b.isAdmin},true);
+    assert.deepEqual(view,{isLoggedIn:true,isAdminUser:admin,groups:authGroups46});baseline++;
+  }
+  const p=await load(original);seed(p,"admin",email);
+  const old=original[navbarPath46],start=old.indexOf("  function handleLogout()"),end=old.indexOf("\n\n",start),paths=[];
+  const oldHandler=vm.runInNewContext(old.slice(start,end)+"\nhandleLogout",{logout:p.a.logout,navigate:x=>paths.push(x)});
+  p.a.storeToken("replacement-synthetic-token");oldHandler();
+  assert.equal(p.a.getToken(),null);assert.deepEqual(paths,["/"]);baseline++;
+  const intermediate=await load(patched);seed(intermediate,"student",email);
+  const view=navProjection46(original,{getToken:intermediate.a.getToken,isAdmin:intermediate.b.isAdmin},true);
+  assert.equal(view.isLoggedIn,true);assert.equal(view.isAdminUser,false);baseline++;
+}
+for(const role of ["student","teacher","admin"]){
+  const calls=[];
+  const p=await load(enabled,testOrigin,async(u,o)=>{
+    calls.push(new URL(u).pathname);
+    assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+    assert.equal(o.credentials,"omit");assert.equal(o.redirect,"error");
+    return {ok:true,json:async()=>identity(role)};
+  });
+  // Cached role deliberately contradicts the actual server response.
+  seed(p,role==="admin"?"student":"admin",legacyEmail);
+  const n=navEffect46(p);
+  expectProjection46(n.project(),null);n.run();await tick();await tick();
+  assert.deepEqual(n.events,[role]);expectProjection46(n.project(),role);
+  assert.deepEqual(calls,["/me"]);repair++;
+  // Replacing a session invalidates rendered auth state without trusting
+  // its previously verified role, even before a fresh component mounts.
+  p.a.storeToken("replacement-synthetic-token");
+  expectProjection46(n.project(),null);
+  n.logout();assert.equal(p.a.getToken(),"replacement-synthetic-token");assert.deepEqual(n.nav,[]);repair++;
+}
+for(const mode of ["anonymous","disabled","stale-before-start","http-error","transport","body-rejected","invalid-role","missing-email","spaced-email","null-body"]){
+  const calls=[];
+  const p=await load(mode==="disabled"?patched:enabled,testOrigin,async(u,o)=>{
+    calls.push(new URL(u).pathname);assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+    if(mode==="transport")throw Error("synthetic transport outage");
+    return {ok:mode!=="http-error",json:async()=>{
+      if(mode==="body-rejected")throw Error("synthetic malformed body");
+      if(mode==="null-body")return null;
+      if(mode==="missing-email")return {role:"admin"};
+      if(mode==="spaced-email")return identity("admin"," "+email);
+      return identity(mode==="invalid-role"?"owner":"admin");
+    }};
+  });
+  if(mode!=="anonymous")seed(p,"admin",legacyEmail);
+  const n=navEffect46(p);if(mode==="stale-before-start")p.a.storeToken("new-synthetic-token");
+  n.run();await tick();await tick();expectProjection46(n.project(),null);assert.deepEqual(n.events,[]);
+  assert.deepEqual(calls,["anonymous","disabled","stale-before-start"].includes(mode)?[]:["/me"]);repair++;
+  if(!["anonymous","stale-before-start"].includes(mode)){
+    // An unverified current token remains safely clearable.
+    n.logout();assert.equal(p.a.getToken(),null);assert.deepEqual(n.nav,["/"]);repair++;
+  }
+}
+for(const timing of ["response","body"]){
+  for(const mode of ["logout","replacement","aba","cross-tab-replacement","cross-tab-aba","cross-tab-clear","unmounted"]){
+    const d=deferred(),calls=[];
+    const p=await load(enabled,testOrigin,async(u,o)=>{
+      calls.push(new URL(u).pathname);assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+      return timing==="response"?d.promise:{ok:true,json:()=>d.promise};
+    });
+    seed(p,"admin",legacyEmail);const n=navEffect46(p);n.run();await tick();
+    if(mode==="logout")p.a.logout();
+    if(mode==="replacement")p.a.storeToken("new-synthetic-token");
+    if(mode==="aba"){const t=p.a.getToken();p.a.logout();p.a.storeToken(t);}
+    if(mode==="cross-tab-replacement")p.dispatchStorage("access_token","new-synthetic-token");
+    if(mode==="cross-tab-aba"){const t=p.a.getToken();p.dispatchStorage("access_token","new-synthetic-token");p.dispatchStorage("access_token",t);}
+    if(mode==="cross-tab-clear")p.dispatchStorage(null,null);
+    if(mode==="unmounted")n.cancel();
+    const result=identity("admin");
+    d.resolve(timing==="response"?{ok:true,json:async()=>result}:result);
+    await tick();await tick();
+    assert.deepEqual(n.events,[]);expectProjection46(n.project(),null);assert.deepEqual(calls,["/me"]);repair++;
+    if(mode!=="unmounted"){
+      const after=p.a.getToken();n.logout();
+      assert.equal(p.a.getToken(),after);assert.deepEqual(n.nav,[]);repair++;
+    }
+  }
+}
+{
+  // Exercise actual navigation callbacks against observed local config:
+  // normal hash and direct routes still work, stale callbacks and delayed
+  // scroll never act on another principal.
+  const child=navConfig46.PUBLIC_NAV.find(g=>g.label==="Printable Papers").children.find(c=>c.to==="#maths-sets");
+  const direct=navConfig46.PUBLIC_NAV.find(g=>g.label==="Printable Papers").children.find(c=>c.to==="/printable-papers");
+  const p=await load(patched);seed(p,"student",email);const n=navEffect46(p);
+  n.child(direct);n.child(child);
+  assert.deepEqual(n.nav,["/printable-papers","/printable-papers#maths-sets"]);
+  assert.deepEqual(n.dropdown,[null,null]);assert.deepEqual(n.mobile,[false,false]);
+  assert.equal(n.timers.length,1);n.timers[0]();
+  assert.deepEqual(plain(n.scroll),[["maths-sets",{behavior:"smooth",block:"start"}]]);repair++;
+  n.child(child);assert.equal(n.timers.length,2);
+  p.dispatchStorage("access_token","replacement-synthetic-token");
+  n.timers[1]();n.child(direct);n.logout();
+  assert.equal(n.scroll.length,1);assert.equal(n.nav.length,3);assert.equal(p.a.getToken(),"replacement-synthetic-token");repair++;
+  // A genuinely anonymous public navigation link remains usable and does
+  // not attempt an account action.
+  const anonymous=await load(patched);const anon=navEffect46(anonymous);
+  anon.child(direct);anon.child(child);anon.timers[0]();anon.logout();
+  assert.deepEqual(anon.nav,["/printable-papers","/printable-papers#maths-sets"]);assert.equal(anon.scroll.length,1);repair++;
+}
+{
+  const src=patched[navbarPath46];
+  assert.ok(src.includes("useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision)")&&src.includes("<NavbarContent key={revision} revision={revision} />"));
+  assert.ok(src.includes('useState<"student" | "teacher" | "admin" | null>(null)'));
+  assert.ok(src.includes("verifyUatSessionIdentity(token, fetchMe, current)")&&src.includes("if (current() && identity)"));
+  assert.equal((src.match(/\{isLoggedIn && isAdminUser && \(/g)||[]).length,2);
+  assert.equal((src.match(/\{hasCurrentToken \? \(/g)||[]).length,2);
+  assert.equal((src.match(/to=\{isLoggedIn \? "\/dashboard" : "\/login"\}/g)||[]).length,2);
+  assert.ok(!/isAdmin\(|getUserRole\(|getUserEmail\(|localStorage|sessionStorage|\/account\?tab=register|to="\/account"|window\.open|\bfetch\(/.test(src));
+  assert.ok(patched["src/components/layouts/ProductLayout.tsx"].includes("<Navbar />"));
+  assert.ok(patched["src/App.tsx"].includes('path="/admin" element={<Admin />}')&&patched["src/App.tsx"].includes('path="/login" element={<Login />}'));
+  repair++;
 }
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");

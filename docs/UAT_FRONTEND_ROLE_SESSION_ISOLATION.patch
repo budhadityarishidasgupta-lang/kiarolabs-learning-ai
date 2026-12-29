@@ -8452,3 +8452,144 @@ diff --git a/src/lib/printablePurchaseReadiness.ts b/src/lib/printablePurchaseRe
    return false;
  }
  
+diff --git a/src/components/Navbar.tsx b/src/components/Navbar.tsx
+--- a/src/components/Navbar.tsx
++++ b/src/components/Navbar.tsx
+@@ -1,21 +1,53 @@
+-import { useState, useRef, useEffect } from "react";
++import { useState, useRef, useEffect, useSyncExternalStore } from "react";
+ import { Link, useNavigate } from "react-router-dom";
+ import { Button } from "@/components/ui/button";
+ import { ChevronDown, Menu, X, Shield } from "lucide-react";
+ import kiaroLogo from "@/assets/kiarolabs-logo.png";
+-import { getToken, logout } from "@/lib/auth";
+-import { isAdmin } from "@/lib/access";
++import { bindUatSession, getToken, getSessionRevision, logout, subscribeSessionRevision } from "@/lib/auth";
++import { verifyUatSessionIdentity } from "@/lib/access";
++import { fetchMe } from "@/lib/api";
+ import { PUBLIC_NAV, AUTH_NAV, visibleNav, type NavGroup, type NavChild } from "@/lib/navConfig";
+ 
+ const Navbar = () => {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <NavbarContent key={revision} revision={revision} />;
++};
++
++function NavbarContent({ revision }: { revision: number }) {
+   const [mobileOpen, setMobileOpen] = useState(false);
+   const [openDropdown, setOpenDropdown] = useState<string | null>(null);
+   const dropdownsRef = useRef<HTMLDivElement>(null);
+   const navigate = useNavigate();
+-  const isLoggedIn = !!getToken();
+-  const isAdminUser = isLoggedIn && isAdmin();
++  const [token] = useState(getToken);
++  const [session] = useState(() => bindUatSession(token, revision));
++  const [verifiedRole, setVerifiedRole] = useState<"student" | "teacher" | "admin" | null>(null);
++
++  // Only a live identity response for the current token/revision may select
++  // authenticated navigation. No cached role or nonempty token is authority.
++  // This is a UI hint; protected routes and the backend still authorize access.
++  useEffect(() => {
++    let cancelled = false;
++    const current = () => !cancelled && session.isCurrent();
++    if (!token || !current()) return;
++    (async () => {
++      try {
++        const identity = await verifyUatSessionIdentity(token, fetchMe, current);
++        if (current() && identity) setVerifiedRole(identity.role);
++      } catch {
++        // Keep public navigation on an unavailable or rejected identity.
++      }
++    })();
++    return () => { cancelled = true; };
++  }, [token, revision, session]);
++
++  const hasCurrentToken = !!token && session.isCurrent();
++  const isLoggedIn = hasCurrentToken && verifiedRole !== null;
++  const isAdminUser = isLoggedIn && verifiedRole === "admin";
+ 
++  // An unverified current token may still be cleared. An old callback must
++  // never clear a replacement account or act on a revoked session.
+   function handleLogout() {
++    if (!session.isCurrent()) return;
+     logout();
+     navigate("/");
+   }
+@@ -32,12 +64,14 @@
+   }, []);
+ 
+   const handleChildNav = (child: NavChild) => {
++    if (token && !session.isCurrent()) return;
+     setOpenDropdown(null);
+     setMobileOpen(false);
+     if (child.to.startsWith("#") && child.parentPath) {
+       const hash = child.to.slice(1);
+       navigate(`${child.parentPath}#${hash}`);
+       setTimeout(() => {
++        if (token && !session.isCurrent()) return;
+         const el = document.getElementById(hash);
+         if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+       }, 100);
+@@ -119,12 +153,12 @@
+               </Link>
+             </>
+           )}
+-          {isLoggedIn ? (
++          {hasCurrentToken ? (
+             <button onClick={handleLogout} className={linkClass}>
+               Logout
+             </button>
+           ) : (
+-            <Link to="/account" className={linkClass}>
++            <Link to="/login" className={linkClass}>
+               Login
+             </Link>
+           )}
+@@ -137,8 +171,8 @@
+             asChild
+             className="hidden sm:inline-flex h-11 px-6 text-sm font-semibold shadow-sm hover:shadow-md hover:-translate-y-0.5 transition-all"
+           >
+-            <Link to={isLoggedIn ? "/dashboard" : "/account"}>
+-              {isLoggedIn ? "Open dashboard" : "Get started"}
++            <Link to={isLoggedIn ? "/dashboard" : "/login"}>
++              {isLoggedIn ? "Open dashboard" : "Sign in"}
+             </Link>
+           </Button>
+ 
+@@ -181,7 +215,7 @@
+                 Admin
+               </Link>
+             )}
+-            {isLoggedIn ? (
++            {hasCurrentToken ? (
+               <button
+                 onClick={() => { setMobileOpen(false); handleLogout(); }}
+                 className="py-2.5 text-left text-sm font-medium text-foreground"
+@@ -190,16 +224,16 @@
+               </button>
+             ) : (
+               <Link
+-                to="/account"
++                to="/login"
+                 onClick={() => setMobileOpen(false)}
+                 className="py-2.5 text-sm font-medium text-foreground"
+               >
+-                Login / Account
++                Sign in
+               </Link>
+             )}
+             <Button size="lg" asChild className="mt-3 w-full font-semibold sm:hidden">
+-              <Link to={isLoggedIn ? "/dashboard" : "/account"} onClick={() => setMobileOpen(false)}>
+-                {isLoggedIn ? "Open dashboard" : "Get started"}
++              <Link to={isLoggedIn ? "/dashboard" : "/login"} onClick={() => setMobileOpen(false)}>
++                {isLoggedIn ? "Open dashboard" : "Sign in"}
+               </Link>
+             </Button>
+           </div>
+@@ -207,6 +241,6 @@
+       )}
+     </nav>
+   );
+-};
++}
+ 
+ export default Navbar;
