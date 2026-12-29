@@ -480,6 +480,36 @@ class StudentReplyTests(unittest.TestCase):
             self.assert_fallback(invoke(provider=Mock(return_value=proposal), review=review))
             review.assert_not_called()
 
+    def test_external_navigation_and_contact_targets_blocked_in_both_fields(self):
+        targets = (
+            "Try ftp://example.invalid/resource", "Use [a guide](//example.invalid/guide)",
+            "Try mailto:coach@example.invalid", "Go to example.invalid/help",
+            "Send a message to coach@example.invalid", "See [help](javascript:undefined)",
+            "Open //example.invalid/guide", "Use custom+app://example.invalid/resource",
+            "Try ＦＴＰ：／／example.invalid/resource", "Contact tel:0000000000",
+            "Try data:text/plain,example", "Use [a local guide](/example)",
+        )
+        for target in targets:
+            for message, follow_up in ((target, ""), ("Think carefully.", target)):
+                with self.subTest(target=target, follow_up=bool(follow_up)):
+                    proposal = CoachReply(Mode.HINT, "932", message, follow_up)
+                    review = Mock(return_value=True)
+                    admission = Mock(return_value=True)
+                    self.assert_fallback(invoke(provider=Mock(return_value=proposal), review=review,
+                                                admit_call=admission))
+                    review.assert_not_called()
+                    admission.assert_called_once_with(ProviderCallStage.COACH, *SCOPE)
+
+    def test_ordinary_plain_text_punctuation_remains_available(self):
+        for text in ("Try: listen carefully, then select the next sound.",
+                     "Think about the clue (read it twice).",
+                     "Compare the two sounds. Which is closer?", "Try again in 2.5 seconds.",
+                     "Look at the first part / second part."):
+            proposal = CoachReply(Mode.HINT, "932", text)
+            review = Mock(return_value=True)
+            self.assertEqual(invoke(provider=Mock(return_value=proposal), review=review), proposal)
+            review.assert_called_once()
+
     def test_explicit_foreign_answer_and_internal_metadata_denied_before_review(self):
         # Offline test oracle only: use actual approved rows. Runtime must
         # still read exactly the selected lesson, including on rejected replies.

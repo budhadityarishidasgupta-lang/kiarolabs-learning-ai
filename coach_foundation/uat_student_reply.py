@@ -89,13 +89,30 @@ def _compact(text: str) -> str:
     return "".join(char for char in _normalized(text) if char.isalnum())
 
 
+# The student receives plain coaching text, not navigation/contact targets.
+# Block explicit URI and Markdown-link forms even if a future renderer would
+# make them clickable; bare domain/email strings are also not coaching text.
+# This intentionally conservative detector is not a general URL parser or a
+# substitute for independent semantic/child-safety review.
+_EXTERNAL_TARGET = re.compile(
+    r"\b[a-z][a-z0-9+.-]*://"
+    r"|(?<!\w)(?:mailto|tel|sms|mms|data|javascript|vbscript|file|blob|intent|magnet|geo|ipfs|ipns|about)\s*:"
+    r"|(?<![\w/])//[^\s/]"
+    r"|\[[^\]\n]*\]\s*\("
+    r"|(?<![\w.-])[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,63}\b"
+    r"|(?<![\w.-])[a-z0-9._%+-]+@[a-z0-9.-]+"
+)
+
+
 def _plain(text: str) -> bool:
     # Plain text only; fail closed on controls, bidi/format characters,
-    # markup or external-link schemes. The eventual UI must render as text.
+    # markup and explicit external navigation/contact targets. The eventual
+    # UI must still render as plain text with no linkification.
     lowered = _normalized(text)
     return (
         all(char == "\n" or not unicodedata.category(char).startswith("C") for char in lowered)
         and not any(marker in lowered for marker in ("<", ">", "http://", "https://", "www.", "```"))
+        and _EXTERNAL_TARGET.search(lowered) is None
     )
 
 
