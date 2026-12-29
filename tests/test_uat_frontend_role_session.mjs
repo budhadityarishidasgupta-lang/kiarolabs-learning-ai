@@ -35,7 +35,9 @@ const pins = {
   "src/App.tsx": ["a03f9e4dc580ab0c8ba05028659c9d3c8d51113e", "53dc6ffac32376de79d56b7390c087a863d99954"],
   "src/pages/PrintableUpload.tsx": ["691cd9828ab7b771819fef66b0aabf0a400b532d", "4722cd8c6d5320dc48b04d418908dc7bc4cac231"],
   "src/pages/DashboardInsights.tsx": ["79746953f1d4407e436208e861b5315cb2590fd6", "f4b9a8f6e743bfe9396adcf2a96ba14797d51f56"],
-  "src/pages/MyModules.tsx": ["a325e6fc5380c116062b6ff50aab4363c731707e", "561f234ac30a870fcd75679a586adabcfee3bc3a"]
+  "src/pages/MyModules.tsx": ["a325e6fc5380c116062b6ff50aab4363c731707e", "561f234ac30a870fcd75679a586adabcfee3bc3a"],
+  "src/pages/MathsMockTest.tsx": ["385c279287aab3979e46ff75aa6e2070ec297631", "79db0ac87ecb7944ac7196a70caea7cff11808b8"],
+  "src/pages/MockExams.tsx": ["7182a5c2a2e88ac2cd54fd9357d09a35d9c71e9e", "2bae62ad322e292f1735755f25749ccf5e042fdf"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -1819,4 +1821,235 @@ for(const mode of ["success","locked","unknown","empty","bad-shape","invalid-wor
   assert.equal(h.events.filter(([k,v])=>k==="Recommend"&&v).length,mode==="success"?1:0);repair++;
 }
 
+// Maths mock catalogue and attempt isolation: actual original + staged callbacks,
+// source-observed endpoint and fields, synthetic data only. No real API calls.
+const mockPath="src/pages/MathsMockTest.tsx", catalogPath="src/pages/MockExams.tsx";
+const paper="synthetic-paper", otherPaper="other-synthetic-paper";
+const mockRow={test_id:paper,paper_name:"Synthetic maths paper",is_unlocked:true,access:"full",subject:"maths"};
+const mockQs=[{question_id:"q1",stem:"Synthetic question 1",options:["a","b"],correct_option:"B"},
+  {question_id:"q2",stem:"Synthetic question 2",options:["c","d"],correct_option:"A"}];
+const startPayload=(mode="full")=>({test_id:paper,access_mode:mode,questions:mockQs,preview_question_limit:2});
+function runMockEffect(source,c,dependency){
+  const start=source.indexOf("  useEffect(() => {"),end=source.indexOf(");",source.indexOf(dependency,start))+2;
+  assert.ok(start>=0&&end>start,"exact mock effect");
+  vm.runInNewContext(stripTypeScriptTypes(source.slice(start,end)),c);
+}
+{
+  // Original shared localStorage keys used in both pages, including answers.
+  const p=await load(original);seed(p,"student");
+  const saved={test_id:paper,test_name:"Previous synthetic account",current_question_index:1,selected_answers:{q2:"A"}};
+  p.storage.setItem("math_test_session",JSON.stringify(saved));
+  for(const path of [mockPath,catalogPath]){
+    const get=vm.runInNewContext(extractPlain(original[path],"loadSession"),{localStorage:p.storage,SESSION_KEY:"math_test_session"});
+    assert.deepEqual(plain(get()),saved);baseline++;
+  }
+  const events=[],urls=[];
+  const oldMock={getToken:p.a.getToken,API_BASE:"https://synthetic.invalid",testId:null,requestedMode:"full",
+    buildStartUrl:id=>"/start?test_id="+id,resumeApplied:{current:false},
+    loadSession:()=>saved,fetch:async(url)=>{urls.push(url);return {ok:true,json:async()=>url.endsWith("/tests")?[mockRow]:{questions:mockQs,access_mode:"denied"}}},
+    useEffect:f=>f(),console:{log:()=>{}},
+    setActiveTestId:v=>events.push(["id",v]),setServerAccessMode:v=>events.push(["mode",v]),
+    setPreviewQuestionLimit:()=>{},setQuestions:v=>events.push(["questions",v]),setAnswers:v=>events.push(["answers",v]),
+    setCurrentIdx:v=>events.push(["idx",v]),setError:v=>events.push(["error",v]),setLoading:()=>{}};
+  runMockEffect(original[mockPath],oldMock,"  }, [testId, requestedMode]");
+  await tick();await tick();
+  assert.ok(urls[1].endsWith(paper));assert.equal(events.find(([key])=>key==="id")[1],paper);baseline++;
+  assert.equal(events.find(([key])=>key==="mode")[1],"full");baseline++;
+  assert.deepEqual(plain(events.find(([key])=>key==="answers")[1]),saved.selected_answers);baseline++;
+  const result=[],calls=[];
+  const ctx={questions:mockQs,answers:{q1:"B"},activeTestId:paper,testId:paper,totalQ:2,getToken:p.a.getToken,
+    API_BASE:"https://synthetic.invalid",fetch:async()=>{calls.push(1);throw Error("synthetic transport loss");},
+    clearSession:()=>p.storage.removeItem("math_test_session"),setSubmitting:()=>{},setError:()=>{},setResult:v=>result.push(v)};
+  const submit=vm.runInNewContext(extractHandler(original[mockPath],"handleSubmit"),ctx);
+  await Promise.all([submit(),submit()]);
+  assert.equal(calls.length,2);baseline++;
+  assert.deepEqual(plain(result),[{score:1,total:2},{score:1,total:2}]);baseline++;
+  assert.equal(p.storage.getItem("math_test_session"),null);baseline++;
+}
+function mockParsers(){
+  const parserContext={OPTION_LETTERS:["A","B","C","D","E"]};
+  const get=(source,name)=>vm.runInNewContext(extractPlain(source,name),parserContext);
+  const parseCatalog=get(patched[catalogPath].replace("export function readMathMockCatalog","function readMathMockCatalog"),"readMathMockCatalog");
+  const parseStart=get(patched[mockPath],"readMathMockStart"),parseGrade=get(patched[mockPath],"readMathMockGrade");
+  return {parseCatalog,parseStart,parseGrade};
+}
+const {parseCatalog,parseStart,parseGrade}=mockParsers();
+{
+  for(const raw of [null,{}, {tests:null},[null],[{}],[{...mockRow,test_id:" "}],[{...mockRow,paper_name:null}],
+    [mockRow,mockRow],[{...mockRow,subject:"spelling"}],[{...mockRow,subject:3}],[{...mockRow,test_id:" x"}]]){
+    assert.equal(parseCatalog(raw),null);repair++;
+  }
+  assert.deepEqual(plain(parseCatalog({tests:[]})),[]);repair++;
+  assert.equal(parseCatalog({tests:[mockRow]})[0].full,true);repair++;
+  for(const row of [{...mockRow,is_unlocked:false},{...mockRow,access:"locked"},
+    {...mockRow,is_unlocked:undefined,access:undefined},{...mockRow,is_unlocked:"true",access:"full"},
+    {...mockRow,is_unlocked:true,access:"preview"}]){
+    assert.equal(parseCatalog([row])[0].full,false);repair++;
+  }
+  assert.equal(parseCatalog([{...mockRow,access:undefined}])[0].full,true);repair++;
+  assert.equal(parseCatalog([{...mockRow,is_unlocked:undefined}])[0].full,true);repair++;
+  assert.equal(parseCatalog([{...mockRow,is_unlocked:false,access:"locked",is_completed:true}])[0].completed,undefined);repair++;
+  for(const raw of [null,{}, {...startPayload(),test_id:otherPaper},{...startPayload(),access_mode:"denied"},
+    {...startPayload(),access_mode:undefined},{...startPayload(),questions:[]},{...startPayload(),questions:[mockQs[0],mockQs[0]]},
+    ...[{question_id:" "},{question_id:" q"},{options:["a",""]},{options:["a"]},{options:["a","b","c","d","e","f"]},
+       {options:[1,2]},{correct_option:"C"},{stem:" "},{question_id:7}].map(m=>({...startPayload(),questions:[{...mockQs[0],...m}]}))]){
+    assert.equal(parseStart(raw,paper,"full"),null);repair++;
+  }
+  assert.deepEqual(plain(parseStart(startPayload(),paper,"full")),mockQs);repair++;
+  for(const limit of [undefined,0,-1,1,1.5,"2"]){
+    assert.equal(parseStart({...startPayload("preview"),preview_question_limit:limit},paper,"preview"),null);repair++;
+  }
+  const preview=parseStart(startPayload("preview"),paper,"preview");
+  assert.equal(preview.length,2);assert.equal(preview[0].correct_option,undefined);repair++;
+  assert.equal(parseStart(startPayload(),paper,"preview"),null);repair++;
+  for(const value of [null,{}, {score:0}, {score:"1",total:2},{score:1,total:"2"},{score:3,total:2},
+    {score:-1,total:2},{score:0.5,total:2},{score:1,total:3},{score:1,total:0}]){
+    assert.equal(parseGrade(value,2),null);repair++;
+  }
+  for(const score of [0,1,2]){assert.deepEqual(plain(parseGrade({score,total:2},2)),{score,total:2});repair++;}
+}
+function mockEnv(p,path,opts={}){
+  const source=patched[path],events=[],token=p.a.getToken(),revision=p.a.getSessionRevision();
+  let cleanup;
+  const mounted={current:false},session=p.a.bindUatSession(token,revision),ready={current:null};
+  const c={API_BASE:p.api.API_BASE,apiFetch:p.api.apiFetch,fetchMe:p.api.fetchMe,verifyUatSessionIdentity:p.b.verifyUatSessionIdentity,
+    token,revision,session,getToken:p.a.getToken,getSessionRevision:p.a.getSessionRevision,
+    mounted,live:()=>mounted.current&&session.isCurrent(),ready,claimed:{current:false},confirmed:{current:false},retryClaimed:{current:false},
+    testId:opts.testId===undefined?paper:opts.testId,mode:opts.mode===undefined?"full":opts.mode,
+    requestedMode:opts.mode==="preview"?"preview":"full",isPreviewExperience:opts.mode==="preview",
+    readMathMockCatalog:parseCatalog,readMathMockStart:parseStart,readMathMockGrade:parseGrade,OPTION_LETTERS:["A","B","C","D","E"],
+    useEffect:f=>{cleanup=f()},navigate:v=>events.push(["Navigate",v]),onRetry:()=>events.push(["Retry",true]),
+    setMathTests:v=>events.push(["Catalogue",v]),setMathLoading:v=>events.push(["CatalogueLoading",v]),
+    setQuestions:v=>{events.push(["Questions",v]);c.questions=v;c.totalQ=v.length;c.currentQ=v[0];},
+    setTestName:v=>events.push(["Name",v]),setError:v=>events.push(["Error",v]),setLoading:v=>events.push(["Loading",v]),
+    setSubmitting:v=>events.push(["Submitting",v]),setResult:v=>events.push(["Result",v]),
+    setAnswers:f=>{c.answers=f(c.answers);c.answeredCount=Object.keys(c.answers).length;},
+    setCurrentIdx:v=>events.push(["Index",v]),questions:[],answers:{},totalQ:0,answeredCount:0};
+  if(path===mockPath){
+    for(const name of ["live","active"]){
+      const expression=source.match(new RegExp("^  const "+name+" = (.+);$","m"))?.[1];
+      assert.ok(expression,name);c[name]=vm.runInNewContext(expression,c);
+    }
+  }
+  const fn=name=>vm.runInNewContext(extractHandler(source,name),c);
+  return {c,events,run:()=>runMockEffect(source,c,path===mockPath?"  }, [token, revision, testId, mode, navigate]":"  }, [token, revision]"),
+    cancel:()=>cleanup?.(),submit:()=>fn("handleSubmit")(),retry:()=>fn("handleRetry")(),
+    choose:v=>fn("selectOption")(v),move:v=>fn("moveTo")(v)};
+}
+for(const mode of ["student","teacher","admin","anonymous","stale-anonymous","disabled","invalid-identity","me-error","me-late",
+  "catalogue-response-late","catalogue-body-late","catalogue-aba","catalogue-error","malformed","empty","cancelled","transport"]){
+  const d=deferred(),calls=[];
+  const p=await load(mode==="disabled"?patched:enabled,testOrigin,async (u,o)=>{
+    const path=new URL(u).pathname;calls.push(path);assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+    if(path==="/me")return {ok:mode!=="me-error",json:()=>mode==="me-late"?d.promise:Promise.resolve(identity(mode==="invalid-identity"?"owner":["student","teacher","admin"].includes(mode)?mode:"student"))};
+    assert.equal(path,"/practice/math/tests");
+    if(mode==="transport")throw Error("synthetic outage");
+    if(mode==="catalogue-response-late")return d.promise;
+    return {ok:mode!=="catalogue-error",json:()=>["catalogue-body-late","catalogue-aba","cancelled"].includes(mode)?d.promise:
+      Promise.resolve(mode==="malformed"?{}:mode==="empty"?[]:[mockRow])};
+  });
+  p.storage.setItem("math_test_session","previous synthetic legacy bytes");
+  if(!mode.includes("anonymous"))seed(p,"student");
+  const h=mockEnv(p,catalogPath);if(mode==="stale-anonymous")p.a.storeToken("replacement");
+  h.run();await tick();
+  if(mode.endsWith("late"))p.a.storeToken("replacement");
+  if(mode==="catalogue-aba"){const t=p.a.getToken();p.a.logout();p.a.storeToken(t);}
+  if(mode==="cancelled")h.cancel();
+  d.resolve(mode==="me-late"?identity("student"):mode==="catalogue-response-late"?{ok:true,json:async()=>[mockRow]}:[mockRow]);
+  await tick();await tick();
+  const count=h.events.filter(([k])=>k==="Catalogue").length;
+  assert.equal(count,["student","teacher","admin","empty"].includes(mode)?1:0,mode);
+  const noCall=["anonymous","stale-anonymous","disabled"].includes(mode),onlyMe=["invalid-identity","me-error","me-late"].includes(mode);
+  assert.deepEqual(calls,noCall?[]:onlyMe?["/me"]:["/me","/practice/math/tests"],mode);
+  assert.equal(p.storage.getItem("math_test_session"),"previous synthetic legacy bytes");repair++;
+}
+for(const mode of ["full","preview","anonymous","stale-anonymous","disabled","missing-id","invalid-mode","invalid-identity","me-error",
+  "me-late","catalogue-late","catalogue-body-late","catalogue-error","missing-paper","duplicate-paper","locked",
+  "start-response-late","start-body-late","start-aba","cancelled","start-403","start-error","start-transport","wrong-paper","wrong-mode","bad-questions",
+  "oversized-preview"]){
+  const d=deferred(),calls=[];
+  const requestedMode=["preview","oversized-preview"].includes(mode)?"preview":"full";
+  const p=await load(mode==="disabled"?patched:enabled,testOrigin,async(u,o)=>{
+    const url=new URL(u),path=url.pathname;calls.push(path);assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+    if(path==="/me")return {ok:mode!=="me-error",json:()=>mode==="me-late"?d.promise:Promise.resolve(identity(mode==="invalid-identity"?"owner":"student"))};
+    if(path==="/practice/math/tests"){
+      if(mode==="catalogue-late")return d.promise;
+      return {ok:mode!=="catalogue-error",json:()=>mode==="catalogue-body-late"?d.promise:Promise.resolve(
+        mode==="missing-paper"?[{...mockRow,test_id:otherPaper}]:mode==="duplicate-paper"?[mockRow,mockRow]:
+        mode==="locked"?[{...mockRow,is_unlocked:false,access:"locked"}]:[mockRow])};
+    }
+    assert.equal(path,requestedMode==="full"?"/practice/math/test/start":"/practice/math/test/preview/start");
+    assert.equal(url.searchParams.get("test_id"),paper);
+    if(requestedMode==="full")assert.equal(url.searchParams.get("mode"),"full");
+    if(mode==="start-transport")throw Error("synthetic");
+    if(mode==="start-response-late")return d.promise;
+    const payload={...startPayload(requestedMode),
+      ...(mode==="wrong-paper"?{test_id:otherPaper}:mode==="wrong-mode"?{access_mode:"denied"}:
+       mode==="bad-questions"?{questions:[]}:mode==="oversized-preview"?{preview_question_limit:1}:{})};
+    return {ok:!["start-error","start-403"].includes(mode),status:mode==="start-403"?403:200,
+      json:()=>["start-body-late","start-aba","cancelled"].includes(mode)?d.promise:Promise.resolve(payload)};
+  });
+  p.storage.setItem("math_test_session","previous synthetic legacy bytes");
+  if(!mode.includes("anonymous"))seed(p,"student");
+  const h=mockEnv(p,mockPath,{testId:mode==="missing-id"?null:paper,mode:mode==="invalid-mode"?"other":requestedMode});
+  if(mode==="stale-anonymous")p.a.storeToken("replacement");
+  h.run();await tick();
+  if(mode.endsWith("late"))p.a.storeToken("replacement");
+  if(mode==="start-aba"){const t=p.a.getToken();p.a.logout();p.a.storeToken(t);}
+  if(mode==="cancelled")h.cancel();
+  d.resolve(mode==="me-late"?identity("student"):mode==="catalogue-late"?{ok:true,json:async()=>[mockRow]}:
+    mode==="catalogue-body-late"?[mockRow]:mode==="start-response-late"?{ok:true,json:async()=>startPayload(requestedMode)}:startPayload(requestedMode));
+  await tick();await tick();
+  const success=["full","preview"].includes(mode);
+  assert.equal(h.events.filter(([k])=>k==="Questions").length,success?1:0,mode);
+  const noCall=["anonymous","stale-anonymous","disabled","missing-id","invalid-mode"].includes(mode),onlyMe=["invalid-identity","me-error","me-late"].includes(mode);
+  const onlyCatalogue=["catalogue-late","catalogue-body-late","catalogue-error","missing-paper","duplicate-paper","locked"].includes(mode);
+  assert.deepEqual(calls,noCall?[]:onlyMe?["/me"]:onlyCatalogue?["/me","/practice/math/tests"]:
+    ["/me","/practice/math/tests",requestedMode==="full"?"/practice/math/test/start":"/practice/math/test/preview/start"],mode);
+  assert.equal(p.storage.getItem("math_test_session"),"previous synthetic legacy bytes");repair++;
+}
+for(const mode of ["success","server-zero","preview","empty","invalid-answer","stale","aba","unmounted","response-late","body-late","response-error","transport","malformed","wrong-total"]){
+  const d=deferred(),calls=[];
+  const p=await load(enabled,testOrigin,async(u,o)=>{
+    const url=new URL(u);calls.push({path:url.pathname,method:o.method,body:JSON.parse(o.body),auth:new Headers(o.headers).get("Authorization")});
+    if(mode==="transport")throw Error("synthetic outage");
+    if(mode==="response-late")return d.promise;
+    return {ok:mode!=="response-error",json:()=>mode==="body-late"?d.promise:Promise.resolve(
+      mode==="malformed"?{}:mode==="wrong-total"?{score:1,total:3}:{score:mode==="server-zero"?0:1,total:2})};
+  });
+  seed(p,"student");p.storage.setItem("math_test_session","previous synthetic legacy bytes");
+  const h=mockEnv(p,mockPath,{mode:mode==="preview"?"preview":"full"}),c=h.c;
+  c.mounted.current=true;c.questions=mockQs;c.ready.current=mockQs;c.currentQ=mockQs[0];c.totalQ=2;
+  h.choose("Z");assert.equal(c.answeredCount,0);
+  h.move(-1);h.move(2);h.move(1);assert.deepEqual(h.events.filter(([k])=>k==="Index").map(([,v])=>v),[1]);
+  if(mode!=="empty"){h.choose("B");assert.equal(c.answers.q1,"B");}
+  if(mode==="invalid-answer")c.answers.q1="Z";
+  if(mode==="stale")p.a.storeToken("replacement");
+  if(mode==="aba"){const t=p.a.getToken();p.a.logout();p.a.storeToken(t);}
+  if(mode==="unmounted")c.mounted.current=false;
+  const send=h.submit();const duplicate=h.submit();await tick();
+  if(mode.endsWith("late"))p.a.storeToken("replacement");
+  d.resolve(mode==="response-late"?{ok:true,json:async()=>({score:1,total:2})}:{score:1,total:2});
+  await Promise.all([send,duplicate]);await h.submit();
+  const noSend=["preview","empty","invalid-answer","stale","aba","unmounted"].includes(mode);
+  assert.equal(calls.length,noSend?0:1,mode);
+  if(!noSend)assert.deepEqual(plain(calls[0]),{path:"/practice/math/test/submit",method:"POST",
+    body:{test_id:paper,answers:[{question_id:"q1",selected_option:"B",correct_option:"B"},{question_id:"q2",selected_option:"",correct_option:"A"}]},auth:"Bearer old-synthetic-token"});
+  const success=["success","server-zero"].includes(mode);
+  assert.equal(h.events.filter(([k])=>k==="Result").length,success?1:0,mode);
+  if(success)assert.equal(h.events.find(([k])=>k==="Result")[1].score,mode==="server-zero"?0:1);
+  h.retry();h.retry();assert.equal(h.events.filter(([k])=>k==="Retry").length,success?1:0);
+  assert.equal(p.storage.getItem("math_test_session"),"previous synthetic legacy bytes");repair++;
+}
+{
+  for(const path of [mockPath,catalogPath]){
+    const src=patched[path];
+    assert.ok(!/\bfetch\(|localStorage\.|FALLBACK_MATH_TESTS|hasTestAccess\(|isAdmin\(|gumroad\.com|buyUrl/.test(src));
+    assert.ok(src.includes("session.isCurrent()"));repair++;
+  }
+  assert.ok(patched[mockPath].includes("JSON.stringify([revision, testId, mode])"));
+  assert.ok(patched[mockPath].includes("<MathsMockTestContent key={attempt}"));
+  assert.ok(patched[mockPath].includes("if (live()) setError(\"Submission or grade unconfirmed."));
+  assert.ok(patched[catalogPath].includes("mathTests === null"));repair++;
+}
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");

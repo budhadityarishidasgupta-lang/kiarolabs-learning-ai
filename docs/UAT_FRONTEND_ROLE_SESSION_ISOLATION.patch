@@ -4879,3 +4879,1244 @@
 +}
  
  export default MyModules;
+diff --git a/src/pages/MathsMockTest.tsx b/src/pages/MathsMockTest.tsx
+--- a/src/pages/MathsMockTest.tsx
++++ b/src/pages/MathsMockTest.tsx
+@@ -1,33 +1,14 @@
+-import { useState, useEffect, useCallback, useRef } from "react";
++import { useState, useEffect, useRef, useSyncExternalStore } from "react";
+ import { useSearchParams, useNavigate } from "react-router-dom";
+ import { ProductLayout } from "@/components/layouts/ProductLayout";
+ 
+-const SESSION_KEY = "math_test_session";
+-
+-interface SavedSession {
+-  test_id: string;
+-  test_name: string;
+-  current_question_index: number;
+-  selected_answers: Record<string, string>;
+-}
+-
+-function saveSession(data: SavedSession) {
+-  try { localStorage.setItem(SESSION_KEY, JSON.stringify(data)); } catch {}
+-}
+-function loadSession(): SavedSession | null {
+-  try {
+-    const raw = localStorage.getItem(SESSION_KEY);
+-    return raw ? JSON.parse(raw) : null;
+-  } catch { return null; }
+-}
+-function clearSession() {
+-  try { localStorage.removeItem(SESSION_KEY); } catch {}
+-}
+ import { Button } from "@/components/ui/button";
+ import { Card, CardContent } from "@/components/ui/card";
+ import { Progress } from "@/components/ui/progress";
+-import { API_BASE } from "@/lib/api";
+-import { getToken } from "@/lib/auth";
++import { API_BASE, apiFetch, fetchMe } from "@/lib/api";
++import { getToken, bindUatSession, getSessionRevision, subscribeSessionRevision } from "@/lib/auth";
++import { verifyUatSessionIdentity } from "@/lib/access";
++import { readMathMockCatalog } from "./MockExams";
+ import {
+   ChevronLeft,
+   ChevronRight,
+@@ -39,7 +20,6 @@
+   RotateCcw,
+   Trophy,
+   Lock,
+-  ShoppingCart,
+ } from "lucide-react";
+ 
+ interface TestQuestion {
+@@ -49,32 +29,83 @@
+   correct_option?: string;
+ }
+ 
+-interface StartTestResponse {
+-  test_id?: string;
+-  questions?: TestQuestion[];
+-  access_mode?: "full" | "preview" | "denied";
+-  preview_question_limit?: number;
+-}
+-
+ interface AnswerRecord {
+   question_id: string;
+   selected_option: string;
+   correct_option: string;
+ }
+ 
++const OPTION_LETTERS = ["A", "B", "C", "D", "E"];
++
++function readMathMockStart(raw: unknown, id: string, requestedMode: "full" | "preview") {
++  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
++  const data = raw as Record<string, unknown>;
++  if (data.test_id !== id || data.access_mode !== requestedMode ||
++      !Array.isArray(data.questions) || !data.questions.length) return null;
++  if (requestedMode === "preview" &&
++      (typeof data.preview_question_limit !== "number" ||
++       !Number.isSafeInteger(data.preview_question_limit) ||
++       data.preview_question_limit <= 0 ||
++       data.questions.length > data.preview_question_limit)) return null;
++  const ids = new Set<string>();
++  const questions: TestQuestion[] = [];
++  for (const rawQuestion of data.questions) {
++    if (!rawQuestion || typeof rawQuestion !== "object" || Array.isArray(rawQuestion)) return null;
++    const q = rawQuestion as Record<string, unknown>;
++    if (typeof q.question_id !== "string" || !q.question_id.trim() || q.question_id !== q.question_id.trim() ||
++        ids.has(q.question_id) || typeof q.stem !== "string" || !q.stem.trim() ||
++        !Array.isArray(q.options) || q.options.length < 2 || q.options.length > OPTION_LETTERS.length ||
++        !q.options.every((v: unknown) => typeof v === "string" && v.trim()) ||
++        (q.correct_option !== undefined &&
++         (typeof q.correct_option !== "string" ||
++          !OPTION_LETTERS.slice(0, q.options.length).includes(q.correct_option)))) return null;
++    ids.add(q.question_id);
++    questions.push({
++      question_id: q.question_id, stem: q.stem, options: q.options as string[],
++      // Existing submit contract includes this field; never use it to grade locally.
++      correct_option: requestedMode === "full" ? q.correct_option as string | undefined : undefined,
++    });
++  }
++  return questions;
++}
++
++function readMathMockGrade(raw: unknown, total: number) {
++  if (!raw || typeof raw !== "object" || Array.isArray(raw) || total <= 0) return null;
++  const data = raw as Record<string, unknown>;
++  if (data.total !== total || typeof data.score !== "number" ||
++      !Number.isSafeInteger(data.score) || data.score < 0 || data.score > total) return null;
++  return { score: data.score, total };
++}
++
+ const MathsMockTest = () => {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
+   const [searchParams] = useSearchParams();
+-  const navigate = useNavigate();
+   const testId = searchParams.get("test_id");
+-  const testName = searchParams.get("name") || "Maths Mock Test";
+-  const isPreview = searchParams.get("mode") === "preview";
+-  const buyUrl = searchParams.get("buyUrl");
+-  const requestedMode = isPreview ? "preview" : "full";
+-  const buildStartUrl = (id: string) =>
+-    requestedMode === "preview"
+-      ? `${API_BASE}/practice/math/test/preview/start?test_id=${encodeURIComponent(id)}`
+-      : `${API_BASE}/practice/math/test/start?test_id=${encodeURIComponent(id)}&mode=${encodeURIComponent(requestedMode)}`;
++  const mode = searchParams.get("mode");
++  return <MathsMockSelection key={JSON.stringify([revision, testId, mode])} revision={revision} testId={testId} mode={mode} />;
++};
++
++function MathsMockSelection({ revision, testId, mode }: { revision: number; testId: string | null; mode: string | null }) {
++  const [attempt, setAttempt] = useState(0);
++  return <MathsMockTestContent key={attempt} revision={revision} testId={testId} mode={mode}
++    onRetry={() => setAttempt((previous) => previous + 1)} />;
++}
+ 
++function MathsMockTestContent({ revision, testId, mode, onRetry }: {
++  revision: number; testId: string | null; mode: string | null; onRetry: () => void;
++}) {
++  const navigate = useNavigate();
++  const [token] = useState(getToken);
++  const [session] = useState(() => bindUatSession(token, revision));
++  const mounted = useRef(false);
++  const live = () => mounted.current && session.isCurrent();
++  const requestedMode = mode === "preview" ? "preview" : "full";
++  const isPreviewExperience = requestedMode === "preview";
++  const ready = useRef<TestQuestion[] | null>(null);
++  const claimed = useRef(false);
++  const confirmed = useRef(false);
++  const retryClaimed = useRef(false);
++  const [testName, setTestName] = useState("Maths Mock Test");
+   const [questions, setQuestions] = useState<TestQuestion[]>([]);
+   const [currentIdx, setCurrentIdx] = useState(0);
+   const [answers, setAnswers] = useState<Record<string, string>>({});
+@@ -82,151 +113,111 @@
+   const [error, setError] = useState("");
+   const [submitting, setSubmitting] = useState(false);
+   const [result, setResult] = useState<{ score: number; total: number } | null>(null);
+-  const [serverAccessMode, setServerAccessMode] = useState<"full" | "preview" | "denied">("full");
+-  const [previewQuestionLimit, setPreviewQuestionLimit] = useState(5);
+-  const [activeTestId, setActiveTestId] = useState<string>(testId || "");
+-
+-  const resumeApplied = useRef(false);
+ 
+-  // Fetch test questions and let backend decide full vs preview access.
++  // The legacy browser-wide math_test_session is intentionally never read,
++  // written, or removed. No principal-scoped durable resume contract is verified.
+   useEffect(() => {
+-    const token = getToken();
+-    const headers: Record<string, string> = { Accept: "application/json" };
+-    if (token) headers["Authorization"] = `Bearer ${token}`;
+-
+-    const startTest = async (id: string) => {
+-      console.log("Starting test:", id);
+-      setActiveTestId(id);
+-      const res = await fetch(
+-        buildStartUrl(id),
+-        { headers }
+-      );
+-      if (res.status === 403) {
+-        console.log("Blocked start — not purchased");
+-        throw new Error("LOCKED");
+-      }
+-      if (!res.ok) throw new Error("Failed to load test");
+-      const data: StartTestResponse = await res.json();
+-      if (!data || !Array.isArray(data.questions)) {
+-        throw new Error("Failed to load test");
+-      }
+-      if (data.questions.length === 0) {
+-        throw new Error("No questions available");
+-      }
+-      setServerAccessMode(data.access_mode === "preview" ? "preview" : "full");
+-      if (typeof data.preview_question_limit === "number" && data.preview_question_limit > 0) {
+-        setPreviewQuestionLimit(data.preview_question_limit);
+-      }
+-      setQuestions(data.questions);
+-
+-      // Restore saved session if resuming the same test
+-      if (!resumeApplied.current) {
+-        const saved = loadSession();
+-        if (saved && saved.test_id === id) {
+-          setAnswers(saved.selected_answers || {});
+-          setCurrentIdx(saved.current_question_index || 0);
+-        }
+-        resumeApplied.current = true;
+-      }
+-    };
+-
+-    const load = async () => {
+-      try {
+-        let resolvedId = testId;
+-        if (!resolvedId) {
+-          const listRes = await fetch(`${API_BASE}/practice/math/tests`, { headers });
+-          if (!listRes.ok) throw new Error("Failed to load available tests");
+-          const tests = await listRes.json();
+-          const list = Array.isArray(tests) ? tests : tests.tests || [];
+-          if (list.length === 0) throw new Error("No tests available");
+-          resolvedId = list[0].test_id || list[0].paper_code;
++    mounted.current = true;
++    let cancelled = false;
++    const current = () => !cancelled && live();
++    if (!token) {
++      if (!getToken() && getSessionRevision() === revision) navigate("/login");
++    } else {
++      (async () => {
++        try {
++          if (!current()) return;
++          if (!testId || testId !== testId.trim() || (mode !== null && mode !== "full" && mode !== "preview")) {
++            setError("Select an explicit maths paper from Mock Exams.");
++            return;
++          }
++          const identity = await verifyUatSessionIdentity(token, fetchMe, current);
++          if (!current()) return;
++          if (!identity) { setError("Unable to verify isolated UAT identity."); return; }
++          const headers = { Authorization: `Bearer ${token}` };
++          const catalogue = await apiFetch(`${API_BASE}/practice/math/tests`, { headers });
++          if (!current()) return;
++          if (!catalogue.ok) throw new Error("Catalogue unavailable");
++          const list = readMathMockCatalog(await catalogue.json());
++          if (!current()) return;
++          const selected = list?.find(test => test.test_id === testId);
++          if (!selected) { setError("Selected maths paper is unverified."); return; }
++          if (requestedMode === "full" && !selected.full) { setError("LOCKED"); return; }
++          const url = requestedMode === "preview"
++            ? `${API_BASE}/practice/math/test/preview/start?test_id=${encodeURIComponent(testId)}`
++            : `${API_BASE}/practice/math/test/start?test_id=${encodeURIComponent(testId)}&mode=full`;
++          const response = await apiFetch(url, { headers });
++          if (!current()) return;
++          if (response.status === 403) { setError("LOCKED"); return; }
++          if (!response.ok) throw new Error("Start failed");
++          const data = readMathMockStart(await response.json(), testId, requestedMode);
++          if (!current()) return;
++          if (!data) { setError("Maths paper identity, access or questions are unverified."); return; }
++          ready.current = data;
++          setTestName(selected.name);
++          setQuestions(data);
++        } catch {
++          if (current()) setError("Unable to verify the selected maths paper.");
++        } finally {
++          if (current()) setLoading(false);
+         }
+-        await startTest(resolvedId);
+-      } catch (e: any) {
+-        setError(e.message);
+-      } finally {
+-        setLoading(false);
+-      }
+-    };
+-
+-    load();
+-  }, [testId, requestedMode]);
+-
+-  const isPreviewExperience = isPreview || serverAccessMode === "preview";
+-  const isPreviewLockedQuestion = isPreviewExperience && currentIdx >= previewQuestionLimit;
+-
+-  // Persist session to localStorage on every answer / navigation change
+-  // Don't persist session in preview mode
+-  useEffect(() => {
+-    if (!questions.length || result || isPreviewExperience) return;
+-    const id = activeTestId || testId || "";
+-    saveSession({
+-      test_id: id,
+-      test_name: testName,
+-      current_question_index: currentIdx,
+-      selected_answers: answers,
+-    });
+-  }, [activeTestId, answers, currentIdx, isPreviewExperience, questions, result, testId, testName]);
++      })();
++    }
++    return () => { cancelled = true; mounted.current = false; ready.current = null; };
++  }, [token, revision, testId, mode, navigate]);
+ 
+   const currentQ = questions[currentIdx];
+   const totalQ = questions.length;
+   const answeredCount = Object.keys(answers).length;
+-  const optionLetters = ["A", "B", "C", "D", "E"];
+-
+-  const selectOption = useCallback(
+-    (letter: string) => {
+-      if (result || isPreviewLockedQuestion) return; // locked after submit or at preview boundary
+-      setAnswers((prev) => ({ ...prev, [currentQ.question_id]: letter }));
+-    },
+-    [currentQ, isPreviewLockedQuestion, result]
+-  );
+-
++  const optionLetters = OPTION_LETTERS;
++  const active = () => live() && ready.current === questions && !claimed.current;
++  const selectOption = (letter: string) => {
++    if (!active() || !currentQ || !OPTION_LETTERS.slice(0, currentQ.options.length).includes(letter)) return;
++    setAnswers((prev) => ({ ...prev, [currentQ.question_id]: letter }));
++  };
++  const moveTo = (index: number) => {
++    if (active() && Number.isInteger(index) && index >= 0 && index < totalQ) setCurrentIdx(index);
++  };
+   const handleSubmit = async () => {
+-    setSubmitting(true);
+-    const token = getToken();
+-    const headers: Record<string, string> = {
+-      "Content-Type": "application/json",
+-      Accept: "application/json",
+-    };
+-    if (token) headers["Authorization"] = `Bearer ${token}`;
+-
++    // Claim synchronously, including ambiguous response failures. There is no
++    // verified server idempotency/reconciliation contract; do not auto-retry.
++    if (!active() || isPreviewExperience || !testId || !token || !answeredCount) return;
+     const payload: AnswerRecord[] = questions.map((q) => ({
+       question_id: q.question_id,
+-      selected_option: answers[q.question_id] || "",
++      selected_option: Object.prototype.hasOwnProperty.call(answers, q.question_id) ? answers[q.question_id] : "",
+       correct_option: q.correct_option || "",
+     }));
+-
++    if (payload.some((a, index) => a.selected_option &&
++        !OPTION_LETTERS.slice(0, questions[index].options.length).includes(a.selected_option))) return;
++    claimed.current = true;
++    setSubmitting(true);
+     try {
+-      const res = await fetch(`${API_BASE}/practice/math/test/submit`, {
++      const response = await apiFetch(`${API_BASE}/practice/math/test/submit`, {
+         method: "POST",
+-        headers,
+-        body: JSON.stringify({ test_id: activeTestId || testId, answers: payload }),
++        headers: { Authorization: `Bearer ${token}` },
++        body: JSON.stringify({ test_id: testId, answers: payload }),
+       });
+-
+-      if (res.status === 403) throw new Error("LOCKED");
+-      if (!res.ok) throw new Error("Submission failed");
+-      const data = await res.json();
+-      clearSession();
+-      setResult({
+-        score: data.score ?? payload.filter((a) => a.selected_option === a.correct_option).length,
+-        total: data.total ?? totalQ,
+-      });
+-    } catch (e: any) {
+-      if (e?.message === "LOCKED") {
+-        setError("LOCKED");
+-        return;
+-      }
+-      clearSession();
+-      // Fallback: compute locally if endpoint fails
+-      const correct = questions.filter(
+-        (q) => answers[q.question_id] && answers[q.question_id] === q.correct_option
+-      ).length;
+-      setResult({ score: correct, total: totalQ });
++      if (!live()) return;
++      if (!response.ok) throw new Error("Unconfirmed submission");
++      const grade = readMathMockGrade(await response.json(), totalQ);
++      if (!live()) return;
++      if (!grade) throw new Error("Unconfirmed grade");
++      confirmed.current = true;
++      setResult(grade);
++    } catch {
++      if (live()) setError("Submission or grade unconfirmed. Do not retry until the isolated attempt history has been checked.");
+     } finally {
+-      setSubmitting(false);
++      if (live()) setSubmitting(false);
+     }
+   };
+ 
++  const handleRetry = () => {
++    if (!live() || !confirmed.current || retryClaimed.current) return;
++    retryClaimed.current = true;
++    onRetry();
++  };
++
++  if (!session.isCurrent()) return null;
++
+   // ---------- RESULT SCREEN ----------
+   if (result) {
+     const pct = Math.round((result.score / result.total) * 100);
+@@ -238,40 +229,6 @@
+         ? "Good effort — a bit more practice and you'll be exam-ready."
+         : "Needs improvement — focus on weak areas and try again.";
+ 
+-    const handleRetry = () => {
+-      clearSession();
+-      setResult(null);
+-      setAnswers({});
+-      setCurrentIdx(0);
+-      setLoading(true);
+-      setError("");
+-      // Re-trigger the useEffect by forcing a re-mount isn't needed;
+-      // just re-fetch inline
+-      const token = getToken();
+-      const headers: Record<string, string> = { Accept: "application/json" };
+-      if (token) headers["Authorization"] = `Bearer ${token}`;
+-      const id = activeTestId || testId || "";
+-      fetch(
+-        buildStartUrl(id),
+-        { headers }
+-      )
+-        .then(async (res) => {
+-          if (res.status === 403) throw new Error("LOCKED");
+-          if (!res.ok) throw new Error("Failed to load test");
+-          const data: StartTestResponse = await res.json();
+-          if (!data || !Array.isArray(data.questions) || data.questions.length === 0) {
+-            throw new Error("No questions available");
+-          }
+-          setServerAccessMode(data.access_mode === "preview" ? "preview" : "full");
+-          if (typeof data.preview_question_limit === "number" && data.preview_question_limit > 0) {
+-            setPreviewQuestionLimit(data.preview_question_limit);
+-          }
+-          setQuestions(data.questions);
+-        })
+-        .catch((e) => setError(e.message))
+-        .finally(() => setLoading(false));
+-    };
+-
+     return (
+       <ProductLayout>
+         <section className="py-12 lg:py-16 bg-background">
+@@ -347,7 +304,6 @@
+   }
+ 
+   if (error === "LOCKED") {
+-    const purchaseUrl = buyUrl;
+     return (
+       <ProductLayout>
+         <section className="py-16 bg-background">
+@@ -356,13 +312,8 @@
+               <Lock size={28} className="text-primary" />
+             </div>
+             <h2 className="text-lg font-bold text-foreground">This test is locked</h2>
+-            <p className="text-sm text-muted-foreground">Purchase this test to start practising under real exam conditions.</p>
++            <p className="text-sm text-muted-foreground">Access is not granted to this isolated UAT account.</p>
+             <div className="flex flex-col gap-2">
+-              <Button size="sm" className="gap-1.5 font-bold text-xs" asChild>
+-                <a href={purchaseUrl} target="_blank" rel="noopener noreferrer">
+-                  <ShoppingCart size={14} /> Buy for £3.99
+-                </a>
+-              </Button>
+               <Button variant="outline" size="sm" onClick={() => navigate("/mock-exams")} className="text-xs font-bold">
+                 Back to Mock Exams
+               </Button>
+@@ -390,7 +341,7 @@
+   }
+ 
+   // ---------- TEST EXPERIENCE ----------
+-  const selectedAnswer = answers[currentQ.question_id];
++  const selectedAnswer = Object.prototype.hasOwnProperty.call(answers, currentQ.question_id) ? answers[currentQ.question_id] : undefined;
+ 
+   return (
+     <ProductLayout>
+@@ -410,25 +361,7 @@
+               <p className="text-xs font-semibold text-amber-800">
+                 Preview mode — answer the opening questions to experience the exam format.
+               </p>
+-              {buyUrl ? (
+-                <Button
+-                  size="sm"
+-                  className="h-7 text-xs font-bold shrink-0"
+-                  asChild
+-                >
+-                  <a href={buyUrl} target="_blank" rel="noopener noreferrer">
+-                    Unlock test
+-                  </a>
+-                </Button>
+-              ) : (
+-                <Button
+-                  size="sm"
+-                  className="h-7 text-xs font-bold shrink-0"
+-                  onClick={() => navigate("/mock-exams")}
+-                >
+-                  Unlock test
+-                </Button>
+-              )}
++
+             </div>
+           )}
+ 
+@@ -440,7 +373,7 @@
+               </span>
+               <span className="flex items-center gap-1">
+                 <Clock size={12} />
+-                {answeredCount}/{isPreviewExperience ? Math.min(previewQuestionLimit, totalQ) : totalQ} answered
++                {answeredCount}/{totalQ} answered
+               </span>
+             </div>
+             <Progress value={((currentIdx + 1) / totalQ) * 100} className="h-2" />
+@@ -456,7 +389,6 @@
+               <div className="relative">
+                 <div className="space-y-2">
+                   {(currentQ.options || [])
+-                    .filter(Boolean)
+                     .map((opt, i) => {
+                       const letter = optionLetters[i];
+                       const isSelected = selectedAnswer === letter;
+@@ -464,11 +396,9 @@
+                         <button
+                           key={letter}
+                           onClick={() => selectOption(letter)}
+-                          disabled={isPreviewLockedQuestion}
++                          disabled={submitting}
+                           className={`w-full flex items-center gap-3 rounded-md border-2 px-4 py-3 text-left text-sm transition-all ${
+-                            isPreviewLockedQuestion
+-                              ? "border-border bg-background text-muted-foreground cursor-default opacity-75"
+-                              : isSelected
++                            isSelected
+                               ? "border-primary bg-primary/10 font-semibold text-foreground shadow-sm ring-1 ring-primary/20"
+                               : "border-border bg-background text-muted-foreground hover:border-primary/40 hover:bg-secondary"
+                           }`}
+@@ -488,36 +418,7 @@
+                     })}
+                 </div>
+ 
+-                {isPreviewLockedQuestion && (
+-                  <div className="absolute inset-0 z-20 flex items-end sm:items-center justify-center bg-white/70 backdrop-blur-[1px] p-4 sm:p-6">
+-                    <div className="w-full max-w-md rounded-2xl border border-border bg-background/95 shadow-lg p-5 sm:p-6">
+-                      <h3 className="text-lg font-semibold text-foreground">Continue the mock exam experience</h3>
+-                      <p className="mt-2 text-sm text-muted-foreground leading-relaxed">
+-                        You’ve previewed the opening questions. Unlock the full timed paper to continue with the complete exam-style experience.
+-                      </p>
+-                      <div className="mt-4 flex flex-col gap-2">
+-                        {buyUrl ? (
+-                          <Button size="sm" className="w-full font-semibold" asChild>
+-                            <a href={buyUrl} target="_blank" rel="noopener noreferrer">
+-                              Unlock full mock exam
+-                            </a>
+-                          </Button>
+-                        ) : (
+-                          <Button size="sm" className="w-full font-semibold" onClick={() => navigate("/mock-exams")}>
+-                            Unlock full mock exam
+-                          </Button>
+-                        )}
+-                        <button
+-                          type="button"
+-                          onClick={() => navigate("/printable-papers")}
+-                          className="text-sm text-muted-foreground hover:text-foreground transition-colors text-left"
+-                        >
+-                          View printable papers
+-                        </button>
+-                      </div>
+-                    </div>
+-                  </div>
+-                )}
++
+               </div>
+             </CardContent>
+           </Card>
+@@ -527,27 +428,19 @@
+             <Button
+               variant="outline"
+               size="sm"
+-              disabled={currentIdx === 0}
+-              onClick={() => setCurrentIdx((p) => p - 1)}
++              disabled={submitting || currentIdx === 0}
++              onClick={() => moveTo(currentIdx - 1)}
+               className="gap-1 text-xs font-bold"
+             >
+               <ChevronLeft size={14} /> Previous
+             </Button>
+ 
+             {isPreviewExperience ? (
+-              isPreviewLockedQuestion ? (
+-                <Button
+-                  size="sm"
+-                  onClick={() => navigate("/mock-exams")}
+-                  className="gap-1.5 text-xs font-bold"
+-                >
+-                  Back to tests
+-                </Button>
+-              ) : currentIdx < totalQ - 1 ? (
++              currentIdx < totalQ - 1 ? (
+                 <Button
+                   size="sm"
+-                  disabled={!selectedAnswer}
+-                  onClick={() => setCurrentIdx((p) => p + 1)}
++                  disabled={submitting || !selectedAnswer}
++                  onClick={() => moveTo(currentIdx + 1)}
+                   className="gap-1 text-xs font-bold"
+                 >
+                   Next <ChevronRight size={14} />
+@@ -564,8 +457,8 @@
+             ) : currentIdx < totalQ - 1 ? (
+               <Button
+                 size="sm"
+-                disabled={!selectedAnswer}
+-                onClick={() => setCurrentIdx((p) => p + 1)}
++                disabled={submitting || !selectedAnswer}
++                onClick={() => moveTo(currentIdx + 1)}
+                 className="gap-1 text-xs font-bold"
+               >
+                 Next <ChevronRight size={14} />
+@@ -587,11 +480,12 @@
+             {questions.map((q, i) => (
+               <button
+                 key={q.question_id}
+-                onClick={() => setCurrentIdx(i)}
++                disabled={submitting}
++                onClick={() => moveTo(i)}
+                 className={`h-6 w-6 rounded text-[10px] font-bold transition-colors ${
+                   i === currentIdx
+                     ? "bg-primary text-primary-foreground"
+-                    : answers[q.question_id]
++                    : Object.prototype.hasOwnProperty.call(answers, q.question_id)
+                     ? "bg-primary/20 text-primary"
+                     : "bg-muted text-muted-foreground"
+                 }`}
+diff --git a/src/pages/MockExams.tsx b/src/pages/MockExams.tsx
+--- a/src/pages/MockExams.tsx
++++ b/src/pages/MockExams.tsx
+@@ -1,128 +1,94 @@
+-import { useState, useEffect } from "react";
++import { useState, useEffect, useSyncExternalStore } from "react";
+ import { ProductLayout } from "@/components/layouts/ProductLayout";
+ import { Button } from "@/components/ui/button";
+ import { Card, CardContent } from "@/components/ui/card";
+-import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
+-import { Loader2, Lock, PlayCircle, ArrowRight, FileText } from "lucide-react";
++import { Loader2, Lock, ArrowRight } from "lucide-react";
+ import { Link } from "react-router-dom";
+-import { API_BASE } from "@/lib/api";
+-import { getToken, isAuthenticated } from "@/lib/auth";
+-import { isAdmin, hasTestAccess } from "@/lib/access";
+-import { MockTestCard, type TestAccess } from "@/components/practice/MockTestCard";
+-import { ProgressionStrip, type ProgressionItem } from "@/components/practice/ProgressionStrip";
+-import { PricingCard } from "@/components/practice/PricingCard";
+-import { UpgradeNudge } from "@/components/practice/UpgradeNudge";
+-import { SubjectSection, BundleCard } from "@/components/practice/SubjectSection";
+-import { ProgressiveCardGrid } from "@/components/practice/ProgressiveCardGrid";
+-
++import { API_BASE, apiFetch, fetchMe } from "@/lib/api";
++import { getToken, bindUatSession, getSessionRevision, subscribeSessionRevision } from "@/lib/auth";
++import { verifyUatSessionIdentity } from "@/lib/access";
++import { SubjectSection } from "@/components/practice/SubjectSection";
+ import { PreviewFrame } from "@/components/practice/PreviewFrame";
+-import { Package } from "lucide-react";
+-
+-interface SavedSession {
+-  test_id: string;
+-  test_name: string;
+-  current_question_index: number;
+-  selected_answers: Record<string, string>;
+-}
+-
+-function loadSession(): SavedSession | null {
+-  try {
+-    const raw = localStorage.getItem("math_test_session");
+-    return raw ? JSON.parse(raw) : null;
+-  } catch { return null; }
+-}
+ 
+-interface MathTest {
++type MathMockSelection = {
+   test_id: string;
+-  paper_code?: string;
+-  paper_name: string;
+-  title?: string;
+-  duration?: string;
+-  duration_minutes?: number;
+-  total_questions?: number;
++  name: string;
++  full: boolean;
+   difficulty?: string;
+   board?: string;
+-  subject?: string;
+-  sort_order?: number;
+-  is_unlocked?: boolean;
+-  is_completed?: boolean;
+-  in_progress?: boolean;
+-  saved_question_number?: number | null;
+-  recommended?: boolean;
+-  access?: string;
+-  userResult?: { score?: number } | null;
+-}
+-
+-/** Total math papers available (backend may return fewer for free users) */
+-const TOTAL_MATH_PAPERS = 12;
+-
+-/** Fallback paper list when API is unreachable */
+-const FALLBACK_MATH_TESTS: MathTest[] = Array.from({ length: TOTAL_MATH_PAPERS }, (_, i) => ({
+-  test_id: `math_paper_${i + 1}`,
+-  paper_code: `math_paper_${i + 1}`,
+-  paper_name: `Maths Paper ${i + 1}`,
+-  title: `Maths Paper ${i + 1}`,
+-  total_questions: 20,
+-  duration: "50 mins",
+-  board: "Mixed 11+",
+-  difficulty: i < 4 ? "Beginner" : i < 8 ? "Intermediate" : "Advanced",
+-  sort_order: i + 1,
+-  is_unlocked: false,
+-  is_completed: false,
+-  access: "locked",
+-}));
+-
+-const MATHS_BUY_URLS: Record<number, string> = {
+-  0: "https://kiarolabs.gumroad.com/l/zqwlsf",
+-  1: "https://kiarolabs.gumroad.com/l/ohnryj",
+-  2: "https://kiarolabs.gumroad.com/l/edaol",
+-  3: "https://kiarolabs.gumroad.com/l/vrkrb",
+-  4: "https://kiarolabs.gumroad.com/l/etswx",
+-  5: "https://kiarolabs.gumroad.com/l/ptyyuo",
+-  6: "https://kiarolabs.gumroad.com/l/rwzwvf",
+-  7: "https://kiarolabs.gumroad.com/l/xgupvl",
+-  8: "https://kiarolabs.gumroad.com/l/enjhd",
+-  9: "https://kiarolabs.gumroad.com/l/wnqoqg",
+-  10: "https://kiarolabs.gumroad.com/l/gbveam",
+-  11: "https://kiarolabs.gumroad.com/l/enjhd",
++  completed?: boolean;
+ };
+ 
+-/**
+- * Resolve mock test access via the unified `hasTestAccess` helper.
+- * Single rule: admin → full; otherwise the backend `unlocked`/`access` flag decides.
+- * Purchase state is NOT consulted here — purchases hydrate `is_unlocked` server-side.
+- */
+-function resolveAccess(test: MathTest): TestAccess {
+-  return hasTestAccess(test.paper_code || test.test_id, test.is_unlocked === true || test.access === "full") ? "full" : "locked";
++// Pure same-subject parser shared by the catalogue and exact-paper start.
++// Only source-observed raw-list / {tests: [...]} and explicit access fields.
++export function readMathMockCatalog(raw: unknown): MathMockSelection[] | null {
++  const values = Array.isArray(raw) ? raw :
++    raw && typeof raw === "object" ? (raw as Record<string, unknown>).tests : null;
++  if (!Array.isArray(values)) return null;
++  const ids = new Set<string>();
++  const result: MathMockSelection[] = [];
++  for (const value of values) {
++    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
++    const row = value as Record<string, unknown>;
++    const id = row.test_id;
++    const name = typeof row.title === "string" && row.title.trim() ? row.title : row.paper_name;
++    if (typeof id !== "string" || !id || id !== id.trim() || ids.has(id) ||
++        typeof name !== "string" || !name.trim()) return null;
++    if (row.subject !== undefined && (typeof row.subject !== "string" || !["math", "maths"].includes(row.subject.trim().toLowerCase()))) return null;
++    ids.add(id);
++    const full = (row.is_unlocked === true || row.access === "full") &&
++      (row.is_unlocked === undefined || row.is_unlocked === true) &&
++      (row.access === undefined || row.access === "full");
++    result.push({
++      test_id: id, name, full,
++      difficulty: typeof row.difficulty === "string" ? row.difficulty : undefined,
++      board: typeof row.board === "string" ? row.board : undefined,
++      completed: full && typeof row.is_completed === "boolean" ? row.is_completed : undefined,
++    });
++  }
++  return result;
+ }
+ 
+ const MockExams = () => {
+-  const [mathTests, setMathTests] = useState<MathTest[]>([]);
+-  const [mathLoading, setMathLoading] = useState(true);
+-  const [savedSession, setSavedSession] = useState<SavedSession | null>(null);
+-  const [difficultyFilter, setDifficultyFilter] = useState<string>("All");
+-  const [boardFilter, setBoardFilter] = useState<string>("All");
+-  const loggedIn = isAuthenticated();
+-  const testUserFlag = isAdmin();
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <MockExamsContent key={revision} revision={revision} />;
++};
+ 
+-  useEffect(() => {
+-    setSavedSession(loadSession());
+-  }, []);
++function MockExamsContent({ revision }: { revision: number }) {
++  const [token] = useState(getToken);
++  const [session] = useState(() => bindUatSession(token, revision));
++  const [mathTests, setMathTests] = useState<MathMockSelection[] | null>(null);
++  const [mathLoading, setMathLoading] = useState(!!token);
++  const [difficultyFilter, setDifficultyFilter] = useState("All");
++  const [boardFilter, setBoardFilter] = useState("All");
++  const loggedIn = session.isCurrent();
+ 
+   useEffect(() => {
+-    const token = getToken();
+-    const headers: Record<string, string> = { Accept: "application/json" };
+-    if (token) headers["Authorization"] = `Bearer ${token}`;
+-
+-    fetch(`${API_BASE}/practice/math/tests`, { headers })
+-      .then(async (res) => {
+-        if (!res.ok) throw new Error("Failed");
+-        const data = await res.json();
+-        setMathTests(Array.isArray(data) ? data : data.tests || []);
+-      })
+-      .catch(() => setMathTests(FALLBACK_MATH_TESTS))
+-      .finally(() => setMathLoading(false));
+-  }, []);
++    let cancelled = false;
++    const current = () => !cancelled && session.isCurrent();
++    // Never recover browser-wide math_test_session, including legacy history.
++    if (!token) return;
++    (async () => {
++      try {
++        if (!current()) return;
++        const identity = await verifyUatSessionIdentity(token, fetchMe, current);
++        if (!current() || !identity) return;
++        const response = await apiFetch(`${API_BASE}/practice/math/tests`, {
++          headers: { Authorization: `Bearer ${token}` },
++        });
++        if (!current() || !response.ok) return;
++        const verified = readMathMockCatalog(await response.json());
++        if (current() && verified) setMathTests(verified);
++      } catch {
++        // Unavailable is distinct from an empty verified catalogue.
++      } finally {
++        if (current()) setMathLoading(false);
++      }
++    })();
++    return () => { cancelled = true; };
++  }, [token, revision]);
++
++  if (token && !session.isCurrent()) return null;
+ 
+   return (
+     <ProductLayout>
+@@ -181,331 +147,61 @@
+       </section>
+ 
+ 
+-      {/* Resume Banner — only one, most recent in-progress */}
+-      {(() => {
+-        if (mathLoading) return null;
+-        const hasValidSession = savedSession && savedSession.test_id && savedSession.test_name;
+-        if (!hasValidSession) return null;
+-        const sessionTest = mathTests.find((t) => t.test_id === savedSession.test_id);
+-        const sessionAccess = sessionTest ? resolveAccess(sessionTest) : "locked";
+-        const hasSessionAccess = isAdmin() || sessionAccess === "full";
+-        if (!hasSessionAccess) return null;
+-
+-        const testName = savedSession.test_name || savedSession.test_id;
+-        // Derive mock number for "Resume Mock {N}" copy
+-        const mockNum =
+-          (sessionTest?.sort_order as number | undefined) ??
+-          (() => {
+-            const m = testName.match(/(\d+)/);
+-            return m ? Number(m[1]) : null;
+-          })();
+-        const questionNum =
+-          sessionTest?.saved_question_number ??
+-          (savedSession.current_question_index || 0) + 1;
+-        const totalQuestions = sessionTest?.total_questions || 20;
+-
+-        return (
+-          <section className="bg-background border-b border-border">
+-            <div className="container py-3">
+-              <Alert className="border-primary/30 bg-primary/5">
+-                <PlayCircle size={16} className="text-primary" />
+-                <AlertTitle className="text-sm font-bold">
+-                  {mockNum ? `Continue where you left off — Mock ${mockNum}` : "Continue where you left off"} — Question {questionNum} of {totalQuestions}
+-                </AlertTitle>
+-                <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
+-                  <span className="text-xs font-medium text-foreground">{testName}</span>
+-                  <Button size="sm" asChild className="h-8 gap-1.5 px-4 font-bold text-xs">
+-                    <Link
+-                      to={`/mock-exams/maths?test_id=${encodeURIComponent(savedSession.test_id)}&name=${encodeURIComponent(testName)}`}
+-                    >
+-                      <PlayCircle size={12} /> Continue test
+-                    </Link>
+-                  </Button>
+-                </AlertDescription>
+-              </Alert>
++      {/* Maths mock selection: only current, verified server entries. */}
++      <SubjectSection
++        id="mock-maths"
++        title="Maths"
++        description="Select a verified maths paper for this isolated UAT account."
++        meta={mathTests ? `${mathTests.length} verified papers` : "Catalogue unverified"}
++        features={["Exam practice", "Server-confirmed scoring"]}
++      >
++        {!loggedIn ? (
++          <p className="text-sm text-muted-foreground"><Link to="/login">Sign in</Link> with your assigned UAT account to view available papers.</p>
++        ) : mathLoading ? (
++          <div className="flex items-center gap-2 text-sm text-muted-foreground">
++            <Loader2 className="animate-spin" size={16} /> Checking maths papers…
++          </div>
++        ) : mathTests === null ? (
++          <p role="status" className="text-sm text-muted-foreground">Maths catalogue and access are unverified.</p>
++        ) : mathTests.length === 0 ? (
++          <p className="text-sm text-muted-foreground">No maths papers were returned for this account.</p>
++        ) : (
++          <>
++            <div className="flex flex-wrap gap-2 mb-4">
++              <label className="text-xs">Difficulty
++                <select value={difficultyFilter} onChange={(e) => setDifficultyFilter(e.target.value)}>
++                  {["All", ...new Set(mathTests.map(t => t.difficulty).filter((v): v is string => !!v && v !== "All"))].map(d =>
++                    <option key={d}>{d}</option>)}
++                </select>
++              </label>
++              <label className="text-xs">Board
++                <select value={boardFilter} onChange={(e) => setBoardFilter(e.target.value)}>
++                  {["All", ...new Set(mathTests.map(t => t.board).filter((v): v is string => !!v && v !== "All"))].map(b =>
++                    <option key={b}>{b}</option>)}
++                </select>
++              </label>
+             </div>
+-          </section>
+-        );
+-      })()}
+-
+-      {/* ── 1. Maths Mock Papers ── */}
+-      {(() => {
+-        const sourceTests = mathTests.length > 0 ? mathTests : FALLBACK_MATH_TESTS;
+-
+-        // Stable original index per paper_code/test_id — used for Gumroad URL mapping.
+-        // This preserves the EXACT existing wiring (index-based MATHS_BUY_URLS).
+-        const originalIndexMap = new Map<string, number>();
+-        sourceTests.forEach((t, i) => {
+-          const key = t.paper_code || t.test_id;
+-          if (!originalIndexMap.has(key)) originalIndexMap.set(key, i);
+-        });
+-
+-        // Sort by sort_order ascending (stable fallback to original index)
+-        const sortedTests = [...sourceTests].sort((a, b) => {
+-          const ao = a.sort_order ?? originalIndexMap.get(a.paper_code || a.test_id) ?? 0;
+-          const bo = b.sort_order ?? originalIndexMap.get(b.paper_code || b.test_id) ?? 0;
+-          return ao - bo;
+-        });
+-
+-        // Available difficulty values
+-        const availableDifficulties = Array.from(
+-          new Set(sortedTests.map((t) => t.difficulty).filter(Boolean) as string[]),
+-        );
+-        // FIXED board filter list per spec
+-        const BOARD_OPTIONS = ["All", "GL", "CEM", "Independent"];
+-
+-        // Helper: in-progress detection (backend flag OR localStorage match)
+-        const isTestInProgress = (t: MathTest) => {
+-          if (t.in_progress) return true;
+-          if (savedSession && savedSession.test_id === t.test_id && !t.is_completed) return true;
+-          return false;
+-        };
+-        const getSavedQ = (t: MathTest): number | null => {
+-          if (typeof t.saved_question_number === "number") return t.saved_question_number;
+-          if (savedSession && savedSession.test_id === t.test_id) {
+-            return (savedSession.current_question_index || 0) + 1;
+-          }
+-          return null;
+-        };
+-
+-        // Apply filters: board uses includes() per spec
+-        const filteredTests = sortedTests.filter((t) => {
+-          if (difficultyFilter !== "All" && t.difficulty !== difficultyFilter) return false;
+-          if (boardFilter !== "All") {
+-            const b = (t.board || "").toLowerCase();
+-            if (!b.includes(boardFilter.toLowerCase())) return false;
+-          }
+-          return true;
+-        });
+-
+-        const totalCount = sortedTests.length;
+-        const matchCount = filteredTests.length;
+-        const hasFilters = difficultyFilter !== "All" || boardFilter !== "All";
+-
+-        // Recommended paper_code — first in-progress unlocked, then first unlocked-not-completed.
+-        const explicitRecommended = sortedTests.find((t) => t.recommended)?.paper_code;
+-        const allCompleted = sortedTests.every((t) => t.is_completed);
+-        const recommendedCode = (() => {
+-          if (allCompleted) return null;
+-          if (explicitRecommended) return explicitRecommended;
+-          const inProg = sortedTests.find(
+-            (t) => resolveAccess(t) === "full" && !t.is_completed && isTestInProgress(t),
+-          );
+-          if (inProg) return inProg.paper_code || inProg.test_id;
+-          const next = sortedTests.find(
+-            (t) => resolveAccess(t) === "full" && !t.is_completed,
+-          );
+-          return next ? next.paper_code || next.test_id : null;
+-        })();
+-
+-        const toolbar = (
+-          <div className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-card/50 p-3">
+-            {availableDifficulties.length > 0 && (
+-              <div className="flex flex-wrap items-center gap-2">
+-                <span className="text-[11px] font-bold uppercase tracking-wide text-muted-foreground">Difficulty</span>
+-                {["All", ...availableDifficulties].map((d) => (
+-                  <button
+-                    key={d}
+-                    onClick={() => setDifficultyFilter(d)}
+-                    className={`text-[11px] font-semibold px-2.5 py-1 rounded-full border transition-colors ${
+-                      difficultyFilter === d
+-                        ? "bg-primary text-primary-foreground border-primary"
+-                        : "bg-background text-foreground border-border hover:bg-muted"
+-                    }`}
+-                  >
+-                    {d}
+-                  </button>
+-                ))}
+-              </div>
+-            )}
+-            <div className="flex flex-wrap items-center gap-2">
+-              <span className="text-[11px] font-bold uppercase tracking-wide text-muted-foreground">Board</span>
+-              {BOARD_OPTIONS.map((b) => (
+-                <button
+-                  key={b}
+-                  onClick={() => setBoardFilter(b)}
+-                  className={`text-[11px] font-semibold px-2.5 py-1 rounded-full border transition-colors ${
+-                    boardFilter === b
+-                      ? "bg-primary text-primary-foreground border-primary"
+-                      : "bg-background text-foreground border-border hover:bg-muted"
+-                  }`}
+-                >
+-                  {b}
+-                </button>
++            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
++              {mathTests.filter(t => (difficultyFilter === "All" || t.difficulty === difficultyFilter) &&
++                  (boardFilter === "All" || t.board === boardFilter)).map(test => (
++                <Card key={test.test_id}>
++                  <CardContent className="space-y-3 p-4">
++                    <h3 className="font-semibold">{test.name}</h3>
++                    <p className="text-xs text-muted-foreground">
++                      {test.completed ? "Completed (server reported)" : test.full ? "Access granted" : "Full access not verified"}
++                    </p>
++                    <Button size="sm" asChild>
++                      <Link to={`/mock-exams/maths?test_id=${encodeURIComponent(test.test_id)}&mode=${test.full ? "full" : "preview"}`}>
++                        {test.full ? "Start new attempt" : "Preview"}
++                      </Link>
++                    </Button>
++                  </CardContent>
++                </Card>
+               ))}
+             </div>
+-            <p className="ml-auto text-xs font-semibold text-muted-foreground">
+-              {matchCount} of {totalCount} tests
+-            </p>
+-          </div>
+-        );
+-
+-        const cardItems = filteredTests.map((test) => {
+-          const access = resolveAccess(test);
+-          const buyKey = test.paper_code || test.test_id;
+-          const buyIndex = originalIndexMap.get(buyKey) ?? 0;
+-          const isNextTest =
+-            !test.is_completed &&
+-            access !== "locked" &&
+-            !filteredTests
+-              .slice(0, filteredTests.indexOf(test))
+-              .some((t) => resolveAccess(t) !== "locked" && !t.is_completed);
+-          const displayName = test.title || test.paper_name;
+-          const duration =
+-            test.duration ||
+-            (test.duration_minutes ? `${test.duration_minutes} min` : undefined);
+-          const inProgress = access === "full" && !test.is_completed && isTestInProgress(test);
+-          const savedQ = inProgress ? getSavedQ(test) : null;
+-          const isRecommended =
+-            !test.is_completed &&
+-            access === "full" &&
+-            !!recommendedCode &&
+-            (test.paper_code || test.test_id) === recommendedCode;
+-
+-          return (
+-            <MockTestCard
+-              key={test.test_id}
+-              testId={test.test_id}
+-              testName={displayName}
+-              totalQuestions={test.total_questions}
+-              duration={duration}
+-              isCompleted={test.is_completed}
+-              access={access}
+-              isNext={isNextTest}
+-              buyUrl={MATHS_BUY_URLS[buyIndex]}
+-              buyPrice="£3.99"
+-              board={test.board || "Mixed 11+"}
+-              lastScore={test.userResult?.score ?? null}
+-              inProgress={inProgress}
+-              savedQuestionNumber={savedQ}
+-              isRecommended={isRecommended}
+-              anchorId={`mock-card-${buyKey}`}
+-              bundleHint="Or get all 12 for £19.99"
+-              testRoute={`/mock-exams/maths?test_id=${encodeURIComponent(test.test_id)}&name=${encodeURIComponent(displayName)}${access === "full" ? "&unlocked=true" : ""}`}
+-              previewRoute={`/mock-exams/maths?test_id=${encodeURIComponent(test.test_id)}&name=${encodeURIComponent(displayName)}&mode=preview${MATHS_BUY_URLS[buyIndex] ? `&buyUrl=${encodeURIComponent(MATHS_BUY_URLS[buyIndex])}` : ""}`}
+-            />
+-          );
+-        });
+-
+-        // Placeholder cards for papers not returned by backend (only when no filters active)
+-        if (!hasFilters && mathTests.length > 0 && mathTests.length < TOTAL_MATH_PAPERS) {
+-          const extras = Array.from({ length: Math.min(TOTAL_MATH_PAPERS - mathTests.length, 5) }).map((_, i) => {
+-            const globalIndex = mathTests.length + i;
+-            return (
+-              <MockTestCard
+-                key={`extra-${i}`}
+-                testId={`math_paper_${globalIndex + 1}`}
+-                testName={`Maths Paper ${globalIndex + 1}`}
+-                totalQuestions={20}
+-                duration="50 mins"
+-                access="locked"
+-                board="Mixed 11+"
+-                buyUrl={MATHS_BUY_URLS[globalIndex]}
+-                buyPrice="£3.99"
+-                bundleHint="Or get all 12 for £19.99"
+-                anchorId={`mock-card-math_paper_${globalIndex + 1}`}
+-                testRoute={`/mock-exams/maths?test_id=math_paper_${globalIndex + 1}&name=Maths%20Paper%20${globalIndex + 1}`}
+-              />
+-            );
+-          });
+-          cardItems.push(...extras);
+-        }
+-
+-        const grid = mathLoading ? (
+-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+-            <Card className="flex flex-col border-border">
+-              <CardContent className="flex flex-1 items-center justify-center p-8">
+-                <Loader2 size={20} className="animate-spin text-muted-foreground" />
+-              </CardContent>
+-            </Card>
+-          </div>
+-        ) : filteredTests.length === 0 ? (
+-          <div className="flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed border-border bg-muted/20 py-12 text-center">
+-            <p className="text-sm font-semibold text-foreground">No tests match your filters</p>
+-            <Button
+-              size="sm"
+-              variant="outline"
+-              onClick={() => {
+-                setDifficultyFilter("All");
+-                setBoardFilter("All");
+-              }}
+-            >
+-              Clear filters
+-            </Button>
+-          </div>
+-        ) : (
+-          <ProgressiveCardGrid items={cardItems} itemLabel="maths papers" />
+-        );
+-
+-        const ownedCount = mathTests.filter(t => resolveAccess(t) === "full").length;
+-        const showNudge = loggedIn && !testUserFlag && ownedCount > 0 && ownedCount < TOTAL_MATH_PAPERS;
+-
+-        return (
+-          <SubjectSection
+-            id="mock-maths"
+-            title="Maths"
+-            description="Work through realistic, full-length 11+ maths mock papers step by step and track progress as confidence builds."
+-            meta={`${TOTAL_MATH_PAPERS} mock papers available`}
+-            features={["Timed practice", "Instant scoring", "Progress tracking"]}
+-            toolbar={toolbar}
+-            bundles={
+-              <>
+-                <BundleCard
+-                  title="Maths Mock Pack (6 Tests)"
+-                  price="£9.99"
+-                  description="Perfect for focused exam preparation."
+-                  savingsLabel="Save 40% vs single tests"
+-                  badge="Coming soon"
+-                  disabled
+-                  includes={["6 full mock papers", "Instant scoring", "Progress tracking"]}
+-                  cta={
+-                    <Button
+-                      className="w-full h-9 gap-1.5 font-bold text-xs"
+-                      asChild
+-                    >
+-                      <a href="https://kiarolabs.gumroad.com/l/akizdp" target="_blank" rel="noopener noreferrer">
+-                        <Package size={12} /> Get 6 tests for £9.99
+-                      </a>
+-                    </Button>
+-                  }
+-                />
+-                <BundleCard
+-                  title="Maths Complete Pack (12 Tests)"
+-                  price="£19.99"
+-                  description="Complete 11+ mock exam practice with full coverage."
+-                  savingsLabel="Save 60% vs single tests"
+-                  badge="Coming soon"
+-                  highlight
+-                  disabled
+-                  includes={["All 12 mock papers", "Instant scoring", "Progress tracking", "Lifetime access"]}
+-                  cta={
+-                    <Button
+-                      className="w-full h-9 gap-1.5 font-bold text-xs"
+-                      asChild
+-                    >
+-                      <a href="https://kiarolabs.gumroad.com/l/rswci" target="_blank" rel="noopener noreferrer">
+-                        <Package size={12} /> Get all 12 tests for £19.99
+-                      </a>
+-                    </Button>
+-                  }
+-                />
+-              </>
+-            }
+-          >
+-            {grid}
+-            {showNudge && (
+-              <div className="mt-4">
+-                <UpgradeNudge
+-                  purchasedCount={ownedCount}
+-                  hasFullAccess={testUserFlag}
+-                />
+-              </div>
+-            )}
+-          </SubjectSection>
+-        );
+-      })()}
+-
+-
++          </>
++        )}
++      </SubjectSection>
+ 
+       {/* ── 2. Section Tests ── */}
+       <section className="bg-muted/20 py-5 lg:py-6">
+@@ -528,25 +224,6 @@
+         </div>
+       </section>
+ 
+-      {/* ── 3. Single test option (bundles live in the Maths rail above) ── */}
+-      <section className="py-6 lg:py-8 bg-background">
+-        <div className="container">
+-          <h2 className="text-lg font-bold tracking-tight text-foreground">Just want one test?</h2>
+-          <p className="mt-1 text-sm text-muted-foreground">
+-            Try a single timed mock to see how the experience works before committing to a pack.
+-          </p>
+-          <div className="mt-4 grid gap-4 sm:grid-cols-3">
+-            <PricingCard
+-              title="Single test"
+-              price="£3.99"
+-              description="1 mock test · Instant scoring"
+-              buyUrl={MATHS_BUY_URLS[0]}
+-              buyLabel="Buy one test for £3.99"
+-            />
+-          </div>
+-        </div>
+-      </section>
+-
+       {/* Final CTA — non-logged-in only */}
+       {!loggedIn && (
+         <section className="bg-primary py-10 lg:py-12">
+@@ -556,7 +233,7 @@
+             </h2>
+             <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+               <Button size="lg" variant="secondary" asChild className="h-11 px-8 font-bold text-primary shadow-md hover:bg-secondary/90 hover:-translate-y-0.5 transition-all">
+-                <Link to="/account?tab=register">Get started</Link>
++                <Link to="/login">Sign in</Link>
+               </Button>
+               <Button variant="outline" size="lg" asChild className="h-11 px-7 font-semibold border-primary-foreground/30 text-primary-foreground hover:bg-primary-foreground/10 transition-all">
+                 <Link to="/practice">Explore practice modules <ArrowRight size={14} className="ml-1" /></Link>
