@@ -35,12 +35,15 @@ const pins = {
   "src/App.tsx": ["a03f9e4dc580ab0c8ba05028659c9d3c8d51113e", "53dc6ffac32376de79d56b7390c087a863d99954"],
   "src/pages/PrintableUpload.tsx": ["691cd9828ab7b771819fef66b0aabf0a400b532d", "4722cd8c6d5320dc48b04d418908dc7bc4cac231"],
   "src/pages/DashboardInsights.tsx": ["79746953f1d4407e436208e861b5315cb2590fd6", "f4b9a8f6e743bfe9396adcf2a96ba14797d51f56"],
-  "src/pages/MyModules.tsx": ["a325e6fc5380c116062b6ff50aab4363c731707e", "561f234ac30a870fcd75679a586adabcfee3bc3a"],
+  "src/pages/MyModules.tsx": ["a325e6fc5380c116062b6ff50aab4363c731707e", "b417c147aae36a41b363c6333885a8bc6f56cdba"],
   "src/pages/MathsMockTest.tsx": ["385c279287aab3979e46ff75aa6e2070ec297631", "79db0ac87ecb7944ac7196a70caea7cff11808b8"],
   "src/pages/MockExams.tsx": ["7182a5c2a2e88ac2cd54fd9357d09a35d9c71e9e", "2bae62ad322e292f1735755f25749ccf5e042fdf"],
   "src/pages/ModuleDetail.tsx": ["52113b94cb8079dee0511901c4d65827610e3236", "b07987593e684d14e1775a1c8056a946fe64880d"],
   "src/components/practice/ApiLessonCard.tsx": ["189ecda444a09429d04b71a5525061e6cb29fb47", "45b77353ae0e8008385c4d3ba874d8fe6d844dbb"],
-  "src/lib/comprehension.ts": ["46d613b1857f7a7f9519a427e6570e54d2259102", "46d613b1857f7a7f9519a427e6570e54d2259102"]
+  "src/lib/comprehension.ts": ["46d613b1857f7a7f9519a427e6570e54d2259102", "46d613b1857f7a7f9519a427e6570e54d2259102"],
+  "src/pages/PracticeHub.tsx": ["4cd6efc14093fc88c4f7934a94f90443797c4009", "090a051b6eade80764ae07f12539e689fd0c9a56"],
+  "src/components/practice/PracticeModuleCard.tsx": ["5f8b5e1172da51c7695bba49a6ddfc7bc353e3dd", "5f8b5e1172da51c7695bba49a6ddfc7bc353e3dd"],
+  "src/pages/OnlinePractice.tsx": ["65d551bc03d7758031a7d372457e5dace77bdcd0", "943b2f5e82cca33dbdbc90d55e9c54e3c4b5a155"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -2270,5 +2273,160 @@ for(const mode of ["anonymous","stale-anonymous","disabled","unknown-slug","inva
   assert.equal(new URL(old,"https://synthetic.invalid").searchParams.get("mode"),"preview");
   assert.equal(new URL(fixed,"https://synthetic.invalid").searchParams.get("mode"),null);
   assert.equal(new URL(fixed,"https://synthetic.invalid").searchParams.get("lesson_id"),"synthetic&mode=preview");repair++;
+}
+// PracticeHub: prove early personalized entry is not a real entitlement,
+// and exercise exact current-session dashboard effect + shared parser.
+const hubPath="src/pages/PracticeHub.tsx",oldHubCardPath="src/components/practice/PracticeModuleCard.tsx";
+const hubContext={MODULE_API_KEY:verifiedModuleMap};
+const hubReadGrants=vm.runInNewContext(extractPlain(patched[modulesPath],"readModuleGrants"),hubContext);
+const hubReadCard=vm.runInNewContext(extractPlain(patched[hubPath],"readPracticeHubCard"),hubContext);
+const hubSlugs=Object.keys(verifiedModuleMap);
+{
+  // Original exact condition: one non-maths grant enabled a maths quick drill.
+  const source=original[hubPath];
+  const a=source.indexOf("  const loggedIn = isAuthenticated();"),b=source.indexOf("  return (",a);
+  const c={practiceModules:hubSlugs.map(slug=>({slug})),isAuthenticated:()=>true,
+    useDashboardData:()=>({data:{modules:{spelling:{unlocked:true}}},getAccess:slug=>slug==="spellingsprint"?"full":"locked",getModuleData:()=>({})})};
+  const shown=vm.runInNewContext("(()=>{"+source.slice(a,b)+"return shouldShowPersonalizedPractice;})()",c);
+  assert.equal(shown,true);assert.ok(source.includes('<QuickDrillCard moduleSlug="mathsprint"'));baseline++;
+  assert.ok(source.includes("mockRecommendations.slice(0, 2)")&&source.includes("<ContinueLearningSection />")&&source.includes("<DailyGoalCard />"));baseline++;
+  assert.ok(source.includes("completionPercent: modData.completion_percent ?? 0"));baseline++;
+  assert.ok(source.includes('to="/practice/session/mathsprint?mode=preview"'));baseline++;
+  // Execute existing card's exact purchase handler only with local mocks.
+  const card=original[oldHubCardPath],buy=extractPlain(card,"handleBuyClick");
+  const calls=[],context={isAuthenticated:()=>true,module:{slug:"synthetic"},buyUrl:"https://synthetic.invalid",
+    storePurchaseIntent:v=>calls.push(["intent",v]),navigate:v=>calls.push(["navigate",v]),window:{open:(...v)=>calls.push(["open",...v])}};
+  vm.runInNewContext(buy,context)();
+  assert.deepEqual(calls,[["open","https://synthetic.invalid","_blank"]]);baseline++;
+  calls.length=0;context.isAuthenticated=()=>false;
+  vm.runInNewContext(buy,context)();
+  assert.equal(calls[0][0],"intent");assert.deepEqual(calls[1],["navigate","/account"]);baseline++;
+  assert.ok(card.includes("Purchased ✓")&&card.includes("`/practice/session/${module.slug}`"));baseline++;
+}
+{
+  for(const slug of hubSlugs){
+    assert.deepEqual(plain(hubReadCard(null,slug)),{access:"unknown",route:null});repair++;
+    const grant=hubReadGrants({modules:{[verifiedModuleMap[slug]]:{unlocked:true,completed_lessons:0,total_lessons:5,completion_percent:0}}});
+    for(const other of hubSlugs){
+      const card=hubReadCard(grant,other);
+      assert.deepEqual(plain(card),other===slug?{access:"granted",route:"/practice/module/"+slug,progress:{completed:0,total:5,percentage:0}}:
+        {access:"unknown",route:null});
+      repair++;
+    }
+    const denied=hubReadGrants({modules:{[verifiedModuleMap[slug]]:{unlocked:false,completed_lessons:5,total_lessons:5,completion_percent:100}}});
+    assert.deepEqual(plain(hubReadCard(denied,slug)),{access:"denied",route:null});repair++;
+    const partial=hubReadGrants({modules:{[verifiedModuleMap[slug]]:{unlocked:true,completed_lessons:2,total_lessons:5,completion_percent:100}}});
+    assert.deepEqual(plain(hubReadCard(partial,slug)),{access:"granted",route:"/practice/module/"+slug,progress:{completed:2,total:5}});repair++;
+  }
+  assert.deepEqual(plain(hubReadCard({unknown:{unlocked:true}},"unknown")),{access:"unknown",route:null});repair++;
+  assert.deepEqual(plain(hubReadCard(Object.create({mathsprint:{unlocked:true}}),"mathsprint")),{access:"unknown",route:null});repair++;
+  assert.deepEqual(plain(hubReadCard({["__proto__"]:{unlocked:true}},"__proto__")),{access:"unknown",route:null});repair++;
+  for(const raw of [null,{},[],{modules:{}},{modules:{maths:{unlocked:true},math:{unlocked:false}}},
+    {modules:{maths:{unlocked:"true"}}},{modules:{maths:{attempts:5}}}]){
+    assert.deepEqual(plain(hubReadCard(hubReadGrants(raw),"mathsprint")),{access:"unknown",route:null});repair++;
+  }
+  assert.deepEqual(plain(hubReadCard(hubReadGrants({modules:{math:{unlocked:true}}}),"mathsprint")),{access:"granted",route:"/practice/module/mathsprint"});repair++;
+}
+function hubEnv(p){
+  const token=p.a.getToken(),revision=p.a.getSessionRevision(),events=[];
+  let cleanup;
+  const c={token,revision,session:p.a.bindUatSession(token,revision),API_BASE:p.api.API_BASE,apiFetch:p.api.apiFetch,fetchMe:p.api.fetchMe,
+    verifyUatSessionIdentity:p.b.verifyUatSessionIdentity,readModuleGrants:hubReadGrants,
+    useEffect:f=>{cleanup=f()},setGrants:x=>events.push(["Grant",x]),setLoading:x=>events.push(["Loading",x])};
+  return {events,run:()=>runMockEffect(patched[hubPath],c,"  }, [token, revision]"),cancel:()=>cleanup?.()};
+}
+for(const role of ["student","teacher","admin"]){
+  for(const slug of hubSlugs){
+    for(const unlocked of [true,false]){
+      const calls=[];
+      const p=await load(enabled,testOrigin,async(u,o)=>{
+        const url=new URL(u);calls.push(url.pathname);assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+        if(url.pathname==="/me")return {ok:true,json:async()=>identity(role)};
+        assert.equal(url.pathname,"/dashboard");
+        return {ok:true,json:async()=>({modules:{[verifiedModuleMap[slug]]:{unlocked}}})};
+      });
+      seed(p,role);const h=hubEnv(p);h.run();await tick();await tick();
+      assert.deepEqual(calls,["/me","/dashboard"]);
+      const result=h.events.filter(([k])=>k==="Grant");assert.equal(result.length,1);
+      const cards=hubSlugs.map(other=>hubReadCard(result[0][1],other));
+      assert.deepEqual(plain(cards.flatMap(c=>c.route?[c.route]:[])),unlocked?["/practice/module/"+slug]:[]);
+      assert.equal(cards[hubSlugs.indexOf(slug)].access,unlocked?"granted":"denied");repair++;
+    }
+  }
+}
+for(const mode of ["anonymous","stale-anonymous","disabled","invalid-identity","me-error","me-response-late","me-body-late","me-transport",
+  "dashboard-error","dashboard-unknown","dashboard-math-conflict","dashboard-malformed","dashboard-response-late","dashboard-body-late",
+  "dashboard-aba","dashboard-cancelled","dashboard-transport","dashboard-deny","dashboard-empty-progress","dashboard-zero"]){
+  const d=deferred(),calls=[];
+  const p=await load(mode==="disabled"?patched:enabled,testOrigin,async(u,o)=>{
+    const url=new URL(u);calls.push(url.pathname);assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+    if(url.pathname==="/me"){
+      if(mode==="me-response-late")return d.promise;
+      if(mode==="me-transport")throw Error("synthetic outage");
+      return {ok:mode!=="me-error",json:()=>mode==="me-body-late"?d.promise:Promise.resolve(identity(mode==="invalid-identity"?"owner":"student"))};
+    }
+    assert.equal(url.pathname,"/dashboard");
+    if(mode==="dashboard-response-late")return d.promise;
+    if(mode==="dashboard-transport")throw Error("synthetic outage");
+    const payload=mode==="dashboard-unknown"?{modules:{}}:mode==="dashboard-math-conflict"?{modules:{maths:{unlocked:true},math:{unlocked:false}}}:
+      mode==="dashboard-malformed"?{modules:{maths:{unlocked:"true"}}}:mode==="dashboard-deny"?{modules:{maths:{unlocked:false}}}:
+      mode==="dashboard-zero"?{modules:{maths:{unlocked:true,completed_lessons:0,total_lessons:5,completion_percent:0}}}:{modules:{maths:{unlocked:true}}};
+    return {ok:mode!=="dashboard-error",json:()=>["dashboard-body-late","dashboard-aba","dashboard-cancelled"].includes(mode)?d.promise:Promise.resolve(payload)};
+  });
+  if(!mode.includes("anonymous"))seed(p,"student");
+  const h=hubEnv(p);if(mode==="stale-anonymous")p.a.storeToken("replacement");
+  h.run();await tick();
+  if(mode.endsWith("late"))p.a.storeToken("replacement");
+  if(mode==="dashboard-aba"){const t=p.a.getToken();p.a.logout();p.a.storeToken(t);}
+  if(mode==="dashboard-cancelled")h.cancel();
+  const response=body=>({ok:true,json:async()=>body});
+  const payload={modules:{maths:{unlocked:true}}};
+  d.resolve(mode==="me-response-late"?response(identity("student")):mode==="me-body-late"?identity("student"):
+    mode==="dashboard-response-late"?response(payload):payload);
+  await tick();await tick();
+  const found=h.events.filter(([k])=>k==="Grant"),success=["dashboard-deny","dashboard-empty-progress","dashboard-zero"].includes(mode);
+  assert.equal(found.length,success?1:0,mode);
+  if(success){
+    const card=hubReadCard(found[0][1],"mathsprint");
+    assert.equal(card.access,mode==="dashboard-deny"?"denied":"granted");
+    assert.equal(card.progress?.percentage,mode==="dashboard-zero"?0:undefined);
+  }
+  const noCall=["anonymous","stale-anonymous","disabled"].includes(mode);
+  const onlyMe=["invalid-identity","me-error","me-response-late","me-body-late","me-transport"].includes(mode);
+  assert.deepEqual(calls,noCall?[]:onlyMe?["/me"]:["/me","/dashboard"],mode);repair++;
+}
+{
+  const src=patched[hubPath];
+  assert.ok(src.includes("import { readModuleGrants } from \"./MyModules\""));
+  assert.ok(patched[modulesPath].includes("export { readModuleGrants }"));
+  assert.ok(src.includes("<PracticeHubContent key={revision}"));
+  assert.ok(src.includes("if (token && !session.isCurrent()) return null"));
+  assert.ok(src.includes("card.route ?")&&src.includes("<Link to={card.route}>"));
+  assert.ok(!/mockRecommendations|mockRecentActivity|DailyGoalCard|ContinueLearningSection|RecommendationCard|QuickDrillCard|PracticeModuleCard|PRACTICE_MODULE_PURCHASES|isAdmin\(|useDashboardData\(|storePurchaseIntent|window\.open|\?mode=preview|\/account\?tab=register|\/practice\/session\/|\bfetch\(/.test(src));
+  assert.ok(src.includes("card.progress.percentage !== undefined"));repair++;
+}
+// Alternate online-practice entry shares the verified hub; no purchase
+// success or subject entitlement may be inferred from its URL.
+const onlinePath="src/pages/OnlinePractice.tsx";
+{
+  const src=original[onlinePath];
+  const events=[];
+  const oldCtx={searchParams:new URLSearchParams("purchase=success"),toast:v=>events.push(["toast",v]),
+    setSearchParams:(...v)=>events.push(["search",...v]),useEffect:f=>f()};
+  runMockEffect(src,oldCtx,"  }, []");
+  assert.equal(events[0][0],"toast");assert.match(events[0][1].title,/Purchase successful/);baseline++;
+  const a=src.indexOf("  const hasAnyUnlocked ="),b=src.indexOf("  return (",a);
+  const c={dashboardData:{modules:{spelling:{unlocked:true}}},loggedIn:true,
+    allModules:hubSlugs.map(slug=>({slug})),getAccess:slug=>slug==="spellingsprint"?"full":"locked"};
+  const paid=vm.runInNewContext("(()=>{"+src.slice(a,b)+"return isPaid;})()",c);
+  assert.equal(paid,true);assert.ok(src.includes('to="/practice/session/mathsprint"'));baseline++;
+  assert.ok(src.includes("mockRecommendations.slice")&&src.includes("<QuickDrillCard moduleSlug=\"mathsprint\""));baseline++;
+  assert.ok(src.includes("moduleData.completion_percent ?? 0")&&src.includes("<ProgressOverviewSection />"));baseline++;
+  const staged=patched[onlinePath];
+  assert.ok(staged.includes('<Link to="/practice">Open practice modules</Link>'));
+  assert.ok(!/useEffect|useSearchParams|purchase|toast|isAuthenticated\(|isAdmin\(|useDashboardData\(|mockRecommendations|QuickDrillCard|PracticeModuleCard|ContinueLearningSection|ProgressOverviewSection|\/practice\/session\/|\/pricing|\/account\?tab=register|\bfetch\(|apiFetch/.test(staged.replace(/\/\/[^\n]*/g,"")));
+  assert.ok(staged.includes("Adaptive AI and personalized feedback require verified UAT evidence"));
+  assert.ok(patched["src/App.tsx"].includes('path="/practice" element={<PracticeHub />}'));
+  repair++;
 }
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");

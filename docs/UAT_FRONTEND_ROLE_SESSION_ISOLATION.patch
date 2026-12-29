@@ -4871,13 +4871,14 @@
                        )}
                      </div>
                    </CardContent>
-@@ -127,6 +186,6 @@
+@@ -127,6 +186,7 @@
        <Footer />
      </div>
    );
 -};
 +}
  
++export { readModuleGrants };
  export default MyModules;
 diff --git a/src/pages/MathsMockTest.tsx b/src/pages/MathsMockTest.tsx
 --- a/src/pages/MathsMockTest.tsx
@@ -6818,3 +6819,547 @@ diff --git a/src/components/practice/ApiLessonCard.tsx b/src/components/practice
                  {ctaLabel} <ArrowRight size={12} className="ml-1" />
                </Link>
              </Button>
+diff --git a/src/pages/PracticeHub.tsx b/src/pages/PracticeHub.tsx
+--- a/src/pages/PracticeHub.tsx
++++ b/src/pages/PracticeHub.tsx
+@@ -1,158 +1,158 @@
+ import { Link } from "react-router-dom";
++import { useEffect, useState, useSyncExternalStore } from "react";
+ import { Button } from "@/components/ui/button";
++import { Card, CardContent } from "@/components/ui/card";
++import { Badge } from "@/components/ui/badge";
++import { Progress } from "@/components/ui/progress";
+ import { ProductLayout } from "@/components/layouts/ProductLayout";
+ import { CompactPageHeader } from "@/components/layouts/CompactPageHeader";
+-import { PracticeModuleCard } from "@/components/practice/PracticeModuleCard";
+-import { RecommendationCard } from "@/components/practice/RecommendationCard";
+-import { QuickDrillCard } from "@/components/practice/QuickDrillCard";
+-import { ContinueLearningSection } from "@/components/practice/ContinueLearningSection";
+-import { DailyGoalCard } from "@/components/practice/DailyGoalCard";
+-import { isAuthenticated } from "@/lib/auth";
+-import { modules, mockRecommendations } from "@/lib/mockData";
+-import { useDashboardData } from "@/hooks/useDashboardData";
+-import { PRACTICE_MODULE_PURCHASES } from "@/lib/practiceModulePurchases";
+-const practiceModules = modules;
++import { ModuleIcon } from "@/components/practice/ModuleIcon";
++import { ArrowRight, Clock, BarChart3, Lock } from "lucide-react";
++import { bindUatSession, getToken, getSessionRevision, subscribeSessionRevision } from "@/lib/auth";
++import { verifyUatSessionIdentity } from "@/lib/access";
++import { API_BASE, apiFetch, fetchMe } from "@/lib/api";
++import { MODULE_API_KEY } from "@/hooks/useDashboardData";
++import { modules } from "@/lib/mockData";
++import { readModuleGrants } from "./MyModules";
++
++// Only an explicit grant from the current verified dashboard permits a
++// subject route. ModuleDetail independently verifies the selected curriculum.
++function readPracticeHubCard(grants: ReturnType<typeof readModuleGrants>, slug: string) {
++  const grant = grants &&
++    Object.prototype.hasOwnProperty.call(MODULE_API_KEY, slug) &&
++    Object.prototype.hasOwnProperty.call(grants, slug) ? grants[slug] : undefined;
++  const full = grant?.unlocked === true;
++  return {
++    access: full ? "granted" : grant?.unlocked === false ? "denied" : "unknown",
++    route: full ? `/practice/module/${encodeURIComponent(slug)}` : null,
++    progress: full ? grant?.progress : undefined,
++  };
++}
+ 
+ const PracticeHub = () => {
+-  const loggedIn = isAuthenticated();
+-  const { data: dashboardData, getAccess, getModuleData } = useDashboardData();
+-  const hasAnyUnlockedModule = Boolean(
+-    dashboardData &&
+-      practiceModules.some((module) => getAccess(module.slug) === "full"),
+-  );
+-  const shouldShowPersonalizedPractice = loggedIn && hasAnyUnlockedModule;
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <PracticeHubContent key={revision} revision={revision} />;
++};
++
++function PracticeHubContent({ revision }: { revision: number }) {
++  const [token] = useState(getToken);
++  const [session] = useState(() => bindUatSession(token, revision));
++  const [grants, setGrants] = useState<ReturnType<typeof readModuleGrants>>(null);
++  const [loading, setLoading] = useState(!!token);
++
++  useEffect(() => {
++    let cancelled = false;
++    const current = () => !cancelled && session.isCurrent();
++    if (!token) return;
++    (async () => {
++      try {
++        if (!current()) return;
++        const identity = await verifyUatSessionIdentity(token, fetchMe, current);
++        if (!current() || !identity) return;
++        const response = await apiFetch(`${API_BASE}/dashboard`, {
++          headers: { Authorization: `Bearer ${token}` },
++        });
++        if (!current() || !response.ok) return;
++        const confirmed = readModuleGrants(await response.json());
++        if (current() && confirmed) setGrants(confirmed);
++      } catch {
++        // Unavailable/unknown is not a denied grant or zero progress.
++      } finally {
++        if (current()) setLoading(false);
++      }
++    })();
++    return () => { cancelled = true; };
++  }, [token, revision]);
++
++  if (token && !session.isCurrent()) return null;
+ 
+   return (
+-    <ProductLayout minimalFooter={loggedIn}>
++    <ProductLayout minimalFooter={!!token}>
+       <CompactPageHeader
+         title="Practice Modules"
+-        subtitle="Continue building skills with short, focused practice sessions."
++        subtitle="Choose a verified module for short, focused practice sessions."
+       />
+ 
+-      {/* Daily Goal - UI-only daily entry point */}
+-      {shouldShowPersonalizedPractice && <DailyGoalCard />}
+-
+-      {/* Continue Learning Strip */}
+-      {shouldShowPersonalizedPractice && (
+-        <>
+-          <ContinueLearningSection />
+-          <div className="container -mt-2 mb-2">
+-            <p className="text-xs text-muted-foreground">
+-              You've already made progress - keep the momentum going.
+-            </p>
+-          </div>
+-        </>
+-      )}
+-
+-      {/* Best next step - merged: resume, weak topic, quick drill */}
+-      {shouldShowPersonalizedPractice && (
+-        <section className="py-4 lg:py-5 bg-background">
+-          <div className="container">
+-            <h2 className="text-sm font-bold text-foreground mb-3">
+-              Best next step
+-            </h2>
+-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+-              {mockRecommendations.slice(0, 2).map((r) => (
+-                <RecommendationCard key={r.id} recommendation={r} />
+-              ))}
+-              <QuickDrillCard moduleSlug="mathsprint" moduleName="MathSprint" />
+-            </div>
+-          </div>
+-        </section>
+-      )}
+-
+-      {loggedIn && !hasAnyUnlockedModule && (
+-        <section className="py-4 lg:py-5 bg-background">
+-          <div className="container">
+-            <h2 className="text-sm font-bold text-foreground mb-1">
+-              Choose a learning pack to start
+-            </h2>
+-            <p className="text-sm text-muted-foreground">
+-              Unlock a module to start personalised practice.
+-            </p>
+-          </div>
+-        </section>
+-      )}
+-
+-      {/* Module Grid */}
+       <section id="modules" className="py-5 lg:py-6 bg-secondary/40">
+         <div className="container">
+-          <h2 className="text-sm font-bold text-foreground mb-3">
+-            All modules
+-          </h2>
++          {!token ? (
++            <p className="mb-4 text-sm text-muted-foreground">
++              <Link to="/login" className="font-semibold underline">Sign in</Link> with your assigned UAT account to view available modules.
++            </p>
++          ) : loading ? (
++            <p role="status" className="mb-4 text-sm text-muted-foreground">Checking module access…</p>
++          ) : grants === null ? (
++            <p role="status" className="mb-4 text-sm text-muted-foreground">Module access and progress are unverified.</p>
++          ) : null}
+           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+-            {practiceModules.map((m) => {
+-              const access = loggedIn ? getAccess(m.slug) : "locked";
+-              const modData = getModuleData(m.slug);
+-              const progress = modData.unlocked && modData.attempts > 0
+-                ? {
+-                    moduleSlug: m.slug,
+-                    completionPercent: modData.completion_percent ?? 0,
+-                    questionsAnswered: modData.attempts,
+-                    accuracyRate: modData.accuracy,
+-                    lastPracticed: "",
+-                    lessonsCompleted: modData.completed_lessons ?? 0,
+-                    totalLessons: modData.total_lessons ?? 0,
+-                  }
+-                : undefined;
++            {modules.map(module => {
++              const card = readPracticeHubCard(grants, module.slug);
+               return (
+-                <PracticeModuleCard
+-                  key={m.id}
+-                  module={m as any}
+-                  access={access}
+-                  progress={loggedIn ? progress : undefined}
+-                  loggedIn={loggedIn}
+-                  buyUrl={PRACTICE_MODULE_PURCHASES[m.slug]?.url}
+-                  buyPrice={PRACTICE_MODULE_PURCHASES[m.slug]?.price}
+-                />
++                <Card key={module.id} className="group flex flex-col border border-border bg-card overflow-hidden">
++                  {module.imageSrc && (
++                    <div className="relative h-36 w-full overflow-hidden">
++                      <img src={module.imageSrc} alt={module.title} className="h-full w-full object-cover" />
++                    </div>
++                  )}
++                  <CardContent className="flex flex-1 flex-col p-6 sm:p-8">
++                    <div className="mb-4 flex items-start justify-between gap-2">
++                      <div className="flex h-12 w-12 items-center justify-center rounded-lg bg-primary/5">
++                        <ModuleIcon name={module.icon} className="h-6 w-6 text-primary" />
++                      </div>
++                      <div className="flex flex-col items-end gap-1">
++                        <Badge variant="secondary">{module.difficulty}</Badge>
++                        <Badge variant={card.access === "granted" ? "default" : "outline"}>
++                          {card.access === "granted" ? "Access granted" :
++                            card.access === "denied" ? "Access not granted" : "Access unverified"}
++                        </Badge>
++                      </div>
++                    </div>
++                    <h3 className="text-xl font-bold text-foreground">{module.title}</h3>
++                    <p className="mt-2 flex-1 text-sm leading-relaxed text-muted-foreground">{module.description}</p>
++                    <div className="mt-4 flex flex-wrap gap-3 text-xs text-muted-foreground">
++                      <span className="flex items-center gap-1"><Clock size={12} /> {module.estimatedTime}</span>
++                      <span className="flex items-center gap-1"><BarChart3 size={12} /> {module.ageBand}</span>
++                    </div>
++                    {card.progress && (
++                      <div className="mt-4">
++                        <div className="mb-1 flex justify-between text-xs text-muted-foreground">
++                          <span>{card.progress.completed}/{card.progress.total} lessons</span>
++                          {card.progress.percentage !== undefined && <span>{card.progress.percentage}%</span>}
++                        </div>
++                        {card.progress.percentage !== undefined && <Progress value={card.progress.percentage} className="h-2" />}
++                      </div>
++                    )}
++                    {card.access === "granted" && !card.progress && (
++                      <p className="mt-4 text-xs text-muted-foreground">Progress not reported.</p>
++                    )}
++                    <div className="mt-auto pt-6">
++                      {card.route ? (
++                        <Button asChild className="w-full font-bold">
++                          <Link to={card.route}>Open module <ArrowRight size={14} className="ml-1" /></Link>
++                        </Button>
++                      ) : (
++                        <Button disabled variant="outline" className="w-full font-bold">
++                          <Lock size={14} className="mr-1" /> {card.access === "denied" ? "Not available" : "Access unverified"}
++                        </Button>
++                      )}
++                    </div>
++                  </CardContent>
++                </Card>
+               );
+             })}
+           </div>
+-          {shouldShowPersonalizedPractice && (
+-            <p className="mt-4 text-xs text-muted-foreground text-center">
+-              A short session today keeps your progress consistent.
+-            </p>
+-          )}
+         </div>
+       </section>
+-
+-      {/* Preview CTA for non-logged-in */}
+-      {!loggedIn && (
+-        <section className="py-8 lg:py-10 bg-background">
+-          <div className="container text-center">
+-            <h2 className="text-xl font-bold tracking-tight text-foreground sm:text-2xl">
+-              Try a preview session
+-            </h2>
+-            <p className="mx-auto mt-2 max-w-md text-muted-foreground text-sm">
+-              Experience the SprintHub learning engine with a short preview before creating an account.
+-            </p>
+-            <Button size="lg" variant="outline" asChild className="mt-4 h-11 px-8 font-bold hover:-translate-y-0.5 transition-all">
+-              <Link to="/practice/session/mathsprint?mode=preview">Try preview</Link>
+-            </Button>
+-          </div>
+-        </section>
+-      )}
+-
+-      {/* Final CTA - only for non-logged-in users */}
+-      {!loggedIn && (
+-        <section className="bg-primary py-10 lg:py-12">
+-          <div className="container text-center">
+-            <h2 className="text-xl font-bold tracking-tight text-primary-foreground sm:text-2xl">
+-              Start improving your 11+ exam skills today
+-            </h2>
+-            <div className="mt-5 flex flex-col items-center gap-3 sm:flex-row sm:justify-center">
+-              <Button size="lg" variant="secondary" asChild className="h-11 px-8 font-bold text-primary shadow-md hover:bg-secondary/90 hover:-translate-y-0.5 transition-all">
+-                <Link to="/account?tab=register">Get started</Link>
+-              </Button>
+-              <Button size="lg" variant="outline" asChild className="h-11 px-8 font-bold border-primary-foreground/30 text-primary-foreground hover:bg-primary-foreground/10 hover:-translate-y-0.5 transition-all">
+-                <Link to="/printable-papers">Explore printable papers</Link>
+-              </Button>
+-            </div>
++      {token && (
++        <section className="py-4 lg:py-5 bg-background">
++          <div className="container">
++            <h2 className="text-sm font-bold text-foreground mb-1">Personalized practice</h2>
++            <p className="text-sm text-muted-foreground">Verified recommendations and resume activity are not available here yet.</p>
+           </div>
+         </section>
+       )}
+     </ProductLayout>
+   );
+-};
++}
+ 
+ export default PracticeHub;
+diff --git a/src/pages/OnlinePractice.tsx b/src/pages/OnlinePractice.tsx
+--- a/src/pages/OnlinePractice.tsx
++++ b/src/pages/OnlinePractice.tsx
+@@ -1,208 +1,55 @@
+-import { useEffect } from "react";
+ import { ProductLayout } from "@/components/layouts/ProductLayout";
+ import { CompactPageHeader } from "@/components/layouts/CompactPageHeader";
+ import { Button } from "@/components/ui/button";
+ import { Search, SlidersHorizontal, CalendarCheck, RotateCcw } from "lucide-react";
+-import { Link, useSearchParams } from "react-router-dom";
+-import { modules, mockRecommendations } from "@/lib/mockData";
+-import { RecommendationCard } from "@/components/practice/RecommendationCard";
+-import { QuickDrillCard } from "@/components/practice/QuickDrillCard";
+-import { ContinueLearningSection } from "@/components/practice/ContinueLearningSection";
+-import { ProgressOverviewSection } from "@/components/practice/ProgressOverviewSection";
+-import { PracticeModuleCard } from "@/components/practice/PracticeModuleCard";
+-import { isAuthenticated } from "@/lib/auth";
+-import { useDashboardData } from "@/hooks/useDashboardData";
+-import { useToast } from "@/hooks/use-toast";
+-import { PRACTICE_MODULE_PURCHASES } from "@/lib/practiceModulePurchases";
+-const allModules = modules;
++import { Link } from "react-router-dom";
+ 
+ const steps = [
+-  { num: "01", icon: Search, title: "Diagnose", description: "A short 11+ baseline checks maths, English, verbal and non-verbal reasoning to identify strengths and areas for improvement." },
+-  { num: "02", icon: CalendarCheck, title: "Plan", description: "Kiarolabs builds a structured weekly 11+ plan aligned to your exam dates and current level." },
+-  { num: "03", icon: SlidersHorizontal, title: "Practise", description: "Each 10–20 minute session adapts difficulty and topic selection after every answer." },
+-  { num: "04", icon: RotateCcw, title: "Review", description: "We automatically revisit weaker skills and past mistakes so progress is reinforced over time." },
++  { icon: Search, title: "Diagnose", description: "Use verified subject practice evidence to identify strengths and gaps." },
++  { icon: CalendarCheck, title: "Plan", description: "Review the learning path available for your assigned account." },
++  { icon: SlidersHorizontal, title: "Practise", description: "Choose an eligible module and a verified lesson." },
++  { icon: RotateCcw, title: "Review", description: "Review confirmed progress and feedback when available." },
+ ];
+ 
+-const OnlinePractice = () => {
+-  const [searchParams, setSearchParams] = useSearchParams();
+-  const { toast } = useToast();
+-  const loggedIn = isAuthenticated();
+-  const { data: dashboardData, getAccess, getModuleData } = useDashboardData();
+-  const isVisitor = !loggedIn;
+-
+-  useEffect(() => {
+-    if (searchParams.get("purchase") === "success") {
+-      toast({
+-        title: "Purchase successful! 🎉",
+-        description: "Your module is being unlocked. It may take a moment to reflect.",
+-      });
+-      searchParams.delete("purchase");
+-      setSearchParams(searchParams, { replace: true });
+-    }
+-  }, []);
+-
+-  const hasAnyUnlocked = Boolean(dashboardData && allModules.some((module) => getAccess(module.slug) === "full"));
+-  const isPaid = loggedIn && hasAnyUnlocked;
+-  const isFree = loggedIn && !hasAnyUnlocked;
+-
+-  return (
+-    <ProductLayout>
+-      <CompactPageHeader
+-        title="Adaptive 11+ Online Practice"
+-        subtitle="Short 10–20 minute sessions that adapt to every answer, keeping your child challenged but not overwhelmed."
+-      >
+-        <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
+-          {isVisitor && (
+-            <>
+-              <Button size="sm" asChild className="h-9 px-6 text-xs font-bold shadow-sm">
+-                <Link to="/account?tab=register">Sign up to practice</Link>
+-              </Button>
+-              <Button variant="outline" size="sm" asChild className="h-9 px-5 text-xs font-semibold">
+-                <a href="#modules">Preview modules</a>
+-              </Button>
+-            </>
+-          )}
+-          {isFree && (
+-            <>
+-              <Button size="sm" asChild className="h-9 px-6 text-xs font-bold shadow-sm">
+-                <Link to="/practice/session/mathsprint?mode=preview">Start preview</Link>
+-              </Button>
+-              <Button variant="outline" size="sm" asChild className="h-9 px-5 text-xs font-semibold">
+-                <Link to="/pricing">Upgrade</Link>
+-              </Button>
+-            </>
+-          )}
+-          {isPaid && (
+-            <>
+-              <Button size="sm" asChild className="h-9 px-6 text-xs font-bold shadow-sm">
+-                <Link to="/practice/session/mathsprint">Start practice</Link>
+-              </Button>
+-              <Button variant="outline" size="sm" asChild className="h-9 px-5 text-xs font-semibold">
+-                <a href="#modules">Explore modules</a>
+-              </Button>
+-            </>
+-          )}
+-        </div>
+-      </CompactPageHeader>
+-
+-      <div className="container pb-4">
+-        <div className="overflow-hidden rounded-xl border border-border/60 shadow-sm">
+-          <img src="/images/online-practice-hero.jpg" alt="Online Practice" className="h-64 w-full object-cover object-center rounded-xl border border-border/60 shadow-sm" />
+-        </div>
++// This entry route must not infer an entitlement, purchase or recommendation
++// from a query string, cached role, mock activity or another subject.
++// The existing PracticeHub performs the fresh identity and per-module checks.
++const OnlinePractice = () => (
++  <ProductLayout>
++    <CompactPageHeader
++      title="Adaptive 11+ Online Practice"
++      subtitle="Choose a module in the isolated practice environment. Adaptive AI and personalized feedback require verified UAT evidence."
++    >
++      <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
++        <Button size="sm" asChild className="h-9 px-6 text-xs font-bold shadow-sm">
++          <Link to="/practice">Open practice modules</Link>
++        </Button>
+       </div>
++    </CompactPageHeader>
+ 
+-      {isPaid && <ContinueLearningSection />}
++    <div className="container pb-4">
++      <div className="overflow-hidden rounded-xl border border-border/60 shadow-sm">
++        <img src="/images/online-practice-hero.jpg" alt="Online Practice" className="h-64 w-full object-cover object-center rounded-xl border border-border/60 shadow-sm" />
++      </div>
++    </div>
+ 
+-      <section className="bg-secondary/40 py-8 lg:py-10">
+-        <div className="container">
+-          <h2 className="text-center text-lg font-bold tracking-tight text-foreground">
+-            How adaptive practice works
+-          </h2>
+-          <div className="mt-8 grid gap-8 sm:grid-cols-2 lg:grid-cols-4">
+-            {steps.map((step) => (
+-              <div key={step.num} className="text-center">
+-                <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10">
+-                  <step.icon size={18} className="text-primary" />
+-                </div>
+-                <span className="text-2xl font-bold tracking-widest text-primary">{step.num}</span>
+-                <h3 className="mt-1.5 text-sm font-bold text-foreground">{step.title}</h3>
+-                <p className="mt-1.5 text-xs text-muted-foreground">{step.description}</p>
++    <section className="bg-secondary/40 py-8 lg:py-10">
++      <div className="container">
++        <h2 className="text-center text-lg font-bold tracking-tight text-foreground">Intended adaptive practice flow</h2>
++        <div className="mt-8 grid gap-8 sm:grid-cols-2 lg:grid-cols-4">
++          {steps.map(step => (
++            <div key={step.title} className="text-center">
++              <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-xl bg-primary/10">
++                <step.icon size={18} className="text-primary" />
+               </div>
+-            ))}
+-          </div>
+-
+-          <div className="mt-8 flex flex-col items-center gap-2 text-center">
+-            <p className="text-sm font-semibold text-foreground">
+-              Start your first session in under 2 minutes
+-            </p>
+-            <Button size="sm" asChild className="h-10 px-6 text-xs font-bold shadow-sm">
+-              <Link to={loggedIn ? "/practice/session/mathsprint" : "/account?tab=register"}>
+-                Start practising →
+-              </Link>
+-            </Button>
+-            <p className="text-[11px] text-muted-foreground">
+-              10–15 min sessions · Instant feedback · Structured preparation
+-            </p>
+-          </div>
+-        </div>
+-      </section>
+-
+-      <section id="modules" className="bg-background py-8 lg:py-10">
+-        <div className="container">
+-          <h2 className="text-center text-lg font-bold tracking-tight text-foreground">
+-            Practice modules
+-          </h2>
+-          <p className="mx-auto mt-2 max-w-lg text-center text-sm text-muted-foreground">
+-            Five focused modules covering every skill tested in 11+ grammar and independent school exams.
+-          </p>
+-          <div className="mt-6 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+-            {allModules.map((module) => {
+-              const access = loggedIn ? getAccess(module.slug) : "locked";
+-              const moduleData = getModuleData(module.slug);
+-              const progress = moduleData.unlocked && moduleData.attempts > 0
+-                ? {
+-                    moduleSlug: module.slug,
+-                    completionPercent: moduleData.completion_percent ?? 0,
+-                    questionsAnswered: moduleData.attempts,
+-                    accuracyRate: moduleData.accuracy,
+-                    lastPracticed: "",
+-                    lessonsCompleted: moduleData.completed_lessons ?? 0,
+-                    totalLessons: moduleData.total_lessons ?? 0,
+-                  }
+-                : undefined;
+-
+-              return (
+-                <PracticeModuleCard
+-                  key={module.id}
+-                  module={module}
+-                  access={access}
+-                  progress={loggedIn ? progress : undefined}
+-                  loggedIn={loggedIn}
+-                  buyUrl={PRACTICE_MODULE_PURCHASES[module.slug]?.url}
+-                  buyPrice={PRACTICE_MODULE_PURCHASES[module.slug]?.price}
+-                />
+-              );
+-            })}
+-          </div>
+-          <p className="mt-6 text-center text-xs text-muted-foreground">
+-            Designed for independent learning — no constant supervision needed.
+-          </p>
+-          <p className="mt-1 text-center text-[11px] text-muted-foreground/80">
+-            Simple daily routine: 10–15 min practice · 1 mock test per week · Automatic feedback on weak areas · Track progress over time.
+-          </p>
+-        </div>
+-      </section>
+-
+-      {loggedIn && (
+-        <section className="bg-secondary/40 py-6 lg:py-8">
+-          <div className="container">
+-            <h2 className="mb-3 text-sm font-bold text-foreground">Recommended for you</h2>
+-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+-              {mockRecommendations.slice(0, 2).map((recommendation) => (
+-                <RecommendationCard key={recommendation.id} recommendation={recommendation} />
+-              ))}
+-              <QuickDrillCard moduleSlug="mathsprint" moduleName="MathSprint" />
++              <h3 className="mt-1.5 text-sm font-bold text-foreground">{step.title}</h3>
++              <p className="mt-1.5 text-xs text-muted-foreground">{step.description}</p>
+             </div>
+-          </div>
+-        </section>
+-      )}
+-
+-      {isPaid && <ProgressOverviewSection />}
+-
+-      {!loggedIn && (
+-        <section className="bg-foreground py-12 lg:py-16">
+-          <div className="container text-center">
+-            <h2 className="text-2xl font-black tracking-tight text-background sm:text-3xl">
+-              Start your child's 11+ preparation today
+-            </h2>
+-            <Button size="lg" variant="secondary" asChild className="mt-6 h-11 px-7 text-sm font-semibold text-primary shadow-sm transition-all hover:-translate-y-0.5 hover:bg-secondary/90">
+-              <Link to="/account?tab=register">Create your account</Link>
+-            </Button>
+-          </div>
+-        </section>
+-      )}
+-    </ProductLayout>
+-  );
+-};
++          ))}
++        </div>
++      </div>
++    </section>
++  </ProductLayout>
++);
+ 
+ export default OnlinePractice;
