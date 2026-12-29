@@ -1887,3 +1887,597 @@
 +  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
 +  return <WordSprintCurriculumRailContent key={revision + ":" + props.module} {...props} />;
 +}
+--- a/src/pages/PracticeSession.tsx
++++ b/src/pages/PracticeSession.tsx
+@@ -1,4 +1,4 @@
+-import { useState, useMemo, useCallback, useEffect } from "react";
++import { useState, useMemo, useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+ import { useParams, useSearchParams, Link } from "react-router-dom";
+ import { Button } from "@/components/ui/button";
+ import { PracticeSidebar } from "@/components/practice/PracticeSidebar";
+@@ -7,9 +7,9 @@
+ import { QuestionCard } from "@/components/practice/QuestionCard";
+ import { ResultsSummaryCard } from "@/components/practice/ResultsSummaryCard";
+ import { PreviewUpsellCard } from "@/components/practice/PreviewUpsellCard";
+-import { isAuthenticated, getToken } from "@/lib/auth";
++import { isAuthenticated, getToken, bindUatSession, getSessionRevision, subscribeSessionRevision } from "@/lib/auth";
+ import { getModuleBySlug, getQuestions } from "@/lib/mockData";
+-import { API_BASE } from "@/lib/api";
++import { API_BASE, apiFetch } from "@/lib/api";
+ import { useDashboardData } from "@/hooks/useDashboardData";
+ import { PRACTICE_MODULE_PURCHASES } from "@/lib/practiceModulePurchases";
+ import { Menu, X, Loader2, BookOpen } from "lucide-react";
+@@ -30,6 +30,23 @@
+ };
+ 
+ const PracticeSession = () => {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  const { moduleSlug } = useParams<{ moduleSlug: string }>();
++  return <PracticeSessionContent key={revision + ":" + (moduleSlug ?? "")} />;
++};
++
++const PracticeSessionContent = () => {
++  const [session] = useState(() => bindUatSession(getToken(), getSessionRevision()));
++  const mounted = useRef(true);
++  const submissionPending = useRef(false);
++  const submissionInFlight = useRef(false);
++  const questionRequest = useRef(0);
++  const loadedQuestion = useRef<MathSessionQuestion | null>(null);
++  useEffect(() => {
++    mounted.current = true;
++    return () => { mounted.current = false; };
++  }, []);
++  const isLiveCurrent = useCallback(() => mounted.current && session.isCurrent(), [session]);
+   const { moduleSlug } = useParams<{ moduleSlug: string }>();
+   const [searchParams] = useSearchParams();
+   const normalizedModuleSlug = moduleSlug ?? "";
+@@ -110,15 +127,18 @@
+     : mockQuestions.length;
+ 
+   const fetchNextNVRQuestion = useCallback(async (lessonId: string) => {
++    if (!isLiveCurrent() || submissionInFlight.current) return;
+     if (!lessonId) { setError("No lesson selected."); return; }
++    loadedQuestion.current = null;
++    const request = ++questionRequest.current;
++    const current = () => isLiveCurrent() && questionRequest.current === request;
+     try {
+       setLoading(true); setError(null);
+-      const token = getToken();
+-      const res = await fetch(`${API_BASE}/practice/nvr/question?lesson_id=${encodeURIComponent(lessonId)}`, {
+-        headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+-      });
++      const res = await apiFetch(`${API_BASE}/practice/nvr/question?lesson_id=${encodeURIComponent(lessonId)}`);
++      if (!current()) return;
+       if (!res.ok) { if (res.status === 404) { setCurrentQuestion(null); return; } throw new Error("Failed to load question"); }
+       const data = await res.json();
++      if (!current()) return;
+       const opts = [data.option_a, data.option_b, data.option_c, data.option_d, data.option_e].filter(Boolean) as string[];
+       // Resolve correctIndex from correct_option letter (A=0, B=1, …)
+       const correctLetter = typeof data.correct_option === "string" ? data.correct_option.trim().toUpperCase() : "";
+@@ -139,54 +159,58 @@
+       };
+       q._questionId = data.question_id ?? data.db_id;
+       setSelectedLessonQuestionCount(0);
++      loadedQuestion.current = q;
+       setCurrentQuestion(q);
+       setQuestionNumber((n) => n + 1);
++      submissionPending.current = false;
+       setSelectedOption(null); setSubmitted(false);
+     } catch (err: any) {
+-      setError(err.message || "Failed to load question");
+-    } finally { setLoading(false); }
+-  }, []);
++      if (current()) setError(err.message || "Failed to load question");
++    } finally { if (current()) setLoading(false); }
++  }, [isLiveCurrent]);
+ 
+   // NVR auto-bootstrap
+   useEffect(() => {
+-    if (!useNVRLiveFlow || selectedLessonId || currentQuestion || questionNumber > 0) return;
++    if (!isLiveCurrent() || !useNVRLiveFlow || selectedLessonId || currentQuestion || questionNumber > 0) return;
+     let cancelled = false;
++    const initialRequest = questionRequest.current;
+     (async () => {
+       try {
+         setLoading(true); setError(null);
+-        const token = getToken();
+-        const res = await fetch(`${API_BASE}/practice/nvr/lessons`, {
+-          headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+-        });
++        const res = await apiFetch(`${API_BASE}/practice/nvr/lessons`);
++        if (!isLiveCurrent() || cancelled) return;
+         if (!res.ok) throw new Error("Failed to load lessons");
+         const lessons = await res.json();
+-        if (!Array.isArray(lessons) || !lessons.length || cancelled) return;
++        if (!Array.isArray(lessons) || !lessons.length || cancelled || !isLiveCurrent() || questionRequest.current !== initialRequest) return;
+         const first = lessons[0];
+         setSelectedLessonId(String(first.lesson_id)); setSelectedLessonName(first.display_name ?? first.lesson_name ?? "");
+         await fetchNextNVRQuestion(String(first.lesson_id));
+-      } catch (err: any) { if (!cancelled) setError(err.message || "Failed to load lessons"); }
+-      finally { if (!cancelled) setLoading(false); }
++      } catch (err: any) { if (!cancelled && isLiveCurrent()) setError(err.message || "Failed to load lessons"); }
++      finally { if (!cancelled && isLiveCurrent() && questionRequest.current === initialRequest) setLoading(false); }
+     })();
+     return () => { cancelled = true; };
+-  }, [useNVRLiveFlow, selectedLessonId, currentQuestion, questionNumber, fetchNextNVRQuestion]);
++  }, [useNVRLiveFlow, selectedLessonId, currentQuestion, questionNumber, fetchNextNVRQuestion, isLiveCurrent]);
+ 
+   const fetchNextMathQuestion = useCallback(async (lessonId: string) => {
++    if (!isLiveCurrent() || submissionInFlight.current) return;
+     if (!lessonId) {
+       setError("No lesson selected. Please choose a lesson first.");
+       return;
+     }
+ 
++    loadedQuestion.current = null;
++    const request = ++questionRequest.current;
++    const current = () => isLiveCurrent() && questionRequest.current === request;
+     try {
+       setLoading(true);
+       setError(null);
+-      const token = getToken();
+-      const res = await fetch(`${API_BASE}/practice/math/question?lesson_id=${encodeURIComponent(lessonId)}`, {
++      const res = await apiFetch(`${API_BASE}/practice/math/question?lesson_id=${encodeURIComponent(lessonId)}`, {
+         headers: {
+-          Authorization: `Bearer ${token}`,
+           Accept: "application/json",
+         },
+       });
+ 
++      if (!current()) return;
+       if (!res.ok) {
+         if (res.status === 404) {
+           setCurrentQuestion(null);
+@@ -196,6 +220,7 @@
+       }
+ 
+       const data = await res.json();
++      if (!current()) return;
+       const rawOptions: (string | null)[] = Array.isArray(data.options) ? data.options : [];
+       const validOptions = rawOptions.filter((option): option is string => option != null && option !== "");
+ 
+@@ -229,17 +254,19 @@
+           ? data.lesson_item_count
+           : 0,
+       );
++      loadedQuestion.current = question;
+       setCurrentQuestion(question);
+       setQuestionNumber((count) => count + 1);
++      submissionPending.current = false;
+       setSelectedOption(null);
+       setSubmitted(false);
+     } catch (err: any) {
+-      setError(err.message || "Failed to load question");
+-      console.error("MathSprint question fetch failed", err);
++      if (current()) setError(err.message || "Failed to load question");
++
+     } finally {
+-      setLoading(false);
++      if (current()) setLoading(false);
+     }
+-  }, []);
++  }, [isLiveCurrent]);
+ 
+   // Auto-load first question if lesson_id comes from URL
+   useEffect(() => {
+@@ -249,30 +276,30 @@
+   }, [hasFullAccess, isMathSprint, usePreviewMockFlow, initialLessonId, currentQuestion, questionNumber, fetchNextMathQuestion]);
+ 
+   useEffect(() => {
+-    if (!hasFullAccess || !isMathSprint || usePreviewMockFlow || selectedLessonId || currentQuestion || questionNumber > 0) {
++    if (!isLiveCurrent() || !hasFullAccess || !isMathSprint || usePreviewMockFlow || selectedLessonId || currentQuestion || questionNumber > 0) {
+       return;
+     }
+ 
+     let cancelled = false;
++    const initialRequest = questionRequest.current;
+ 
+     async function bootstrapMathLesson() {
+       try {
+         setLoading(true);
+         setError(null);
+-        const token = getToken();
+-        const res = await fetch(`${API_BASE}/practice/math/lessons`, {
++        const res = await apiFetch(`${API_BASE}/practice/math/lessons`, {
+           headers: {
+-            Authorization: `Bearer ${token}`,
+             Accept: "application/json",
+           },
+         });
+ 
++        if (!isLiveCurrent() || cancelled) return;
+         if (!res.ok) {
+           throw new Error("Failed to load lessons");
+         }
+ 
+         const lessons = await res.json();
+-        if (!Array.isArray(lessons) || lessons.length === 0 || cancelled) {
++        if (!Array.isArray(lessons) || lessons.length === 0 || cancelled || !isLiveCurrent() || questionRequest.current !== initialRequest) {
+           return;
+         }
+ 
+@@ -289,11 +316,11 @@
+         setSelectedLessonName(nextLesson.lesson_name ?? "");
+         await fetchNextMathQuestion(String(nextLesson.lesson_id));
+       } catch (err: any) {
+-        if (!cancelled) {
++        if (!cancelled && isLiveCurrent()) {
+           setError(err.message || "Failed to load lessons");
+         }
+       } finally {
+-        if (!cancelled) {
++        if (!cancelled && isLiveCurrent() && questionRequest.current === initialRequest) {
+           setLoading(false);
+         }
+       }
+@@ -313,24 +340,27 @@
+     usePreviewMockFlow,
+     questionNumber,
+     selectedLessonId,
++    isLiveCurrent,
+   ]);
+ 
+   async function handleSubmit() {
+     if (selectedOption === null || !activeQuestion) return;
+ 
+     if (isNVRSprint && useNVRLiveFlow) {
+-      if (!selectedLessonId || !currentQuestion) return;
++      if (!isLiveCurrent() || !hasFullAccess || loading || submitted || submissionPending.current || !selectedLessonId || !currentQuestion || loadedQuestion.current !== currentQuestion) return;
+       const selectedLetter = String.fromCharCode(65 + selectedOption);
+       // correctIndex is now set from the API's correct_option letter (A=0, B=1, …)
+       const correctLetter = currentQuestion.correctIndex >= 0
+         ? String.fromCharCode(65 + currentQuestion.correctIndex)
+         : "";
++      submissionPending.current = true;
++      submissionInFlight.current = true;
+       try {
+         setLoading(true);
+-        const token = getToken();
+-        await fetch(`${API_BASE}/practice/nvr/submit`, {
++        setError(null);
++        const res = await apiFetch(`${API_BASE}/practice/nvr/submit`, {
+           method: "POST",
+-          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
++          headers: { "Content-Type": "application/json" },
+           body: JSON.stringify({
+             lesson_id: Number(selectedLessonId),
+             question_id: (currentQuestion as Question & { _questionId?: string | number })._questionId ?? currentQuestion.id,
+@@ -338,7 +368,12 @@
+             correct_option: correctLetter,
+           }),
+         });
+-      } catch { /* non-blocking */ } finally { setLoading(false); }
++        if (!isLiveCurrent()) return;
++        if (!res.ok) throw new Error("Attempt not confirmed");
++      } catch {
++        if (isLiveCurrent()) setError("Attempt not confirmed. Choose another question; do not resubmit this attempt.");
++        return;
++      } finally { submissionInFlight.current = false; if (isLiveCurrent()) setLoading(false); }
+       setSubmitted(true);
+       const isCorrect = selectedLetter === correctLetter;
+       setAnswers((prev) => [...prev, {
+@@ -361,18 +396,19 @@
+     }
+ 
+     if (isMathSprint && !usePreviewMockFlow) {
+-      if (!selectedLessonId || !currentQuestion) return;
++      if (!isLiveCurrent() || !hasFullAccess || loading || submitted || submissionPending.current || !selectedLessonId || !currentQuestion || loadedQuestion.current !== currentQuestion) return;
+ 
+       // Convert selected index to letter: 0 -> "A", 1 -> "B", etc.
+       const selectedLetter = String.fromCharCode(65 + selectedOption);
+ 
++      submissionPending.current = true;
++      submissionInFlight.current = true;
+       try {
+         setLoading(true);
+-        const token = getToken();
+-        const res = await fetch(`${API_BASE}/practice/math/submit`, {
++        setError(null);
++        const res = await apiFetch(`${API_BASE}/practice/math/submit`, {
+           method: "POST",
+           headers: {
+-            Authorization: `Bearer ${token}`,
+             "Content-Type": "application/json",
+           },
+           body: JSON.stringify({
+@@ -382,7 +418,10 @@
+           }),
+         });
+ 
++        if (!isLiveCurrent()) return;
++        if (!res.ok) throw new Error("Attempt not confirmed");
+         const data = await res.json();
++        if (!isLiveCurrent()) return;
+         const isCorrect = !!data.correct;
+         const rawCorrectAnswer = data.correct_answer ?? data.correct_option ?? null;
+         let correctIdx = -1;
+@@ -409,9 +448,10 @@
+           setScore((value) => value + 1);
+         }
+       } catch (err) {
+-        console.error("MathSprint submit failed", err);
++        if (isLiveCurrent()) setError("Attempt not confirmed. Choose another question; do not resubmit this attempt.");
+       } finally {
+-        setLoading(false);
++        submissionInFlight.current = false;
++        if (isLiveCurrent()) setLoading(false);
+       }
+ 
+       return;
+@@ -427,6 +467,7 @@
+   }
+ 
+   function handleNext() {
++    if (loading) return;
+     if (isPreviewMode && currentIndex >= PREVIEW_LIMIT - 1) {
+       setPreviewLocked(true);
+       return;
+@@ -453,6 +494,7 @@
+   }
+ 
+   function handleMathLessonSelect(lessonId: string, lessonName: string) {
++    if (!isLiveCurrent() || !hasFullAccess || submissionInFlight.current) return;
+     setSelectedLessonId(lessonId);
+     setSelectedLessonName(lessonName);
+     setSelectedLessonQuestionCount(0);
+@@ -489,6 +531,7 @@
+   }
+ 
+   function handleTimedExamRetest() {
++    if (!isLiveCurrent() || submissionInFlight.current) return;
+     setAnswers([]);
+     setScore(0);
+     setCurrentQuestion(null);
+@@ -705,6 +748,11 @@
+               {activeQuestion.geometry_schema && isNVRSprint && (
+                 <NVRFigure schema={activeQuestion.geometry_schema as Record<string, unknown>} />
+               )}
++              {error && <div role="alert" className="text-sm text-destructive mb-3">{error}
++                {submissionPending.current && !submitted && !loading && (
++                  <Button variant="outline" onClick={handleNext}>Load next question</Button>
++                )}
++              </div>}
+               <QuestionCard
+               question={activeQuestion}
+               questionNumber={isMathSprint && !usePreviewMockFlow ? questionNumber : currentIndex + 1}
+--- a/src/hooks/useDashboardData.ts
++++ b/src/hooks/useDashboardData.ts
+@@ -1,6 +1,6 @@
+-import { useEffect, useState } from "react";
+-import { API_BASE } from "@/lib/api";
+-import { getToken } from "@/lib/auth";
++import { useEffect, useState, useSyncExternalStore } from "react";
++import { API_BASE, apiFetch } from "@/lib/api";
++import { bindUatSession, getSessionRevision, getToken, subscribeSessionRevision } from "@/lib/auth";
+ import { isAdmin, hasAccess } from "@/lib/access";
+ 
+ export interface DashboardModuleData {
+@@ -151,34 +151,45 @@
+ }
+ 
+ export function useDashboardData() {
+-  const [data, setData] = useState<DashboardData | null>(null);
+-  const [loading, setLoading] = useState(true);
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  const token = getToken();
++  const [snapshot, setSnapshot] = useState<{ revision: number; token: string | null; data: DashboardData } | null>(null);
++  const snapshotCurrent = snapshot !== null && snapshot.revision === revision && snapshot.token === token;
++  const data = snapshotCurrent ? snapshot.data : null;
++  const loading = !snapshotCurrent;
+ 
+   useEffect(() => {
+-    const token = getToken();
++    let cancelled = false;
++    const session = bindUatSession(token, revision);
++    const current = () => !cancelled && session.isCurrent();
++    const setData = (data: DashboardData) => {
++      if (current()) setSnapshot({ revision, token, data });
++    };
+     if (!token) {
+-      setData(createSafeDashboardData());
+-      setLoading(false);
++      setSnapshot({ revision, token, data: createSafeDashboardData() });
+       return;
+     }
+ 
+-    const headers = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+-
+     (async () => {
+       try {
+-        const primaryResponse = await fetch(`${API_BASE}/dashboard`, { headers });
++        if (!current()) return;
++        const primaryResponse = await apiFetch(`${API_BASE}/dashboard`);
++        if (!current()) return;
+         const raw = primaryResponse.ok ? await primaryResponse.json() : null;
++        if (!current()) return;
+         if (!raw) {
+           setData(createSafeDashboardData());
+-          setLoading(false);
+           return;
+         }
+ 
+         let effectiveRaw = raw;
+         if (primaryStatsAreWeak(raw)) {
+           try {
+-            const legacyResponse = await fetch(`${API_BASE}/practice/dashboard`, { headers });
++            if (!current()) return;
++            const legacyResponse = await apiFetch(`${API_BASE}/practice/dashboard`);
++            if (!current()) return;
+             const legacyRaw = legacyResponse.ok ? await legacyResponse.json() : null;
++            if (!current()) return;
+             if (legacyRaw?.modules && legacyHasHelpfulStats(legacyRaw)) {
+               const rawModules = raw.modules ?? {};
+               effectiveRaw = {
+@@ -201,6 +212,7 @@
+           }
+         }
+ 
++        if (!current()) return;
+         const effectiveModules = effectiveRaw?.modules ?? {};
+         const d: DashboardData = {
+           modules: {
+@@ -219,25 +231,20 @@
+           },
+           recommended_words: effectiveRaw.recommended_words ?? [],
+         };
+-        if (import.meta.env.DEV) {
+-          console.log("Dashboard normalized data", d);
+-        }
+         setData(d);
+-        setLoading(false);
+-      } catch (error) {
+-        if (import.meta.env.DEV) {
+-          console.error("Dashboard load failed", error);
+-        }
++      } catch {
+         setData(createSafeDashboardData());
+-        setLoading(false);
+       }
+     })();
+-  }, []);
++    return () => { cancelled = true; };
++  }, [revision, token]);
+ 
+-  const isAdminUser = isAdmin();
++  const currentSession = () => token === getToken() && revision === getSessionRevision();
++  const isAdminUser = currentSession() && isAdmin();
+ 
+   /** Unified access check — same rule used by mock exams & module detail */
+   function getAccess(moduleSlug: string): "full" | "locked" {
++    if (!currentSession()) return "locked";
+     if (isAdminUser) return "full";
+     if (!data) return "locked";
+     const apiKey = MODULE_API_KEY[moduleSlug];
+@@ -248,6 +255,7 @@
+ 
+   /** Get module data by slug */
+   function getModuleData(moduleSlug: string): DashboardModuleData {
++    if (!currentSession()) return { ...DEFAULT_MODULE };
+     if (!data) {
+       return isAdminUser ? { accuracy: 0, attempts: 0, unlocked: true } : { ...DEFAULT_MODULE };
+     }
+--- a/src/components/practice/MathSprintCurriculumRail.tsx
++++ b/src/components/practice/MathSprintCurriculumRail.tsx
+@@ -1,9 +1,9 @@
+-import { useEffect, useState } from "react";
++import { useEffect, useState, useSyncExternalStore } from "react";
+ import { cn } from "@/lib/utils";
+ import { Skeleton } from "@/components/ui/skeleton";
+ import { BookOpen } from "lucide-react";
+-import { API_BASE } from "@/lib/api";
+-import { getToken } from "@/lib/auth";
++import { API_BASE, apiFetch } from "@/lib/api";
++import { bindUatSession, getSessionRevision, getToken, subscribeSessionRevision } from "@/lib/auth";
+ import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+ import { Button } from "@/components/ui/button";
+ import { useIsMobile } from "@/hooks/use-mobile";
+@@ -106,7 +106,11 @@
+   );
+ }
+ 
+-export function MathSprintCurriculumRail({ activeLessonId, onSelectLesson, apiEndpoint, title = "Lessons" }: Props) {
++export function MathSprintCurriculumRail(props: Props) {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <MathSprintCurriculumRailContent key={revision + ":" + (props.apiEndpoint ?? "")} {...props} />;
++}
++function MathSprintCurriculumRailContent({ activeLessonId, onSelectLesson, apiEndpoint, title = "Lessons" }: Props) {
+   const resolvedEndpoint = apiEndpoint ?? `${API_BASE}/practice/math/lessons`;
+   const [lessons, setLessons] = useState<MathLesson[]>([]);
+   const [loading, setLoading] = useState(true);
+@@ -114,44 +118,58 @@
+   const isMobile = useIsMobile();
+   const [sheetOpen, setSheetOpen] = useState(false);
+ 
+-  const token = getToken();
++  const [session] = useState(() => bindUatSession(getToken(), getSessionRevision()));
+ 
+   const handleSelect = (lessonId: string, lessonName: string) => {
++    if (!session.isCurrent()) return;
+     onSelectLesson(lessonId, lessonName);
+     if (isMobile) setSheetOpen(false);
+   };
+ 
+   useEffect(() => {
+-    if (!token) {
++    if (!session.isCurrent()) {
+       setLessons([]);
+       setLoading(false);
+       setError("Please log in to load lessons.");
+       return;
+     }
+ 
++    let cancelled = false;
++    const current = () => !cancelled && session.isCurrent();
++    let controller: AbortController | null = null;
+     (async () => {
+       setLoading(true);
+       setError("");
+-      // Retry once to handle Render cold-start (30s timeout per attempt)
+-      let res: Response | null = null;
+-      for (let attempt = 0; attempt < 2; attempt++) {
+-        try {
+-          const controller = new AbortController();
+-          const tid = setTimeout(() => controller.abort(), 30000);
+-          res = await fetch(resolvedEndpoint, {
+-            headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+-            signal: controller.signal,
+-          });
+-          clearTimeout(tid);
+-          if (res.ok) break;
+-        } catch {
+-          if (attempt === 1) throw new Error("Failed to load lessons — please retry");
+-          await new Promise(r => setTimeout(r, 2000));
+-        }
+-      }
+       try {
+-        if (!res || !res.ok) throw new Error("Failed to load lessons");
++        // Only these existing subject-specific curriculum routes are supported.
++        if (resolvedEndpoint !== `${API_BASE}/practice/math/lessons` &&
++            resolvedEndpoint !== `${API_BASE}/practice/nvr/lessons`) {
++          throw new Error("Unsupported curriculum endpoint");
++        }
++        if (!current()) return;
++        let res: Response | null = null;
++        // Preserve the bounded read-only cold-start retry, but never retry
++        // a rejected isolation gate, expired session or cancelled view.
++        for (let attempt = 0; attempt < 2; attempt++) {
++          if (!current()) return;
++          controller = new AbortController();
++          const activeController = controller;
++          const tid = setTimeout(() => activeController.abort(), 30000);
++          try {
++            res = await apiFetch(resolvedEndpoint, { signal: activeController.signal });
++            if (!current()) return;
++            if (res.ok || res.status < 500) break;
++          } catch (error) {
++            if (!current()) return;
++            if (attempt === 1 || API_BASE === "https://uat-api-not-configured.invalid") throw error;
++          } finally {
++            clearTimeout(tid);
++          }
++          if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 2000));
++        }
++        if (!res?.ok) throw new Error("Failed to load lessons");
+         const data = await res.json();
++        if (!current()) return;
+ 
+         const lessonList = Array.isArray(data)
+           ? data
+@@ -197,13 +215,14 @@
+           onSelectLesson(String(first.lesson_id), first.display_name || first.lesson_name);
+         }
+       } catch (err: any) {
+-        setError(err.message || "Failed to load lessons");
++        if (current()) setError(err.message || "Failed to load lessons");
+       } finally {
+-        setLoading(false);
++        if (current()) setLoading(false);
+       }
+     })();
++    return () => { cancelled = true; controller?.abort(); };
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, [token]);
++  }, [session, resolvedEndpoint]);
+ 
+   if (isMobile) {
+     return (

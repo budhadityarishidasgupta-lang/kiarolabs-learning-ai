@@ -1,4 +1,4 @@
-// Offline executable regression for thirteen reviewed role-session source blobs plus the prior API boundary patch.
+// Offline executable regression for sixteen reviewed role-session source blobs plus the prior API boundary patch.
 // Run with Node 24: node --experimental-vm-modules tests/test_uat_frontend_role_session.mjs /path/to/original/frontend
 import assert from "node:assert/strict";
 import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
@@ -24,7 +24,10 @@ const pins = {
   "src/pages/WordSprintSession.tsx": ["cab9ddd6233b4ffeb38eef429252c257ff44300f", "8f0914550c1b17f8f87fc65192335e32931350f3"],
   "src/components/practice/MicroChallengeFlow.tsx": ["ece89d054c64f91a18376b23d4356bfddd0dd1d4", "3d13f3aadbef1cc4cc7422bb032b641d0db0f91b"],
   "src/components/practice/WordSprintMicroChallenge.tsx": ["ade7d290f09f571b3717ca8261903638878eb6df", "c534473b5c47f11b9d0df05edf4efc50146f3a39"],
-  "src/components/practice/WordSprintCurriculumRail.tsx": ["e6407e5d0ec10c3dabb9e875172323196d8beec3", "d9d2131ac43681b7dce43ff70c36228e1d6879ef"]
+  "src/components/practice/WordSprintCurriculumRail.tsx": ["e6407e5d0ec10c3dabb9e875172323196d8beec3", "d9d2131ac43681b7dce43ff70c36228e1d6879ef"],
+  "src/pages/PracticeSession.tsx": ["a8a2e295914d96b061159820a28e70f800f270d4", "af2381715eed2e301b205367103d613222bf101a"],
+  "src/hooks/useDashboardData.ts": ["31444fa614207df7ca5848e8d32ba361844b8925", "c940e58ff92ddd0206ca9f7293946b7c5cd55315"],
+  "src/components/practice/MathSprintCurriculumRail.tsx": ["f4d61fb663f2b54a13eddacc4051eabdd008af68", "be19ebbc9af7e03ad9a92b9f7cfb2a4c4ca34070"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -670,6 +673,239 @@ for(const module of ["words","spelling"]){
     if(mode==="unchanged")assert.deepEqual(selections,[["11","Synthetic Lesson","Synthetic Course"]]);
     else assert.deepEqual(selections,[]);
     repair++;
+  }
+}
+// Math/NVR practice: execute the exact original/patched submission body,
+// mocked only at the API boundary. Check append-only POST bodies and outcomes.
+const practicePath="src/pages/PracticeSession.tsx";
+function practiceEnv(p,subject,request,preview=false){
+  const events=[],question={id:"synthetic-question",_questionId:17,courseName:"Synthetic topic",text:"Synthetic stem",options:["a","b"],correctIndex:0};
+  const guard=p.a.bindUatSession(p.a.getToken(),p.a.getSessionRevision());
+  const c={API_BASE:p.api.API_BASE,apiFetch:request,fetch:request,getToken:p.a.getToken,
+    isLiveCurrent:guard.isCurrent,isMathSprint:subject==="math",isNVRSprint:subject==="nvr",
+    useNVRLiveFlow:subject==="nvr"&&!preview,usePreviewMockFlow:preview,hasFullAccess:!preview,
+    selectedLessonId:"11",currentQuestion:question,activeQuestion:question,selectedOption:0,
+    currentIndex:0,mockQuestions:[question],loading:false,submitted:false,
+    loadedQuestion:{current:question},submissionPending:{current:false},submissionInFlight:{current:false},questionRequest:{current:0},
+    isTimedExamLesson:false,timedExamActive:false,timedExamFinished:false,console:{error:()=>{}},
+  };
+  for(const key of ["Loading","Error","Submitted","Answers","Score","CurrentQuestion","TimedExamActive","ExamStartTime","SelectedLessonQuestionCount","QuestionNumber","SelectedOption","SelectedLessonId","SelectedLessonName"])c["set"+key]=value=>events.push([key,value]);
+  return {c,events};
+}
+const grades=e=>e.filter(([k,v])=>k==="Answers"||k==="Score"||k==="Submitted"&&v===true);
+for(const subject of ["math","nvr"]){
+  const expectedBody={lesson_id:11,question_id:17,selected_option:"A",...(subject==="nvr"?{correct_option:"A"}:{})};
+  {
+    const p=await load(patched);seed(p);const calls=[];
+    const e=practiceEnv(p,subject,async(target,o)=>{calls.push([target,o.headers.Authorization]);return {ok:false,status:503,json:async()=>({correct:true})};});
+    p.a.storeToken("replacement-synthetic-token");
+    await vm.runInNewContext(extractLearner(original[practicePath],"handleSubmit"),e.c)();
+    assert.deepEqual(calls,[[p.api.API_BASE+"/practice/"+subject+"/submit","Bearer replacement-synthetic-token"]]);
+    assert.ok(grades(e.events).length>=2,"original reports grade on failed HTTP");baseline++;
+  }
+  for(const mode of ["success","http-error","network-error","disabled","replacement","aba","old-question","double-click","unmounted","no-entitlement"]){
+    const p=await load(patched);seed(p);const calls=[],d=deferred();
+    const e=practiceEnv(p,subject,mode==="disabled"?p.api.apiFetch:async(target,o)=>{
+      calls.push({target,method:o.method,body:JSON.parse(o.body)});
+      assert.ok(!o.headers.Authorization);
+      if(mode==="network-error")throw Error("synthetic outage");
+      if(mode==="aba")return subject==="nvr"?d.promise:{ok:true,json:()=>d.promise};
+      if(mode==="double-click")return d.promise;
+      return {ok:mode!=="http-error",status:mode==="http-error"?503:200,json:async()=>({correct:true,correct_answer:"A"})};
+    });
+    e.c.fetch=()=>assert.fail("raw fetch bypass");
+    if(mode==="replacement")p.a.storeToken("replacement-synthetic-token");
+    if(mode==="old-question")e.c.loadedQuestion.current={id:"another-question"};
+    if(mode==="unmounted")e.c.isLiveCurrent=()=>false;
+    if(mode==="no-entitlement")e.c.hasFullAccess=false;
+    const run=vm.runInNewContext(extractLearner(patched[practicePath],"handleSubmit"),e.c);
+    const first=run();
+    if(mode==="aba"||mode==="double-click"){
+      await tick();assert.equal(calls.length,1);
+      if(mode==="double-click")await run();
+      else {p.dispatchStorage("access_token","replacement-synthetic-token");p.dispatchStorage("access_token","old-synthetic-token");}
+      d.resolve(subject==="nvr"||mode==="double-click"?{ok:true,json:async()=>({correct:true,correct_answer:"A"})}:{correct:true,correct_answer:"A"});
+    }
+    await first;await run();
+    const called=!["disabled","replacement","old-question","unmounted","no-entitlement"].includes(mode);
+    assert.deepEqual(calls,called?[{target:p.api.API_BASE+"/practice/"+subject+"/submit",method:"POST",body:expectedBody}]:[]);
+    if(["success","double-click"].includes(mode))assert.equal(grades(e.events).length,3);
+    else assert.equal(grades(e.events).length,0);
+    repair++;
+  }
+  {
+    const p=await load(patched),e=practiceEnv(p,subject,()=>assert.fail("preview must remain local"),true);
+    await vm.runInNewContext(extractLearner(patched[practicePath],"handleSubmit"),e.c)();
+    assert.equal(grades(e.events).length,3);repair++;
+  }
+  // Exact loader callback: stale responses, HTTP errors and competing reads.
+  const source=patched[practicePath],name=subject==="math"?"Math":"NVR";
+  const begin=source.indexOf("useCallback(async (lessonId: string) => {",source.indexOf("const fetchNext"+name+"Question"));
+  const end=source.indexOf("}, [isLiveCurrent]);",begin);
+  assert.ok(begin>=0&&end>begin);
+  const expr=stripTypeScriptTypes("("+source.slice(begin+"useCallback(".length,end+1)+")");
+  for(const mode of ["success","disabled","replacement","aba","race","http-error"]){
+    const p=await load(patched);seed(p);const d=deferred(),calls=[];
+    const sample={question_id:17,stem:"Synthetic",options:["a","b"],option_a:"a",option_b:"b",correct_option:"A"};
+    const e=practiceEnv(p,subject,mode==="disabled"?p.api.apiFetch:async(target,o)=>{
+      calls.push(target);assert.ok(!o?.headers?.Authorization);
+      return {ok:mode!=="http-error",status:503,json:()=>mode==="aba"||mode==="race"&&calls.length===1?d.promise:Promise.resolve({...sample,question_id:calls.length===2?18:17})};
+    });
+    if(mode==="replacement")p.a.logout();
+    const run=vm.runInNewContext(expr,e.c);const first=run("11");
+    if(mode==="aba"){await tick();p.dispatchStorage("access_token","alternate");p.dispatchStorage("access_token","old-synthetic-token");d.resolve(sample);}
+    if(mode==="race"){await tick();await run("12");d.resolve(sample);}
+    await first;
+    const questions=e.events.filter(([key,v])=>key==="CurrentQuestion"&&v);
+    assert.equal(questions.length,["success","race"].includes(mode)?1:0);
+    if(mode==="race")assert.equal(questions[0][1].id,"18");
+    if(mode==="success")assert.equal(calls[0],p.api.API_BASE+"/practice/"+subject+"/question?lesson_id=11");
+    repair++;
+  }
+}
+
+// Execute the actual hook module with a minimal state/effect runner. It must
+// mask old data synchronously before effects and suppress old fallback reads.
+const dashboardPath="src/hooks/useDashboardData.ts";
+async function dashboardHarness(src,p,request){
+  let states=[],index=0,effects=[],depsBySlot=[],cleanups=[];
+  const react={
+    useSyncExternalStore:(_subscribe,snapshot)=>snapshot(),
+    useState(initial){const i=index++;if(!(i in states))states[i]=typeof initial==="function"?initial():initial;return [states[i],v=>{states[i]=typeof v==="function"?v(states[i]):v;}];},
+    useEffect(fn,deps){const i=index++;if(!depsBySlot[i]||deps.some((v,j)=>v!==depsBySlot[i][j])){depsBySlot[i]=deps;effects.push(()=>{cleanups[i]?.();cleanups[i]=fn();});}},
+  };
+  const ctx=vm.createContext({console:{error:()=>{},log:()=>{}},fetch:request});
+  const mod=new vm.SourceTextModule(stripTypeScriptTypes(src[dashboardPath]),{context:ctx,initializeImportMeta(meta){meta.env={DEV:false};}});
+  const namespaces={"react":react,"@/lib/api":{API_BASE:p.api.API_BASE,apiFetch:request},"@/lib/auth":p.a,"@/lib/access":p.b};
+  await mod.link(name=>{
+    const ns=namespaces[name];assert.ok(ns,name);
+    return new vm.SyntheticModule(Object.keys(ns),function(){for(const key of Object.keys(ns))this.setExport(key,ns[key]);},{context:ctx});
+  });await mod.evaluate();
+  return {render(){index=0;return mod.namespace.useDashboardData();},flush(){const list=effects;effects=[];list.forEach(f=>f());},unmount(){for(const f of cleanups)f?.();}};
+}
+const primary={modules:{maths:{unlocked:true,attempts:2,accuracy:75},nvr:{unlocked:false,attempts:0}},insights:{strongest:"maths",weakest:"nvr"}};
+{
+  const p=await load(patched);seed(p);
+  const h=await dashboardHarness(original,p,async()=>({ok:true,json:async()=>primary}));
+  h.render();h.flush();await tick();assert.equal(h.render().getAccess("mathsprint"),"full");
+  p.a.storeToken("alternate");
+  assert.equal(h.render().getAccess("mathsprint"),"full","original retains old learner entitlement");baseline++;
+}
+for(const mode of ["success","disabled","replacement-before-body","replacement-after-data","aba-fallback","cancelled","anonymous"]){
+  const p=await load(patched);if(mode!=="anonymous")seed(p);
+  const d=deferred(),calls=[];
+  const h=await dashboardHarness(patched,p,mode==="disabled"?p.api.apiFetch:async(target,o)=>{
+    calls.push(target);assert.ok(!o?.headers?.Authorization);
+    if(mode==="replacement-before-body"||mode==="cancelled")return {ok:true,json:()=>d.promise};
+    if(mode==="aba-fallback")return target.endsWith("/practice/dashboard")?{ok:true,json:()=>d.promise}:{ok:true,json:async()=>({modules:{maths:{unlocked:true,attempts:0}}})};
+    return {ok:true,json:async()=>primary};
+  });
+  const first=h.render();h.flush();await tick();
+  if(mode==="replacement-after-data"){
+    const old=h.render();assert.equal(old.getAccess("mathsprint"),"full");
+    p.a.storeToken("alternate");
+    assert.equal(old.getAccess("mathsprint"),"locked");
+  }
+  if(mode==="replacement-before-body")p.a.storeToken("alternate");
+  if(mode==="aba-fallback"){assert.equal(calls.length,2);p.dispatchStorage("access_token","alternate");p.dispatchStorage("access_token","old-synthetic-token");}
+  if(mode==="cancelled")h.unmount();
+  d.resolve(primary);await tick();
+  const result=h.render();
+  if(mode==="success"){assert.equal(result.getAccess("mathsprint"),"full");assert.equal(result.getAccess("nvrsprint"),"locked");assert.equal(result.data.modules.maths.attempts,2);}
+  else {assert.equal(result.getAccess("mathsprint"),"locked");assert.ok(!result.data?.modules.maths.unlocked);}
+  if(mode==="anonymous"||mode==="disabled")assert.equal(calls.length,0);
+  if(mode==="replacement-before-body")assert.equal(calls.length,1);
+  repair++;
+}
+
+// Exact rail effect. Only the two reviewed subject routes may reach the API.
+const mathRailPath="src/components/practice/MathSprintCurriculumRail.tsx";
+{
+  const source=patched[mathRailPath],begin=source.indexOf("  useEffect(() => {"),end=source.indexOf("  }, [session, resolvedEndpoint]);",begin)+"  }, [session, resolvedEndpoint]);".length;
+  assert.ok(begin>=0&&end>begin);
+  for(const subject of ["math","nvr"])for(const mode of ["success","disabled","replacement","cancelled","unsupported","retry"]){
+    const p=await load(patched);seed(p);const session=p.a.bindUatSession(p.a.getToken(),p.a.getSessionRevision()),calls=[],selections=[],d=deferred(),errors=[];
+    const base=mode==="retry"?"https://mock-uat.example.invalid":p.api.API_BASE;
+    const resolvedEndpoint=base+"/practice/"+(mode==="unsupported"?"spelling":subject)+"/lessons";
+    const apiFetch=mode==="disabled"?p.api.apiFetch:async(target,opts)=>{
+      calls.push(target);assert.ok(!opts?.headers?.Authorization);assert.ok(opts.signal instanceof AbortSignal);
+      if(mode==="retry"&&calls.length===1)return {ok:false,status:503};
+      return {ok:true,json:()=>d.promise};
+    };
+    let cleanup;
+    vm.runInNewContext(stripTypeScriptTypes(source.slice(begin,end)),{session,resolvedEndpoint,API_BASE:base,apiFetch,
+      setLoading:()=>{},setError:e=>errors.push(e),setLessons:()=>{},activeLessonId:null,onSelectLesson:(...args)=>selections.push(args),
+      useEffect:fn=>{cleanup=fn();},AbortController,AbortSignal,setTimeout:(fn,ms)=>{if(ms===2000)queueMicrotask(fn);return 1;},clearTimeout:()=>{}});
+    await tick();
+    if(mode==="replacement")p.a.storeToken("alternate");
+    if(mode==="cancelled")cleanup();
+    d.resolve([{lesson_id:11,lesson_name:"Synthetic lesson",question_count:1}]);await tick();
+    if(["success","retry"].includes(mode))assert.deepEqual(selections,[["11","Synthetic lesson"]]);else assert.deepEqual(selections,[]);
+    assert.deepEqual(calls,["disabled","unsupported"].includes(mode)?[]:Array(mode==="retry"?2:1).fill(resolvedEndpoint));
+    cleanup();repair++;
+  }
+}
+// A separate boundary oracle exercises the real shared API module (not a
+// stub) and the original-vs-patched submission payload. An approved origin is
+// inserted only into the in-memory test source; it is never deployed or saved.
+const testOrigin="https://synthetic-uat.example.invalid";
+const enabled={...patched,["src/lib/api.ts"]:patched["src/lib/api.ts"].replace("new Set<string>();",'new Set<string>(["'+testOrigin+'"]);')};
+assert.notEqual(enabled["src/lib/api.ts"],patched["src/lib/api.ts"]);
+for(const subject of ["math","nvr"]){
+  const old=await load(patched);seed(old);
+  const oldCalls=[],oe=practiceEnv(old,subject,async(target,o)=>{
+    oldCalls.push({url:target.replace(old.api.API_BASE,testOrigin),method:o.method,body:JSON.parse(o.body)});
+    return {ok:true,json:async()=>({correct:true,correct_answer:"A"})};
+  });
+  await vm.runInNewContext(extractLearner(original[practicePath],"handleSubmit"),oe.c)();
+  assert.equal(oldCalls.length,1);
+  for(const mode of ["success","replacement","aba","disabled","http-error"]){
+    const d=deferred(),calls=[];
+    const p=await load(mode==="disabled"?patched:enabled,testOrigin,async(url,o)=>{
+      const h=new Headers(o.headers);assert.equal(h.get("Authorization"),"Bearer old-synthetic-token");
+      assert.equal(o.credentials,"omit");assert.equal(o.redirect,"error");
+      calls.push({url,method:o.method,body:JSON.parse(o.body)});
+      if(mode==="aba")return subject==="nvr"?d.promise:{ok:true,json:()=>d.promise};
+      return {ok:mode!=="http-error",status:mode==="http-error"?503:200,json:async()=>({correct:true,correct_answer:"A"})};
+    });
+    seed(p);
+    const e=practiceEnv(p,subject,p.api.apiFetch);e.c.fetch=()=>assert.fail("direct boundary bypass");
+    if(mode==="replacement")p.a.storeToken("alternate");
+    const run=vm.runInNewContext(extractLearner(patched[practicePath],"handleSubmit"),e.c);
+    const active=run();
+    if(mode==="aba"){await tick();p.dispatchStorage("access_token","alternate");p.dispatchStorage("access_token","old-synthetic-token");d.resolve(subject==="nvr"?{ok:true}:{correct:true,correct_answer:"A"});}
+    await active;
+    assert.deepEqual(calls,["replacement","disabled"].includes(mode)?[]:oldCalls);
+    assert.equal(grades(e.events).length,mode==="success"?3:0);
+    repair++;
+  }
+}
+
+// Verify both exact bootstrap effects prevent stale or superseded lesson
+// adoption, including re-issued sessions and an in-flight manual selection.
+{
+  const source=patched[practicePath];
+  for(const subject of ["math","nvr"]){
+    const marker=subject==="nvr"?"  // NVR auto-bootstrap":"  useEffect(() => {\n    if (!isLiveCurrent() || !hasFullAccess";
+    const begin=source.indexOf("  useEffect(() => {",source.indexOf(marker));
+    const end=source.indexOf(");",source.indexOf(subject==="nvr"?"fetchNextNVRQuestion, isLiveCurrent]);":"    isLiveCurrent,\n  ]);",begin))+2;
+    assert.ok(begin>=0&&end>begin);
+    for(const mode of ["success","replacement","cancelled","manual-selection","disabled"]){
+      const p=await load(patched);seed(p);const d=deferred(),calls=[],adopted=[];
+      const e=practiceEnv(p,subject,mode==="disabled"?p.api.apiFetch:async(target,o)=>{calls.push(target);assert.ok(!o?.headers?.Authorization);return {ok:true,json:()=>d.promise};});
+      const c=e.c;c.selectedLessonId=null;c.currentQuestion=null;c.questionNumber=0;c.initialLessonId=null;
+      c.fetchNextMathQuestion=c.fetchNextNVRQuestion=async(id)=>adopted.push(id);
+      let cleanup;c.useEffect=f=>{cleanup=f();};
+      vm.runInNewContext(stripTypeScriptTypes(source.slice(begin,end)),c);
+      await tick();
+      if(mode==="replacement")p.a.storeToken("alternate");
+      if(mode==="cancelled")cleanup();
+      if(mode==="manual-selection")c.questionRequest.current++;
+      d.resolve([{lesson_id:11,lesson_name:"Synthetic lesson"}]);await tick();
+      assert.deepEqual(adopted,mode==="success"?["11"]:[]);
+      assert.deepEqual(calls,mode==="disabled"?[]:[p.api.API_BASE+"/practice/"+subject+"/lessons"]);
+      repair++;
+    }
   }
 }
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");
