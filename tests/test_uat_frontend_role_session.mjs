@@ -13,8 +13,8 @@ import vm from "node:vm";
 const pins = {
   "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "4a5f4ea8351957bd02760fe1b5f6432b1caf6feb"],
   "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "ee874305738a75e376ec3be0e7349134e3b350e6"],
-  "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "d3bcf45f22773f2d444715a84720b8446dc9126e"],
-  "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "38f562b2427d9bde749eb7d4a18b6a993ee480b0"],
+  "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "64dfef97788a2dc81b623de892414960a1e4ce38"],
+  "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "47226885b78d2286bead18eef08f07e06b9cc8a1"],
   "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "6530dceadaa197cdf59c426e96645f54f75342bd"],
   "src/pages/AdminComprehensionUpload.tsx": ["f10ea91e28d27c1711f8fe9f941a71c4860d9b39", "87fc7a200732ae055001ddc20b64a4d97891f9aa"],
   "src/pages/AdminGrammarUpload.tsx": ["ba804dfeaddddc8853ac9805c498ed0972e3e5b6", "087ec123ca531dda46626e986d50e4dd156db483"],
@@ -30,7 +30,8 @@ const pins = {
   "src/components/practice/MathSprintCurriculumRail.tsx": ["f4d61fb663f2b54a13eddacc4051eabdd008af68", "be19ebbc9af7e03ad9a92b9f7cfb2a4c4ca34070"],
   "src/pages/Dashboard.tsx": ["a56cf64a732c15dd3322ccd701567320cda093e3", "521584d66c7c53e7efdcc6c7847c645eddc653ab"],
   "src/pages/ComprehensionSprintSession.tsx": ["2528d5a847200f25e3bfe9fbc81037acfca63f14", "67778291ff59d035959f2ca049b00e604315f72e"],
-  "src/pages/GrammarSprintSession.tsx": ["dbdbe14f9773a7e6bb6414344d49022f4f72dc43", "18435a6e5a700449ebe3a966d1c015c1ec340857"]
+  "src/pages/GrammarSprintSession.tsx": ["dbdbe14f9773a7e6bb6414344d49022f4f72dc43", "18435a6e5a700449ebe3a966d1c015c1ec340857"],
+  "src/pages/Account.tsx": ["ef6880fd208f5a933eb4e89a07bde0d1cb8b5736", "9bf95a32d7932c810ba7311ff047ec3bc9c5b49e"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -114,7 +115,7 @@ function handler(src,p,loginUser,fetchMe){
   const h=vm.runInNewContext(stripTypeScriptTypes("("+text.slice(start,end)+"})"),{
     email,password:"test-only",loginUser,fetchMe,localStorage:p.storage,storeToken:p.a.storeToken,
     storeUserEmail:p.b.storeUserEmail,storeUserRole:p.b.storeUserRole,authenticateUatPersona:p.b.authenticateUatPersona,
-    setError:x=>errors.push(x),navigate:x=>nav.push(x),getPurchaseIntent:()=>null,
+    setError:x=>errors.push(x),navigate:x=>nav.push(x),getToken:p.a.getToken,getSessionRevision:p.a.getSessionRevision,getPurchaseIntent:()=>null,
     clearPurchaseIntent:()=>{},window:{open:()=>assert.fail("no external open")},
   });
   return {run:()=>h({preventDefault(){}}),errors,nav};
@@ -1353,6 +1354,100 @@ for(const mode of ["success","fallback","replacement","late-response","late-body
   await active;
   assert.deepEqual(starts,["success","fallback"].includes(mode)?[12]:[]);
   assert.equal(calls.length,["replacement","not-mastered"].includes(mode)?0:1);repair++;
+}
+
+// Alternate Account sign-in: the exact source functions execute against the
+// existing offline authentication modules. No production identity or network.
+const accountPath="src/pages/Account.tsx";
+function accountEnv(src,p,login,me,registration=async()=>({access_token:bearer})){
+  const source=src[accountPath],events=[],token=p.a.getToken(),revision=p.a.getSessionRevision?.();
+  const c={token,revision,session:p.a.bindUatSession?.(token,revision),mounted:{current:true},loginInFlight:{current:false},
+    loginUser:login,fetchMe:me,registerUser:registration,authenticateUatPersona:p.b.authenticateUatPersona,
+    verifyUatSessionIdentity:p.b.verifyUatSessionIdentity,getToken:p.a.getToken,getSessionRevision:p.a.getSessionRevision,
+    storeToken:p.a.storeToken,storeUserEmail:p.b.storeUserEmail,storeUserRole:p.b.storeUserRole,logout:p.a.logout,
+    handlePostAuthRedirect:()=>events.push(["Navigate","/dashboard"]),navigate:v=>events.push(["Navigate",v]),
+    setVerified:v=>events.push(["Verified",v]),setLoading:v=>events.push(["Loading",v]),setErrorMsg:v=>events.push(["Error",v])};
+  const form=(values={email,password:"synthetic-pass",name:"Synthetic",confirm:"synthetic-pass"})=>({preventDefault(){},currentTarget:{elements:{namedItem:key=>({value:values[key]})}}});
+  return {c,events,form,asyncFn:name=>vm.runInNewContext(extractLearner(source,name),c),fn:name=>vm.runInNewContext(extractPlain(source,name),c)};
+}
+{
+  const p=await load(original),d=deferred(),h=accountEnv(original,p,signin,()=>d.promise);
+  const a=h.asyncFn("handleLogin")(h.form());await tick();assert.equal(p.a.getToken(),bearer);d.reject(Error("synthetic outage"));await a;
+  assert.equal(p.a.getToken(),bearer);assert.equal(h.events.filter(([k])=>k==="Navigate").length,0);baseline++;
+}
+{
+  const p=await load(original),h=accountEnv(original,p,signin,()=>assert.fail("registration did not verify"),async()=>({access_token:bearer}));
+  await h.asyncFn("handleRegister")(h.form());assert.equal(p.a.getToken(),bearer);assert.equal(h.events.filter(([k])=>k==="Navigate").length,1);baseline++;
+}
+for(const role of ["student","teacher","admin"]){
+  const p=await load(patched),d=deferred(),h=accountEnv(patched,p,signin,t=>{assert.equal(t,bearer);assertCleared(p);return d.promise;});
+  const run=h.asyncFn("handleLogin")(h.form());await tick();assertCleared(p);d.resolve(identity(role));await run;
+  assert.equal(p.a.getToken(),bearer);assert.equal(p.b.getUserRole(),role);assert.equal(p.b.isAdmin(),role==="admin");
+  assert.deepEqual(h.events.filter(([k])=>k==="Navigate"),[["Navigate","/dashboard"]]);
+  const v=h.events.find(([k])=>k==="Verified")[1];assert.equal(v.token,bearer);assert.equal(v.revision,p.a.getSessionRevision());assert.equal(v.identity.role,role);repair++;
+}
+for(const [login,me] of invalid){
+  const p=await load(patched),h=accountEnv(patched,p,login,me);await h.asyncFn("handleLogin")(h.form());
+  assertCleared(p);assert.equal(h.events.filter(([k])=>k==="Navigate"||k==="Verified").length,0);assert.ok(h.events.some(([k,v])=>k==="Error"&&v));repair++;
+}
+for(const mode of ["signin-replaced","me-replaced","signin-unmount","me-unmount","me-aba","duplicate","stale-anonymous","stale-logout","empty"]){
+  const p=await load(patched),d=deferred(),calls=[];
+  const h=accountEnv(patched,p,()=>{calls.push("login");return mode.startsWith("signin")?d.promise:signin();},()=>{calls.push("me");return d.promise;});
+  if(mode==="stale-anonymous")p.a.storeToken("replacement");
+  if(mode==="stale-logout"){p.a.logout();} // Same null token, changed revision.
+  const fn=h.asyncFn("handleLogin"),run=fn(mode==="empty"?h.form({email:"",password:""}):h.form());await tick();
+  if(mode.endsWith("replaced"))p.a.storeToken("replacement");
+  if(mode.endsWith("unmount"))h.c.mounted.current=false;
+  if(mode==="me-aba"){p.a.storeToken("replacement");p.a.logout();}
+  if(mode==="duplicate")await fn(h.form());
+  d.resolve(mode.startsWith("signin")?{access_token:bearer}:identity("student"));await run;
+  assert.equal(calls.filter(x=>x==="login").length,["stale-anonymous","stale-logout","empty"].includes(mode)?0:1);
+  assert.equal(h.events.filter(([k])=>k==="Navigate").length,mode==="duplicate"?1:0);
+  assert.equal(p.a.getToken(),mode==="duplicate"?bearer:mode.endsWith("replaced")||mode==="stale-anonymous"?"replacement":null);
+  repair++;
+}
+for(const mode of ["current","replacement","aba","unmounted"]){
+  const p=await load(patched);seed(p);const h=accountEnv(patched,p,signin,fail),action=h.fn("handleSignOut");
+  if(mode==="replacement")p.a.storeToken("replacement");
+  if(mode==="aba"){const t=p.a.getToken();p.a.logout();p.a.storeToken(t);}
+  if(mode==="unmounted")h.c.mounted.current=false;
+  action();assert.equal(h.events.filter(([k])=>k==="Navigate").length,mode==="current"?1:0);
+  assert.equal(p.a.getToken(),mode==="current"?null:mode==="replacement"?"replacement":"old-synthetic-token");repair++;
+}
+// Verify the actual resume effect, and evaluate the exact render mask.
+for(const mode of ["student","teacher","admin","invalid","failed","replacement","aba","cancelled","anonymous"]){
+  const p=await load(patched);if(mode!=="anonymous")seed(p);const d=deferred(),h=accountEnv(patched,p,signin,()=>d.promise);
+  let cleanup;h.c.useEffect=f=>{cleanup=f();};
+  const source=patched[accountPath],start=source.indexOf("  useEffect(() => {\n    let cancelled = false;"),end=source.indexOf(");",source.indexOf("  }, [token, revision]",start))+2;
+  assert.ok(start>=0&&end>start);vm.runInNewContext(stripTypeScriptTypes(source.slice(start,end)),h.c);
+  if(mode==="replacement")p.a.storeToken("replacement");
+  if(mode==="aba"){const t=p.a.getToken();p.a.logout();p.a.storeToken(t);}
+  if(mode==="cancelled")cleanup();
+  if(mode==="failed")d.reject(Error("synthetic outage"));
+  else d.resolve(identity(mode==="invalid"?"owner":["student","teacher","admin"].includes(mode)?mode:"student"));
+  await tick();
+  const good=["student","teacher","admin"].includes(mode),snap=h.events.find(([k])=>k==="Verified")?.[1];
+  assert.equal(!!snap,good);if(["invalid","failed"].includes(mode))assertCleared(p);
+  if(good){assert.equal(snap.identity.role,mode);assert.equal(snap.revision,p.a.getSessionRevision());}
+  const mask=source.match(/  const loggedIn = ([^;]+);/)[1];
+  assert.equal(vm.runInNewContext(mask,{token:p.a.getToken(),revision:p.a.getSessionRevision(),verified:snap??null}),good);
+  if(good){p.a.storeToken("next");assert.equal(vm.runInNewContext(mask,{token:p.a.getToken(),revision:p.a.getSessionRevision(),verified:snap}),false);}
+  repair++;
+}
+{
+  const source=patched[accountPath];
+  assert.ok(!/registerUser|handleRegister|window\.open|getPurchaseIntent|getUserEmail|storeToken/.test(source));
+  assert.ok(source.includes("{token && !loggedIn ? ("));assert.ok(source.includes("Registration and password recovery are unavailable"));
+  assert.ok(!/window\.open|getPurchaseIntent/.test(patched[loginPath]));repair++;
+}
+// Synchronous subscriber replacement during token publication must not cache
+// the previous persona against the new session.
+{
+  const p=await load(patched);let once=false;const unsubscribe=p.a.subscribeSessionRevision(()=>{
+    if(p.a.getToken()===bearer&&!once){once=true;p.a.storeToken("replacement");}
+  });
+  await assert.rejects(()=>p.b.authenticateUatPersona(email,"synthetic",signin,async()=>identity("admin")),/Unable to verify/);
+  unsubscribe();assert.equal(p.a.getToken(),"replacement");assert.equal(p.b.isAdmin(),false);assert.equal(p.b.getUserRole(),null);repair++;
 }
 
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");

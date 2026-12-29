@@ -82,7 +82,7 @@
  export function isAuthenticated(): boolean {
 --- a/src/lib/access.ts
 +++ b/src/lib/access.ts
-@@ -1,13 +1,100 @@
+@@ -1,13 +1,105 @@
 -/**
 - * UAT Test User Access Bypass
 - * 
@@ -98,6 +98,7 @@
  const ROLE_KEY = "kiarolabs_user_role";
 +type PersonaRole = "student" | "teacher" | "admin";
 +type PersonaIdentity = { email: string; role: PersonaRole };
++type VerifiedPersonaSession = { token: string; revision: number; identity: PersonaIdentity };
 +type IdentityReader = (token: string) => Promise<unknown>;
 +type SignIn = (email: string, password: string) => Promise<unknown>;
 +
@@ -128,7 +129,9 @@
 +// Do not persist a bearer token or stale privileged role on a partial login.
 +export async function authenticateUatPersona(
 +  email: string, password: string, signIn: SignIn, readMe: IdentityReader,
-+): Promise<void> {
++  active: () => boolean = () => true,
++): Promise<VerifiedPersonaSession> {
++  if (!active()) throw new Error("Sign-in cancelled");
 +  if (loginPending) throw new Error("Sign-in already in progress");
 +  loginPending = true;
 +  verifiedSession = null;
@@ -139,17 +142,19 @@
 +    const result = await signIn(email, password);
 +    const token = (result as { access_token?: unknown } | null)?.access_token;
 +    if (typeof token !== "string" || !token || /\s/.test(token) ||
-+        getSessionRevision() !== cleanupRevision || getToken() !== null) {
++        !active() || getSessionRevision() !== cleanupRevision || getToken() !== null) {
 +      throw new Error("Invalid UAT session");
 +    }
 +    const identity = readIdentity(await readMe(token));
 +    if (identity.email.toLowerCase() !== email.trim().toLowerCase() ||
-+        getSessionRevision() !== cleanupRevision || getToken() !== null) {
++        !active() || getSessionRevision() !== cleanupRevision || getToken() !== null) {
 +      throw new Error("Identity/session mismatch");
 +    }
 +    cleanupRevision = getSessionRevision() + 1;
 +    storeToken(token);
++    if (!active() || !currentSession(token, cleanupRevision)) throw new Error("Session changed");
 +    cacheVerifiedIdentity(token, identity);
++    return { token, revision: cleanupRevision, identity };
 +  } catch {
 +    // Don't erase a replacement session or restore a session cancelled by logout.
 +    if (getSessionRevision() === cleanupRevision) {
@@ -190,7 +195,7 @@
  
  /** Store the user's role from backend (e.g. "admin" | "student") */
  export function storeUserRole(role: string | null | undefined) {
-@@ -24,12 +111,23 @@
+@@ -24,12 +116,23 @@
  
  /** Clear stored role on logout */
  export function clearUserRole() {
@@ -216,7 +221,7 @@
  }
  
  /** Store the user's email after login/fetchMe */
-@@ -47,9 +145,9 @@
+@@ -47,9 +150,9 @@
    try { localStorage.removeItem(EMAIL_KEY); } catch {}
  }
  
@@ -235,13 +240,14 @@
  import { Card, CardContent } from "@/components/ui/card";
  import { loginUser, fetchMe } from "@/lib/api";
 -import { storeToken } from "@/lib/auth";
- import { getPurchaseIntent, clearPurchaseIntent } from "@/lib/purchaseIntent";
+-import { getPurchaseIntent, clearPurchaseIntent } from "@/lib/purchaseIntent";
 -import { storeUserEmail, storeUserRole } from "@/lib/access";
++import { getToken, getSessionRevision } from "@/lib/auth";
 +import { authenticateUatPersona } from "@/lib/access";
  
  const Login = () => {
    const navigate = useNavigate();
-@@ -54,12 +53,7 @@
+@@ -54,22 +53,8 @@
                      }
  
                      try {
@@ -251,10 +257,21 @@
 -                      const me = await fetchMe(data.access_token);
 -                      storeUserEmail(me.email);
 -                      storeUserRole(me.role ?? null);
-+                      await authenticateUatPersona(email, password, loginUser, fetchMe);
-                       const intent = getPurchaseIntent();
-                       if (intent) {
-                         clearPurchaseIntent();
+-                      const intent = getPurchaseIntent();
+-                      if (intent) {
+-                        clearPurchaseIntent();
+-                        if (intent.gumroadUrl) {
+-                          window.open(intent.gumroadUrl, "_blank");
+-                        }
+-                        navigate(intent.returnPath || "/dashboard");
+-                      } else {
+-                        navigate("/dashboard");
+-                      }
++                      const result = await authenticateUatPersona(email, password, loginUser, fetchMe);
++                      if (getToken() === result.token && getSessionRevision() === result.revision) navigate("/dashboard");
+                     } catch (err: any) {
+                       setError(err.message);
+                     }
 --- a/src/pages/Admin.tsx
 +++ b/src/pages/Admin.tsx
 @@ -1,4 +1,4 @@
@@ -3367,3 +3384,338 @@
                onNext={advanceQuestion}
                onFinish={advanceQuestion}
                hideFinish
+--- a/src/pages/Account.tsx
++++ b/src/pages/Account.tsx
+@@ -1,14 +1,13 @@
+-import { useState } from "react";
+-import { Link, useNavigate, useSearchParams } from "react-router-dom";
++import { useEffect, useRef, useState, useSyncExternalStore } from "react";
++import { Link, useNavigate } from "react-router-dom";
+ import { Eye, EyeOff } from "lucide-react";
+ 
+ import Navbar from "@/components/Navbar";
+ import Footer from "@/components/Footer";
+ 
+-import { loginUser, registerUser, fetchMe } from "@/lib/api";
+-import { storeToken, isAuthenticated, logout } from "@/lib/auth";
+-import { getPurchaseIntent, clearPurchaseIntent } from "@/lib/purchaseIntent";
+-import { getUserEmail, storeUserEmail, storeUserRole } from "@/lib/access";
++import { loginUser, fetchMe } from "@/lib/api";
++import { getToken, getSessionRevision, subscribeSessionRevision, bindUatSession, logout } from "@/lib/auth";
++import { authenticateUatPersona, verifyUatSessionIdentity } from "@/lib/access";
+ 
+ import { Button } from "@/components/ui/button";
+ import { Input } from "@/components/ui/input";
+@@ -17,40 +16,46 @@
+ 
+ const Account = () => {
+   const navigate = useNavigate();
+-  const [searchParams] = useSearchParams();
+-  const defaultTab = searchParams.get("tab") === "register" ? "register" : "signin";
+-  const loggedIn = isAuthenticated();
+-  const email = getUserEmail();
+-
+-  function handlePostAuthRedirect() {
+-    const intent = getPurchaseIntent();
+-    if (intent) {
+-      clearPurchaseIntent();
+-      if (intent.gumroadUrl) {
+-        window.open(intent.gumroadUrl, "_blank");
+-        navigate(intent.returnPath || "/dashboard");
+-      } else {
+-        navigate(intent.returnPath || "/dashboard");
+-      }
+-    } else {
+-      navigate("/dashboard");
+-    }
+-  }
+-
+-  const [activeTab, setActiveTab] = useState<"signin" | "register">(defaultTab);
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  const token = getToken();
++  const session = bindUatSession(token, revision);
++  const mounted = useRef(false);
++  const loginInFlight = useRef(false);
++  const [verified, setVerified] = useState<{ token: string; revision: number; identity: { email: string; role: string } } | null>(null);
++  const loggedIn = !!token && verified?.token === token && verified?.revision === revision;
++  const email = loggedIn ? verified.identity.email : null;
+   const [showPassword, setShowPassword] = useState(false);
+-  const [showConfirm, setShowConfirm] = useState(false);
++
++  useEffect(() => {
++    mounted.current = true;
++    return () => { mounted.current = false; };
++  }, []);
++
++  useEffect(() => {
++    let cancelled = false;
++    if (token) {
++      void (async () => {
++        const identity = await verifyUatSessionIdentity(token, fetchMe, () => !cancelled && session.isCurrent());
++        if (cancelled || !session.isCurrent()) return;
++        if (!identity) { logout(); return; }
++        setVerified({ token, revision, identity });
++      })();
++    }
++    return () => { cancelled = true; };
++  }, [token, revision]);
+ 
+   const [loading, setLoading] = useState(false);
+   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+ 
+   function handleSignOut() {
++    if (!mounted.current || !session.isCurrent()) return;
+     logout();
+     navigate("/account");
+   }
+ 
+   async function handleLogin(e: React.FormEvent<HTMLFormElement>) {
+     e.preventDefault();
++    if (!mounted.current || loginInFlight.current || token || getToken() !== null || getSessionRevision() !== revision) return;
+     setErrorMsg(null);
+ 
+     const form = e.currentTarget;
+@@ -62,50 +67,18 @@
+       return;
+     }
+ 
++    loginInFlight.current = true;
+     try {
+       setLoading(true);
+-      const data = await loginUser(email, password);
+-      storeToken(data.access_token);
+-      const me = await fetchMe(data.access_token);
+-      storeUserEmail(me.email);
+-      storeUserRole(me.role ?? null);
+-      handlePostAuthRedirect();
+-    } catch (err) {
+-      setErrorMsg("Login failed. Please check your credentials.");
+-    } finally {
+-      setLoading(false);
+-    }
+-  }
+-
+-  async function handleRegister(e: React.FormEvent<HTMLFormElement>) {
+-    e.preventDefault();
+-    setErrorMsg(null);
+-
+-    const form = e.currentTarget;
+-    const name = (form.elements.namedItem("name") as HTMLInputElement)?.value?.trim();
+-    const email = (form.elements.namedItem("email") as HTMLInputElement)?.value?.trim();
+-    const password = (form.elements.namedItem("password") as HTMLInputElement)?.value;
+-    const confirm = (form.elements.namedItem("confirm") as HTMLInputElement)?.value;
+-
+-    if (!name || !email || !password || !confirm) {
+-      setErrorMsg("Please fill in all fields.");
+-      return;
+-    }
+-
+-    if (password !== confirm) {
+-      setErrorMsg("Passwords do not match.");
+-      return;
+-    }
+-
+-    try {
+-      setLoading(true);
+-      const data = await registerUser(email, password);
+-      storeToken(data.access_token);
+-      handlePostAuthRedirect();
+-    } catch (err) {
+-      setErrorMsg("Registration failed. Try a different email.");
++      const result = await authenticateUatPersona(email, password, loginUser, fetchMe, () => mounted.current);
++      if (!mounted.current || getToken() !== result.token || getSessionRevision() !== result.revision) return;
++      setVerified(result);
++      navigate("/dashboard");
++    } catch {
++      if (mounted.current && getToken() === null) setErrorMsg("Login failed. Please check your credentials.");
+     } finally {
+-      setLoading(false);
++      loginInFlight.current = false;
++      if (mounted.current) setLoading(false);
+     }
+   }
+ 
+@@ -114,7 +87,9 @@
+       <Navbar />
+ 
+       <main className="flex-1">
+-        {loggedIn ? (
++        {token && !loggedIn ? (
++          <section className="container pb-24 pt-24" role="status">Verifying isolated UAT account…</section>
++        ) : loggedIn ? (
+           <section className="pb-24 pt-24 lg:pb-32 lg:pt-32">
+             <div className="container flex justify-center">
+               <Card className="w-full max-w-[560px] rounded-xl border-border shadow-lg">
+@@ -163,7 +138,7 @@
+               Continue Your 11+ Preparation
+             </h1>
+             <p className="mx-auto mt-4 max-w-lg text-base text-muted-foreground">
+-              Sign in to your account or create one to start structured exam preparation.
++              Sign in using your assigned isolated UAT test account.
+             </p>
+           </div>
+         </section>
+@@ -173,42 +148,6 @@
+           <div className="container flex justify-center">
+             <Card className="w-full max-w-[480px] rounded-xl border-border shadow-lg">
+               <CardContent className="p-8 sm:p-10">
+-                {/* Tab Toggle */}
+-                <div className="mb-8 flex rounded-lg bg-muted p-1">
+-                  <button
+-                    type="button"
+-                    onClick={() => {
+-                      setActiveTab("signin");
+-                      setShowPassword(false);
+-                      setShowConfirm(false);
+-                      setErrorMsg(null);
+-                    }}
+-                    className={`flex-1 rounded-md py-2.5 text-sm font-semibold transition-all ${
+-                      activeTab === "signin"
+-                        ? "bg-background text-foreground shadow-sm"
+-                        : "text-muted-foreground hover:text-foreground"
+-                    }`}
+-                  >
+-                    Sign In
+-                  </button>
+-                  <button
+-                    type="button"
+-                    onClick={() => {
+-                      setActiveTab("register");
+-                      setShowPassword(false);
+-                      setShowConfirm(false);
+-                      setErrorMsg(null);
+-                    }}
+-                    className={`flex-1 rounded-md py-2.5 text-sm font-semibold transition-all ${
+-                      activeTab === "register"
+-                        ? "bg-background text-foreground shadow-sm"
+-                        : "text-muted-foreground hover:text-foreground"
+-                    }`}
+-                  >
+-                    Create Account
+-                  </button>
+-                </div>
+-
+                 {/* Error */}
+                 {errorMsg && (
+                   <div className="mb-6 rounded-md border border-border bg-card px-4 py-3 text-sm text-foreground">
+@@ -217,7 +156,6 @@
+                 )}
+ 
+                 {/* Sign In Form */}
+-                {activeTab === "signin" && (
+                   <form onSubmit={handleLogin} className="space-y-6">
+                     <div className="space-y-2">
+                       <Label htmlFor="signin-email" className="text-sm font-medium text-foreground">
+@@ -269,109 +207,10 @@
+                       {loading ? "Signing in..." : "Sign In"}
+                     </Button>
+ 
+-                    <p className="text-center text-sm text-muted-foreground">
+-                      <Link to="/forgot-password" className="font-semibold text-accent transition-colors hover:text-accent/80">
+-                        Forgot password?
+-                      </Link>
+-                    </p>
+                   </form>
+-                )}
+-
+-                {/* Register Form */}
+-                {activeTab === "register" && (
+-                  <form onSubmit={handleRegister} className="space-y-6">
+-                    <div className="space-y-2">
+-                      <Label htmlFor="reg-name" className="text-sm font-medium text-foreground">
+-                        Full Name
+-                      </Label>
+-                      <Input
+-                        id="reg-name"
+-                        name="name"
+-                        type="text"
+-                        placeholder="Your full name"
+-                        className="h-12"
+-                        autoComplete="name"
+-                        disabled={loading}
+-                      />
+-                    </div>
+-
+-                    <div className="space-y-2">
+-                      <Label htmlFor="reg-email" className="text-sm font-medium text-foreground">
+-                        Email
+-                      </Label>
+-                      <Input
+-                        id="reg-email"
+-                        name="email"
+-                        type="email"
+-                        placeholder="you@example.com"
+-                        className="h-12"
+-                        autoComplete="email"
+-                        disabled={loading}
+-                      />
+-                    </div>
+-
+-                    <div className="space-y-2">
+-                      <Label htmlFor="reg-password" className="text-sm font-medium text-foreground">
+-                        Password
+-                      </Label>
+-                      <div className="relative">
+-                        <Input
+-                          id="reg-password"
+-                          name="password"
+-                          type={showPassword ? "text" : "password"}
+-                          placeholder="••••••••"
+-                          className="h-12 pr-11"
+-                          autoComplete="new-password"
+-                          disabled={loading}
+-                        />
+-                        <button
+-                          type="button"
+-                          onClick={() => setShowPassword(!showPassword)}
+-                          className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground transition-colors hover:text-foreground"
+-                          aria-label={showPassword ? "Hide password" : "Show password"}
+-                          disabled={loading}
+-                        >
+-                          {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+-                        </button>
+-                      </div>
+-                    </div>
+-
+-                    <div className="space-y-2">
+-                      <Label htmlFor="reg-confirm" className="text-sm font-medium text-foreground">
+-                        Confirm Password
+-                      </Label>
+-                      <div className="relative">
+-                        <Input
+-                          id="reg-confirm"
+-                          name="confirm"
+-                          type={showConfirm ? "text" : "password"}
+-                          placeholder="••••••••"
+-                          className="h-12 pr-11"
+-                          autoComplete="new-password"
+-                          disabled={loading}
+-                        />
+-                        <button
+-                          type="button"
+-                          onClick={() => setShowConfirm(!showConfirm)}
+-                          className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground transition-colors hover:text-foreground"
+-                          aria-label={showConfirm ? "Hide password" : "Show password"}
+-                          disabled={loading}
+-                        >
+-                          {showConfirm ? <EyeOff size={18} /> : <Eye size={18} />}
+-                        </button>
+-                      </div>
+-                    </div>
+-
+-                    <Button
+-                      type="submit"
+-                      size="lg"
+-                      disabled={loading}
+-                      className="h-13 w-full text-base font-extrabold shadow-md transition-all hover:-translate-y-0.5 hover:shadow-lg"
+-                    >
+-                      {loading ? "Creating..." : "Create Account"}
+-                    </Button>
+-                  </form>
+-                )}
++                  <p className="mt-6 text-center text-sm text-muted-foreground">
++                    Registration and password recovery are unavailable in isolated UAT. Use your assigned test account.
++                  </p>
+ 
+                 {/* Footer text */}
+                 <p className="mt-6 text-center text-xs text-muted-foreground">
