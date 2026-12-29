@@ -1,4 +1,4 @@
-// Offline executable regression for six reviewed role-session source blobs plus the prior API boundary patch.
+// Offline executable regression for eight reviewed role-session source blobs plus the prior API boundary patch.
 // Run with Node 24: node --experimental-vm-modules tests/test_uat_frontend_role_session.mjs /path/to/original/frontend
 import assert from "node:assert/strict";
 import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
@@ -13,11 +13,13 @@ import vm from "node:vm";
 const pins = {
   "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "4a5f4ea8351957bd02760fe1b5f6432b1caf6feb"],
   "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "56eef6bb18caac7cdacd3fe01e082939b2185e2b"],
-  "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "cfc02c7761974f7e76a885eca18d17a4c9b1fefa"],
+  "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "0eb6e8f8d1f962659af68da514b942598fb4260b"],
   "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "38f562b2427d9bde749eb7d4a18b6a993ee480b0"],
   "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "6530dceadaa197cdf59c426e96645f54f75342bd"],
   "src/pages/AdminComprehensionUpload.tsx": ["f10ea91e28d27c1711f8fe9f941a71c4860d9b39", "87fc7a200732ae055001ddc20b64a4d97891f9aa"],
-  "src/pages/AdminGrammarUpload.tsx": ["ba804dfeaddddc8853ac9805c498ed0972e3e5b6", "087ec123ca531dda46626e986d50e4dd156db483"]
+  "src/pages/AdminGrammarUpload.tsx": ["ba804dfeaddddc8853ac9805c498ed0972e3e5b6", "087ec123ca531dda46626e986d50e4dd156db483"],
+  "src/pages/AdminMathsUpload.tsx": ["9107302408df483f706951d6c6f0440e60a50499", "76e88457acde83124164bf65a9a948d98b7c7e4d"],
+  "src/pages/AdminNVRUpload.tsx": ["99a0fc181f3ff56a100e0e25fa0a484944111554", "81d5e928b509750e2192e2abdd50a5ef20ce94dd"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -41,7 +43,8 @@ try {
 
 let baseline = 0, repair = 0;
 const authPath = "src/lib/auth.ts", accessPath = "src/lib/access.ts", loginPath = "src/pages/Login.tsx";
-const routes = Object.keys(pins).filter(p=>p.startsWith("src/pages/Admin"));
+const managerPaths=["src/pages/AdminMathsUpload.tsx","src/pages/AdminNVRUpload.tsx"];
+const routes = Object.keys(pins).filter(p=>p.startsWith("src/pages/Admin")&&!managerPaths.includes(p));
 const legacyEmail = original[accessPath].match(/const TEST_USER_EMAIL = "([^"]+)";/)[1];
 const email = "persona@example.invalid";
 const bearer = "synthetic-token";
@@ -343,5 +346,167 @@ for(const role of ["student","teacher","admin"]){
   assert.deepEqual(h.nav,["/dashboard"]);
   assert.equal(p.a.getToken(),bearer);assert.equal(p.b.getUserRole(),role);
   assert.equal(p.b.isAdmin(),role==="admin");repair++;
+}
+function extractHandler(source,name){
+  const marker=new RegExp("^([ ]*)const "+name+" = ","m").exec(source);
+  assert.ok(marker,name);
+  const start=marker.index+marker[0].length;
+  const end=source.indexOf("\n"+marker[1]+"};",start);
+  assert.ok(end>start,name);
+  return stripTypeScriptTypes("("+source.slice(start,end+marker[1].length+2)+")");
+}
+function managerContext(p,call,session){
+  const messages=[],statuses=[],refreshes=[],downloads=[],lessonStates=[];
+  const guard=p.b.bindVerifiedAdminSession?.(session.token,session.revision);
+  const context={API_BASE:"https://synthetic.example.invalid",apiFetch:call,guard,
+    lessonName:"Synthetic Lesson",displayName:"",description:"",difficulty:"Core",courseName:"Synthetic Course",
+    selected:{lesson_id:123,lesson_name:"Synthetic Lesson"},newLessonName:"Synthetic Renamed",newDisplayName:"",
+    file:new Blob(["synthetic only"]),FormData,Blob,
+    setLessons:x=>lessonStates.push(x),setCreating:()=>{},setStatus:x=>statuses.push(x),setLessonName:()=>{},setDisplayName:()=>{},setDescription:()=>{},setFile:()=>{},
+    setUploading:()=>{},setExporting:()=>{},setRenaming:()=>{},setRenameOpen:()=>{},setDeleting:()=>{},setDeleteOpen:()=>{},setSelectedId:()=>{},
+    onRefresh:()=>refreshes.push(true),
+    toast:{success:x=>messages.push(["success",x]),error:x=>messages.push(["error",x])},
+    URL:{createObjectURL:()=>{downloads.push("url");return "blob:synthetic";},revokeObjectURL:()=>{}},
+    document:{createElement:()=>({click:()=>downloads.push("click")})},
+  };
+  return {context,messages,statuses,refreshes,downloads,lessonStates,guard};
+}
+async function verifiedAdmin(p){
+  seed(p);assert.equal(await p.b.verifyAdminSession("old-synthetic-token",async()=>identity("admin")),true);
+  return {token:p.a.getToken(),revision:p.a.getSessionRevision()};
+}
+
+// Reusable exact-session guard cannot be reused by an unverified or replacement principal.
+{
+  const p=await load(patched);seed(p);
+  const guard=p.b.bindVerifiedAdminSession(p.a.getToken(),p.a.getSessionRevision());
+  assert.equal(guard.isCurrent(),false);assert.throws(guard.assertCurrent,/session changed/);
+  assert.equal(await p.b.verifyAdminSession(p.a.getToken(),async()=>identity("student")),false);
+  assert.equal(guard.isCurrent(),false);
+  assert.equal(await p.b.verifyAdminSession(p.a.getToken(),async()=>identity("admin")),true);
+  assert.equal(guard.isCurrent(),true);
+  p.a.storeToken("old-synthetic-token");
+  assert.equal(await p.b.verifyAdminSession(p.a.getToken(),async()=>identity("admin")),true);
+  assert.equal(guard.isCurrent(),false);assert.throws(guard.assertCurrent,/session changed/);
+  repair++;
+}
+
+for(const path of managerPaths){
+  const name=path.split("/").at(-1).replace(".tsx","");
+  const subject=name.includes("Maths")?"maths":"nvr";
+  const prefix="https://synthetic.example.invalid/admin/curriculum/"+subject;
+  const source=patched[path];
+  assert.ok(source.includes("useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision)"));
+  assert.ok(source.includes("<"+name+"Session key={revision} {...props} />"));
+  assert.ok(source.indexOf("if (!token || verified?.token !== token || verified?.revision !== revision) return null;")<source.indexOf("return <"+name+"Content {...props} guard={guard} />"));
+  assert.ok(source.includes("if (!guard.isCurrent()) return null;"));
+  assert.ok(!source.includes("if (!embedded) {"),"embedded does not bypass identity check");
+
+  // Execute the previous exact manager handler against the staged auth module.
+  // A session change during create used to upload the file with the new token.
+  {
+    const p=await load(patched),session=await verifiedAdmin(p),d=deferred(),calls=[];
+    const env=managerContext(p,async(target,opts)=>{
+      calls.push({target,token:p.a.getToken(),method:opts?.method});
+      return calls.length===1?{ok:true,json:()=>d.promise}:{ok:true,json:async()=>({data:{questions_upserted:1}})};
+    },session);
+    const active=vm.runInNewContext(extractHandler(original[path],"handleCreate"),env.context)();
+    await tick();p.a.storeToken("replacement-synthetic-token");d.resolve({data:{lesson_id:123}});await active;
+    assert.equal(calls.length,2);assert.equal(calls[1].target,prefix+"/upload-csv");
+    assert.equal(calls[1].token,"replacement-synthetic-token");assert.equal(env.refreshes.length,1);baseline++;
+  }
+
+  // /me is required for the two manager components even when embedded.
+  // Exact effect execution, not a browser or React render test.
+  for(const role of ["student","teacher","admin","owner",null]){
+    const p=await load(patched);seed(p);let calls=0;
+    const g=mountGuard(patched,path,p,async()=>{calls++;if(!role)throw Error("synthetic outage");return identity(role);});
+    assert.equal(g.states[0],null);await tick();assert.equal(calls,1);
+    if(role==="admin"){
+      assert.equal(g.states.at(-1).token,"old-synthetic-token");assert.equal(g.nav.length,0);
+    }else{
+      assert.equal(g.states.at(-1),null);assert.deepEqual(g.nav,["/"]);assert.equal(p.b.isAdmin(),false);
+    }repair++;
+  }
+  {
+    const p=await load(patched);const g=mountGuard(patched,path,p,async()=>assert.fail("no /me without token"));
+    await tick();assert.equal(g.states.at(-1),null);assert.deepEqual(g.nav,["/login"]);repair++;
+  }
+  {
+    const p=await load(patched);seed(p);const d=deferred();
+    const g=mountGuard(patched,path,p,()=>d.promise);
+    p.dispatchStorage("access_token","replacement-synthetic-token");
+    p.dispatchStorage("access_token","old-synthetic-token");d.resolve(identity("admin"));await tick();
+    assert.equal(g.states.at(-1),null);assert.equal(p.b.isAdmin(),false);repair++;
+  }
+
+  // Already queued handlers cannot start any operation with a replacement session.
+  for(const handlerName of ["handleCreate","handleRename","handleDelete","handleUpload","downloadCsv","downloadTemplate","loadLessons"]){
+    const p=await load(patched),session=await verifiedAdmin(p);
+    const env=managerContext(p,async()=>assert.fail("old handler must not request"),session);
+    p.a.storeToken("replacement-synthetic-token");
+    assert.equal(await p.b.verifyAdminSession(p.a.getToken(),async()=>identity("admin")),true);
+    await vm.runInNewContext(extractHandler(source,handlerName),env.context)(env.guard);
+    await tick();assert.deepEqual(env.messages,[]);assert.deepEqual(env.refreshes,[]);assert.deepEqual(env.downloads,[]);assert.deepEqual(env.lessonStates,[]);repair++;
+  }
+
+  // The actual two-stage create handlers must not transfer a pending operation.
+  for(const mode of ["replacement-admin","cross-tab-ABA","logout","second-response","unchanged"]){
+    const p=await load(patched),session=await verifiedAdmin(p),d=deferred(),calls=[];
+    const response={data:{lesson_id:123,display_name:"Synthetic Lesson",questions_upserted:1}};
+    const env=managerContext(p,async(target,opts)=>{
+      calls.push({target,token:p.a.getToken(),method:opts?.method,lesson:opts?.body instanceof FormData?opts.body.get("lesson_id"):null});
+      const wait=mode==="second-response"?calls.length===2:calls.length===1;
+      return {ok:true,json:()=>wait?d.promise:Promise.resolve(response)};
+    },session);
+    const active=vm.runInNewContext(extractHandler(source,"handleCreate"),env.context)();
+    await tick();
+    assert.equal(calls.length,mode==="second-response"?2:1);
+    if(mode==="replacement-admin"){
+      p.a.storeToken("replacement-synthetic-token");
+      assert.equal(await p.b.verifyAdminSession(p.a.getToken(),async()=>identity("admin")),true);
+    }else if(mode==="cross-tab-ABA"){
+      p.dispatchStorage("access_token","replacement-synthetic-token");
+      p.dispatchStorage("access_token","old-synthetic-token");
+      assert.equal(await p.b.verifyAdminSession(p.a.getToken(),async()=>identity("admin")),true);
+    }else if(mode==="logout"||mode==="second-response")p.a.logout();
+    d.resolve(response);await active;
+    assert.equal(calls[0].target,prefix+"/lessons");assert.equal(calls[0].method,"POST");
+    if(mode==="unchanged"||mode==="second-response"){
+      assert.equal(calls.length,2);assert.equal(calls[1].target,prefix+"/upload-csv");
+      assert.equal(calls[1].method,"POST");assert.equal(calls[1].token,session.token);
+      if(subject==="nvr")assert.equal(calls[1].lesson,"123");
+    }else assert.equal(calls.length,1);
+    if(mode==="unchanged"){
+      assert.equal(env.messages[0][0],"success");assert.equal(env.refreshes.length,1);
+    }else{
+      assert.deepEqual(env.messages,[]);assert.deepEqual(env.refreshes,[]);assert.equal(env.statuses.at(-1),null);
+    }repair++;
+  }
+
+  // All other action handlers must discard delayed results after session change.
+  for(const handlerName of ["handleRename","handleDelete","handleUpload","downloadCsv","downloadTemplate","loadLessons"]){
+    const p=await load(patched),session=await verifiedAdmin(p),d=deferred(),calls=[];
+    const env=managerContext(p,async(target,opts)=>{
+      calls.push({target,method:opts?.method});
+      if(handlerName==="handleDelete")return d.promise;
+      return {ok:true,json:()=>d.promise,blob:()=>d.promise};
+    },session);
+    const active=vm.runInNewContext(extractHandler(source,handlerName),env.context)(env.guard);
+    await tick();assert.equal(calls.length,1);assert.ok(calls[0].target.startsWith(prefix+"/"));
+    p.a.logout();
+    d.resolve(handlerName==="handleDelete"?{ok:true}:handlerName.startsWith("download")?new Blob(["synthetic"]):{data:[]});
+    await active;await tick();assert.deepEqual(env.messages,[]);assert.deepEqual(env.refreshes,[]);assert.deepEqual(env.downloads,[]);assert.deepEqual(env.lessonStates,[]);repair++;
+  }
+
+  // Valid same-session export/read still work. No real downloads or requests.
+  for(const handlerName of ["downloadCsv","downloadTemplate","loadLessons"]){
+    const p=await load(patched),session=await verifiedAdmin(p);
+    const env=managerContext(p,async()=>({ok:true,json:async()=>({data:[{lesson_id:123}]}),blob:async()=>new Blob(["synthetic"])}),session);
+    await vm.runInNewContext(extractHandler(source,handlerName),env.context)(env.guard);await tick();
+    if(handlerName==="loadLessons")assert.equal(env.lessonStates.length,1);
+    else assert.deepEqual(env.downloads,["url","click"]);
+    repair++;
+  }
 }
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");

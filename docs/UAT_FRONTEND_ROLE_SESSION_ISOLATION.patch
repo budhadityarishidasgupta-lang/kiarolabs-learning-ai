@@ -170,7 +170,7 @@
  
  /** Store the user's role from backend (e.g. "admin" | "student") */
  export function storeUserRole(role: string | null | undefined) {
-@@ -24,12 +100,13 @@
+@@ -24,12 +100,23 @@
  
  /** Clear stored role on logout */
  export function clearUserRole() {
@@ -183,10 +183,20 @@
  export function isAdmin(): boolean {
 -  return getUserRole() === "admin" || isTestUser();
 +  return verifiedSession?.role === "admin" && currentSession(verifiedSession.token, verifiedSession.revision);
++}
++
++// Bind an already-authorized admin view and its async continuations to that
++// exact session. A later verified admin session must not inherit old work.
++export function bindVerifiedAdminSession(token: string, revision: number) {
++  const isCurrent = () => currentSession(token, revision) && isAdmin();
++  const assertCurrent = () => {
++    if (!isCurrent()) throw new Error("Admin session changed");
++  };
++  return { isCurrent, assertCurrent };
  }
  
  /** Store the user's email after login/fetchMe */
-@@ -47,9 +124,9 @@
+@@ -47,9 +134,9 @@
    try { localStorage.removeItem(EMAIL_KEY); } catch {}
  }
  
@@ -505,3 +515,579 @@
 +
  export default AdminGrammarUpload;
  
+--- a/src/pages/AdminMathsUpload.tsx
++++ b/src/pages/AdminMathsUpload.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useState } from "react";
++import { useEffect, useState, useSyncExternalStore } from "react";
+ import { useNavigate } from "react-router-dom";
+ import { ProductLayout } from "@/components/layouts/ProductLayout";
+ import { CompactPageHeader } from "@/components/layouts/CompactPageHeader";
+@@ -11,7 +11,8 @@
+   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter, DialogClose,
+ } from "@/components/ui/dialog";
+ import { API_BASE, apiFetch, fetchMe } from "@/lib/api";
+-import { isAdmin, storeUserEmail, storeUserRole } from "@/lib/access";
++import { bindVerifiedAdminSession, verifyAdminSession } from "@/lib/access";
++import { getSessionRevision, getToken, subscribeSessionRevision } from "@/lib/auth";
+ import { toast } from "sonner";
+ import { Upload, FileText, Loader2, CheckCircle, AlertCircle, Download, PlusCircle, Pencil, Trash2 } from "lucide-react";
+ 
+@@ -34,6 +35,7 @@
+ 
+ interface UploadStatus { type: "success" | "error"; message: string; }
+ interface Props { embedded?: boolean; }
++type SessionGuard = ReturnType<typeof bindVerifiedAdminSession>;
+ 
+ const ColumnsRef = () => (
+   <Card className="border-border">
+@@ -74,20 +76,23 @@
+   </div>
+ );
+ 
+-const downloadTemplate = async () => {
++const downloadTemplate = async (guard: SessionGuard) => {
+   try {
++    guard.assertCurrent();
+     const res = await apiFetch(`${API_BASE}/admin/curriculum/maths/template-csv`);
++    guard.assertCurrent();
+     if (!res.ok) { toast.error("Could not download template"); return; }
+     const blob = await res.blob();
++    guard.assertCurrent();
+     const url = URL.createObjectURL(blob);
+     const a = document.createElement("a");
+     a.href = url; a.download = "math-practice-template.csv"; a.click();
+     URL.revokeObjectURL(url);
+-  } catch { toast.error("Could not download template"); }
++  } catch { if (guard.isCurrent()) toast.error("Could not download template"); }
+ };
+ 
+ /* ─── Tab: Existing Lesson ─── */
+-const ExistingLessonTab = ({ lessons, onRefresh }: { lessons: MathLesson[]; onRefresh: () => void }) => {
++const ExistingLessonTab = ({ lessons, onRefresh, guard }: { lessons: MathLesson[]; onRefresh: () => void; guard: SessionGuard }) => {
+   const [selectedId, setSelectedId] = useState<string>(lessons[0] ? String(lessons[0].lesson_id) : "");
+   const [file, setFile] = useState<File | null>(null);
+   const [uploading, setUploading] = useState(false);
+@@ -117,66 +122,81 @@
+   };
+ 
+   const handleRename = async () => {
++    if (!guard.isCurrent()) return;
+     if (!selected || !newLessonName.trim()) return;
+     setRenaming(true);
+     try {
++      guard.assertCurrent();
+       const res = await apiFetch(`${API_BASE}/admin/curriculum/maths/lessons/${selected.lesson_id}`, {
+         method: "PATCH",
+         headers: { "Content-Type": "application/json" },
+         body: JSON.stringify({ lesson_name: newLessonName.trim(), display_name: newDisplayName.trim() || newLessonName.trim() }),
+       });
+       const data = await res.json();
++      guard.assertCurrent();
+       if (!res.ok) throw new Error(data?.detail ?? "Rename failed");
+       toast.success("Lesson renamed ✅");
+       setRenameOpen(false);
+       onRefresh();
+     } catch (err: any) {
++      if (!guard.isCurrent()) return;
+       toast.error(err?.message ?? "Rename failed");
+     } finally { setRenaming(false); }
+   };
+ 
+   const handleDelete = async () => {
++    if (!guard.isCurrent()) return;
+     if (!selected) return;
+     setDeleting(true);
+     try {
++      guard.assertCurrent();
+       const res = await apiFetch(`${API_BASE}/admin/curriculum/maths/lessons/${selected.lesson_id}`, { method: "DELETE" });
++      guard.assertCurrent();
+       if (!res.ok) { const d = await res.json().catch(() => null); throw new Error(d?.detail ?? "Delete failed"); }
+       toast.success("Lesson deleted");
+       setDeleteOpen(false);
+       setSelectedId("");
+       onRefresh();
+     } catch (err: any) {
++      if (!guard.isCurrent()) return;
+       toast.error(err?.message ?? "Delete failed");
+     } finally { setDeleting(false); }
+   };
+ 
+   const downloadCsv = async () => {
++    if (!guard.isCurrent()) return;
+     if (!selected) return;
+     setExporting(true);
+     try {
++      guard.assertCurrent();
+       const res = await apiFetch(`${API_BASE}/admin/curriculum/maths/lessons/${selected.lesson_id}/export-csv`);
+       const blob = await res.blob();
++      guard.assertCurrent();
+       const url = URL.createObjectURL(blob);
+       const a = document.createElement("a");
+       a.href = url; a.download = `math-${selected.lesson_name}.csv`; a.click();
+       URL.revokeObjectURL(url);
+-    } catch { toast.error("Could not export CSV"); }
++    } catch { if (guard.isCurrent()) toast.error("Could not export CSV"); }
+     finally { setExporting(false); }
+   };
+ 
+   const handleUpload = async () => {
++    if (!guard.isCurrent()) return;
+     if (!file) return;
+     setUploading(true); setStatus(null);
+     try {
+       const fd = new FormData(); fd.append("file", file);
++      guard.assertCurrent();
+       const res = await apiFetch(`${API_BASE}/admin/curriculum/maths/upload-csv`, { method: "POST", body: fd });
+       const data = await res.json();
++      guard.assertCurrent();
+       if (!res.ok) throw new Error(data?.detail ?? "Upload failed");
+       const d = data?.data ?? {};
+       setStatus({ type: "success", message: `✅ ${d.questions_upserted ?? 0} questions upserted across ${d.lessons_processed ?? 0} lesson(s)` });
+       toast.success("CSV uploaded ✅");
+       onRefresh();
+     } catch (err: any) {
++      if (!guard.isCurrent()) return;
+       const msg = err?.message ?? "Upload failed";
+       setStatus({ type: "error", message: msg });
+       toast.error(msg);
+@@ -206,7 +226,7 @@
+ 
+       {/* Action buttons */}
+       <div className="flex flex-wrap gap-2">
+-        <Button type="button" variant="outline" onClick={downloadTemplate} className="gap-2 text-xs h-8">
++        <Button type="button" variant="outline" onClick={() => downloadTemplate(guard)} className="gap-2 text-xs h-8">
+           <Download size={13} /> Download template
+         </Button>
+         <Button type="button" variant="outline" onClick={downloadCsv} disabled={!selected || exporting} className="gap-2 text-xs h-8">
+@@ -278,7 +298,7 @@
+ };
+ 
+ /* ─── Tab: New Lesson ─── */
+-const NewLessonTab = ({ onRefresh }: { onRefresh: () => void }) => {
++const NewLessonTab = ({ onRefresh, guard }: { onRefresh: () => void; guard: SessionGuard }) => {
+   const [lessonName, setLessonName] = useState("");
+   const [displayName, setDisplayName] = useState("");
+   const [description, setDescription] = useState("");
+@@ -288,21 +308,26 @@
+   const [status, setStatus] = useState<UploadStatus | null>(null);
+ 
+   const handleCreate = async () => {
++    if (!guard.isCurrent()) return;
+     if (!lessonName.trim()) { toast.error("Lesson name is required"); return; }
+     setCreating(true); setStatus(null);
+     try {
++      guard.assertCurrent();
+       const createRes = await apiFetch(`${API_BASE}/admin/curriculum/maths/lessons`, {
+         method: "POST",
+         headers: { "Content-Type": "application/json" },
+         body: JSON.stringify({ lesson_name: lessonName.trim(), display_name: displayName.trim() || lessonName.trim(), description: description.trim() || null, topic: lessonName.trim(), difficulty, is_active: true }),
+       });
+       const createData = await createRes.json();
++      guard.assertCurrent();
+       if (!createRes.ok) throw new Error(createData?.detail ?? "Failed to create lesson");
+       let msg = `✅ Lesson "${createData?.data?.display_name || lessonName}" created`;
+       if (file) {
+         const fd = new FormData(); fd.append("file", file);
++        guard.assertCurrent();
+         const upRes = await apiFetch(`${API_BASE}/admin/curriculum/maths/upload-csv`, { method: "POST", body: fd });
+         const upData = await upRes.json();
++        guard.assertCurrent();
+         if (!upRes.ok) throw new Error(upData?.detail ?? "CSV upload failed");
+         const d = upData?.data ?? {};
+         msg += ` + ${d.questions_upserted ?? 0} questions uploaded`;
+@@ -312,6 +337,7 @@
+       setLessonName(""); setDisplayName(""); setDescription(""); setFile(null);
+       onRefresh();
+     } catch (err: any) {
++      if (!guard.isCurrent()) return;
+       const msg = err?.message ?? "Failed";
+       setStatus({ type: "error", message: msg });
+       toast.error(msg);
+@@ -358,7 +384,7 @@
+ 
+       {/* Download template */}
+       <div className="flex items-center gap-2">
+-        <Button type="button" variant="outline" onClick={downloadTemplate} className="gap-2 text-xs h-8">
++        <Button type="button" variant="outline" onClick={() => downloadTemplate(guard)} className="gap-2 text-xs h-8">
+           <Download size={13} /> Download CSV template
+         </Button>
+         <p className="text-xs text-muted-foreground">Use the template to prepare your questions before uploading.</p>
+@@ -382,27 +408,15 @@
+ };
+ 
+ /* ═══════════════════ MAIN ═══════════════════ */
+-const AdminMathsUpload = ({ embedded = false }: Props) => {
+-  const navigate = useNavigate();
++const AdminMathsUploadContent = ({ embedded = false, guard }: Props & { guard: SessionGuard }) => {
+   const [lessons, setLessons] = useState<MathLesson[]>([]);
+ 
+-  useEffect(() => {
+-    if (!embedded) {
+-      const token = localStorage.getItem("access_token");
+-      if (!token) { navigate("/login"); return; }
+-      fetchMe(token).then((me) => {
+-        if (!me) { navigate("/login"); return; }
+-        storeUserEmail(me.email); storeUserRole(me.role);
+-        if (!isAdmin()) navigate("/dashboard");
+-      });
+-    }
+-  }, [navigate, embedded]);
+-
+   const loadLessons = () => {
++    if (!guard.isCurrent()) return;
+     apiFetch(`${API_BASE}/admin/curriculum/maths/lessons`)
+-      .then((res) => res.json())
+-      .then((data) => setLessons(data?.data ?? []))
+-      .catch(() => toast.error("Could not load lessons"));
++      .then((res) => { guard.assertCurrent(); return res.json(); })
++      .then((data) => { guard.assertCurrent(); setLessons(data?.data ?? []); })
++      .catch(() => { if (guard.isCurrent()) toast.error("Could not load lessons"); });
+   };
+ 
+   useEffect(() => { loadLessons(); }, []);
+@@ -423,8 +437,8 @@
+                 <TabsTrigger value="existing" className="text-xs gap-1.5"><Upload size={13} /> Upload to Existing Lesson</TabsTrigger>
+                 <TabsTrigger value="new" className="text-xs gap-1.5"><PlusCircle size={13} /> Create New Lesson</TabsTrigger>
+               </TabsList>
+-              <TabsContent value="existing"><ExistingLessonTab lessons={lessons} onRefresh={loadLessons} /></TabsContent>
+-              <TabsContent value="new"><NewLessonTab onRefresh={loadLessons} /></TabsContent>
++              <TabsContent value="existing"><ExistingLessonTab lessons={lessons} onRefresh={loadLessons} guard={guard} /></TabsContent>
++              <TabsContent value="new"><NewLessonTab onRefresh={loadLessons} guard={guard} /></TabsContent>
+             </Tabs>
+           </CardContent>
+         </Card>
+@@ -437,4 +451,37 @@
+   return <ProductLayout minimalFooter>{body}</ProductLayout>;
+ };
+ 
++// Embedded is a presentation prop, never an authorization bypass.
++const AdminMathsUploadSession = (props: Props) => {
++  const navigate = useNavigate();
++  const token = getToken();
++  const revision = getSessionRevision();
++  const [verified, setVerified] = useState<{ token: string; revision: number } | null>(null);
++
++  useEffect(() => {
++    let cancelled = false;
++    setVerified(null);
++    if (!token) {
++      navigate("/login", { replace: true });
++      return;
++    }
++    verifyAdminSession(token, fetchMe).then((allowed) => {
++      if (cancelled || getToken() !== token || getSessionRevision() !== revision) return;
++      setVerified(allowed ? { token, revision } : null);
++      if (!allowed) navigate("/", { replace: true });
++    });
++    return () => { cancelled = true; };
++  }, [navigate, token, revision]);
++
++  if (!token || verified?.token !== token || verified?.revision !== revision) return null;
++  const guard = bindVerifiedAdminSession(token, revision);
++  if (!guard.isCurrent()) return null;
++  return <AdminMathsUploadContent {...props} guard={guard} />;
++};
++
++const AdminMathsUpload = (props: Props) => {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <AdminMathsUploadSession key={revision} {...props} />;
++};
++
+ export default AdminMathsUpload;
+--- a/src/pages/AdminNVRUpload.tsx
++++ b/src/pages/AdminNVRUpload.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useState } from "react";
++import { useEffect, useState, useSyncExternalStore } from "react";
+ import { useNavigate } from "react-router-dom";
+ import { ProductLayout } from "@/components/layouts/ProductLayout";
+ import { CompactPageHeader } from "@/components/layouts/CompactPageHeader";
+@@ -11,7 +11,8 @@
+   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter, DialogClose,
+ } from "@/components/ui/dialog";
+ import { API_BASE, apiFetch, fetchMe } from "@/lib/api";
+-import { isAdmin, storeUserEmail, storeUserRole } from "@/lib/access";
++import { bindVerifiedAdminSession, verifyAdminSession } from "@/lib/access";
++import { getSessionRevision, getToken, subscribeSessionRevision } from "@/lib/auth";
+ import { toast } from "sonner";
+ import { Upload, Loader2, CheckCircle, AlertCircle, Download, PlusCircle, Pencil, Trash2, Brain } from "lucide-react";
+ 
+@@ -35,6 +36,7 @@
+ 
+ interface UploadStatus { type: "success" | "error"; message: string; }
+ interface Props { embedded?: boolean; }
++type SessionGuard = ReturnType<typeof bindVerifiedAdminSession>;
+ 
+ const ColumnsRef = () => (
+   <Card className="border-border">
+@@ -75,9 +77,11 @@
+   </div>
+ );
+ 
+-const downloadTemplate = async () => {
++const downloadTemplate = async (guard: SessionGuard) => {
+   try {
++    guard.assertCurrent();
+     const res = await apiFetch(`${API_BASE}/admin/curriculum/nvr/template-csv`);
++    guard.assertCurrent();
+     if (!res.ok) {
+       // Fallback: generate client-side template
+       const header = CSV_COLUMNS.join(",");
+@@ -96,17 +100,18 @@
+       return;
+     }
+     const blob = await res.blob();
++    guard.assertCurrent();
+     const url = URL.createObjectURL(blob);
+     const a = document.createElement("a");
+     a.href = url; a.download = "nvr-practice-template.csv"; a.click();
+     URL.revokeObjectURL(url);
+   } catch {
+-    toast.error("Could not download template");
++    if (guard.isCurrent()) toast.error("Could not download template");
+   }
+ };
+ 
+ /* ─── Tab: Existing Lesson ─── */
+-const ExistingLessonTab = ({ lessons, onRefresh }: { lessons: NVRLesson[]; onRefresh: () => void }) => {
++const ExistingLessonTab = ({ lessons, onRefresh, guard }: { lessons: NVRLesson[]; onRefresh: () => void; guard: SessionGuard }) => {
+   const [selectedId, setSelectedId] = useState<string>(lessons[0] ? String(lessons[0].lesson_id) : "");
+   const [file, setFile] = useState<File | null>(null);
+   const [uploading, setUploading] = useState(false);
+@@ -132,66 +137,81 @@
+   };
+ 
+   const handleRename = async () => {
++    if (!guard.isCurrent()) return;
+     if (!selected || !newLessonName.trim()) return;
+     setRenaming(true);
+     try {
++      guard.assertCurrent();
+       const res = await apiFetch(`${API_BASE}/admin/curriculum/nvr/lessons/${selected.lesson_id}`, {
+         method: "PATCH",
+         headers: { "Content-Type": "application/json" },
+         body: JSON.stringify({ lesson_name: newLessonName.trim(), display_name: newDisplayName.trim() || newLessonName.trim() }),
+       });
+       const data = await res.json();
++      guard.assertCurrent();
+       if (!res.ok) throw new Error(data?.detail ?? "Rename failed");
+       toast.success("Lesson renamed ✅");
+       setRenameOpen(false);
+       onRefresh();
+     } catch (err: any) {
++      if (!guard.isCurrent()) return;
+       toast.error(err?.message ?? "Rename failed");
+     } finally { setRenaming(false); }
+   };
+ 
+   const handleDelete = async () => {
++    if (!guard.isCurrent()) return;
+     if (!selected) return;
+     setDeleting(true);
+     try {
++      guard.assertCurrent();
+       const res = await apiFetch(`${API_BASE}/admin/curriculum/nvr/lessons/${selected.lesson_id}`, { method: "DELETE" });
++      guard.assertCurrent();
+       if (!res.ok) { const d = await res.json().catch(() => null); throw new Error(d?.detail ?? "Delete failed"); }
+       toast.success("Lesson deleted");
+       setDeleteOpen(false);
+       setSelectedId("");
+       onRefresh();
+     } catch (err: any) {
++      if (!guard.isCurrent()) return;
+       toast.error(err?.message ?? "Delete failed");
+     } finally { setDeleting(false); }
+   };
+ 
+   const downloadCsv = async () => {
++    if (!guard.isCurrent()) return;
+     if (!selected) return;
+     setExporting(true);
+     try {
++      guard.assertCurrent();
+       const res = await apiFetch(`${API_BASE}/admin/curriculum/nvr/lessons/${selected.lesson_id}/export-csv`);
+       const blob = await res.blob();
++      guard.assertCurrent();
+       const url = URL.createObjectURL(blob);
+       const a = document.createElement("a");
+       a.href = url; a.download = `nvr-${selected.lesson_name}.csv`; a.click();
+       URL.revokeObjectURL(url);
+-    } catch { toast.error("Could not export CSV"); }
++    } catch { if (guard.isCurrent()) toast.error("Could not export CSV"); }
+     finally { setExporting(false); }
+   };
+ 
+   const handleUpload = async () => {
++    if (!guard.isCurrent()) return;
+     if (!file) return;
+     setUploading(true); setStatus(null);
+     try {
+       const fd = new FormData(); fd.append("file", file);
++      guard.assertCurrent();
+       const res = await apiFetch(`${API_BASE}/admin/curriculum/nvr/upload-csv`, { method: "POST", body: fd });
+       const data = await res.json();
++      guard.assertCurrent();
+       if (!res.ok) throw new Error(data?.detail ?? "Upload failed");
+       const d = data?.data ?? {};
+       setStatus({ type: "success", message: `✅ ${d.questions_upserted ?? 0} questions upserted across ${d.lessons_processed ?? 0} lesson(s)` });
+       toast.success("CSV uploaded ✅");
+       onRefresh();
+     } catch (err: any) {
++      if (!guard.isCurrent()) return;
+       const msg = err?.message ?? "Upload failed";
+       setStatus({ type: "error", message: msg });
+       toast.error(msg);
+@@ -227,7 +247,7 @@
+       </div>
+ 
+       <div className="flex flex-wrap gap-2">
+-        <Button type="button" variant="outline" onClick={downloadTemplate} className="gap-2 text-xs h-8">
++        <Button type="button" variant="outline" onClick={() => downloadTemplate(guard)} className="gap-2 text-xs h-8">
+           <Download size={13} /> Download template
+         </Button>
+         <Button type="button" variant="outline" onClick={downloadCsv} disabled={!selected || exporting} className="gap-2 text-xs h-8">
+@@ -296,7 +316,7 @@
+ };
+ 
+ /* ─── Tab: New Lesson ─── */
+-const NewLessonTab = ({ onRefresh }: { onRefresh: () => void }) => {
++const NewLessonTab = ({ onRefresh, guard }: { onRefresh: () => void; guard: SessionGuard }) => {
+   const [lessonName, setLessonName] = useState("");
+   const [displayName, setDisplayName] = useState("");
+   const [courseName, setCourseName] = useState("Pattern Recognition");
+@@ -306,9 +326,11 @@
+   const [status, setStatus] = useState<UploadStatus | null>(null);
+ 
+   const handleCreate = async () => {
++    if (!guard.isCurrent()) return;
+     if (!lessonName.trim()) { toast.error("Lesson name is required"); return; }
+     setCreating(true); setStatus(null);
+     try {
++      guard.assertCurrent();
+       const createRes = await apiFetch(`${API_BASE}/admin/curriculum/nvr/lessons`, {
+         method: "POST",
+         headers: { "Content-Type": "application/json" },
+@@ -321,6 +343,7 @@
+         }),
+       });
+       const createData = await createRes.json();
++      guard.assertCurrent();
+       if (!createRes.ok) throw new Error(createData?.detail ?? "Failed to create lesson");
+       let msg = `✅ Lesson "${createData?.data?.display_name || lessonName}" created`;
+       if (file) {
+@@ -328,8 +351,10 @@
+         // Pin all CSV questions to the lesson just created — prevents duplicate lesson creation
+         const createdLessonId = createData?.data?.lesson_id;
+         if (createdLessonId) fd.append("lesson_id", String(createdLessonId));
++        guard.assertCurrent();
+         const upRes = await apiFetch(`${API_BASE}/admin/curriculum/nvr/upload-csv`, { method: "POST", body: fd });
+         const upData = await upRes.json();
++        guard.assertCurrent();
+         if (!upRes.ok) throw new Error(upData?.detail ?? "CSV upload failed");
+         const d = upData?.data ?? {};
+         msg += ` + ${d.questions_upserted ?? 0} questions uploaded`;
+@@ -339,6 +364,7 @@
+       setLessonName(""); setDisplayName(""); setFile(null);
+       onRefresh();
+     } catch (err: any) {
++      if (!guard.isCurrent()) return;
+       const msg = err?.message ?? "Failed";
+       setStatus({ type: "error", message: msg });
+       toast.error(msg);
+@@ -381,7 +407,7 @@
+       </div>
+ 
+       <div className="flex items-center gap-2">
+-        <Button type="button" variant="outline" onClick={downloadTemplate} className="gap-2 text-xs h-8">
++        <Button type="button" variant="outline" onClick={() => downloadTemplate(guard)} className="gap-2 text-xs h-8">
+           <Download size={13} /> Download CSV template
+         </Button>
+         <p className="text-xs text-muted-foreground">Use the template to prepare your questions before uploading.</p>
+@@ -405,30 +431,19 @@
+ };
+ 
+ /* ═══════════════════ MAIN ═══════════════════ */
+-const AdminNVRUpload = ({ embedded = false }: Props) => {
+-  const navigate = useNavigate();
++const AdminNVRUploadContent = ({ embedded = false, guard }: Props & { guard: SessionGuard }) => {
+   const [lessons, setLessons] = useState<NVRLesson[]>([]);
+ 
+-  useEffect(() => {
+-    if (!embedded) {
+-      const token = localStorage.getItem("access_token");
+-      if (!token) { navigate("/login"); return; }
+-      fetchMe(token).then((me) => {
+-        if (!me) { navigate("/login"); return; }
+-        storeUserEmail(me.email); storeUserRole(me.role);
+-        if (!isAdmin()) navigate("/dashboard");
+-      });
+-    }
+-  }, [navigate, embedded]);
+-
+   const loadLessons = () => {
++    if (!guard.isCurrent()) return;
+     apiFetch(`${API_BASE}/admin/curriculum/nvr/lessons`)
+-      .then((res) => res.json())
++      .then((res) => { guard.assertCurrent(); return res.json(); })
+       .then((data) => {
++        guard.assertCurrent();
+         if (Array.isArray(data?.data)) setLessons(data.data);
+         else if (Array.isArray(data)) setLessons(data);
+       })
+-      .catch(() => setLessons([]));
++      .catch(() => { if (guard.isCurrent()) setLessons([]); });
+   };
+ 
+   useEffect(() => { loadLessons(); }, []);
+@@ -451,10 +466,10 @@
+           <TabsTrigger value="new" className="text-xs">New Lesson</TabsTrigger>
+         </TabsList>
+         <TabsContent value="existing">
+-          <ExistingLessonTab lessons={lessons} onRefresh={loadLessons} />
++          <ExistingLessonTab lessons={lessons} onRefresh={loadLessons} guard={guard} />
+         </TabsContent>
+         <TabsContent value="new">
+-          <NewLessonTab onRefresh={loadLessons} />
++          <NewLessonTab onRefresh={loadLessons} guard={guard} />
+         </TabsContent>
+       </Tabs>
+     </div>
+@@ -474,4 +489,37 @@
+   );
+ };
+ 
++// Embedded is a presentation prop, never an authorization bypass.
++const AdminNVRUploadSession = (props: Props) => {
++  const navigate = useNavigate();
++  const token = getToken();
++  const revision = getSessionRevision();
++  const [verified, setVerified] = useState<{ token: string; revision: number } | null>(null);
++
++  useEffect(() => {
++    let cancelled = false;
++    setVerified(null);
++    if (!token) {
++      navigate("/login", { replace: true });
++      return;
++    }
++    verifyAdminSession(token, fetchMe).then((allowed) => {
++      if (cancelled || getToken() !== token || getSessionRevision() !== revision) return;
++      setVerified(allowed ? { token, revision } : null);
++      if (!allowed) navigate("/", { replace: true });
++    });
++    return () => { cancelled = true; };
++  }, [navigate, token, revision]);
++
++  if (!token || verified?.token !== token || verified?.revision !== revision) return null;
++  const guard = bindVerifiedAdminSession(token, revision);
++  if (!guard.isCurrent()) return null;
++  return <AdminNVRUploadContent {...props} guard={guard} />;
++};
++
++const AdminNVRUpload = (props: Props) => {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <AdminNVRUploadSession key={revision} {...props} />;
++};
++
+ export default AdminNVRUpload;
