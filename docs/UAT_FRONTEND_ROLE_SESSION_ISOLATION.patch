@@ -1,17 +1,44 @@
 --- a/src/lib/auth.ts
 +++ b/src/lib/auth.ts
-@@ -1,20 +1,28 @@
+@@ -1,24 +1,59 @@
  const PRIMARY_TOKEN_KEY = "access_token";
  const LEGACY_TOKEN_KEYS = ["kiarolabs_token", "token"] as const;
  
 +// Invalidate outstanding identity checks whenever the active session changes.
 +let sessionRevision = 0;
++const sessionListeners = new Set<() => void>();
 +export function getSessionRevision(): number { return sessionRevision; }
++export function subscribeSessionRevision(listener: () => void): () => void {
++  sessionListeners.add(listener);
++  return () => { sessionListeners.delete(listener); };
++}
++function publishSessionRevision() {
++  sessionListeners.forEach((listener) => listener());
++}
++
++// Storage events are delivered to other same-origin tabs, not the writer.
++// Treat every token-key change (including ABA) or storage clear as a new session.
++// Ignore role/email hints and sessionStorage: neither authorizes a session.
++if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
++  window.addEventListener("storage", (event) => {
++    if (event.key !== null && event.key !== PRIMARY_TOKEN_KEY &&
++        !LEGACY_TOKEN_KEYS.some((key) => key === event.key)) return;
++    try {
++      if (event.storageArea !== localStorage) return;
++    } catch { /* Invalidating is safer if localStorage cannot be accessed. */ }
++    sessionRevision++;
++    publishSessionRevision();
++  });
++}
 +
  export function storeToken(token: string) {
+-  localStorage.setItem(PRIMARY_TOKEN_KEY, token);
+-  LEGACY_TOKEN_KEYS.forEach((key) => localStorage.setItem(key, token));
 +  sessionRevision++;
-   localStorage.setItem(PRIMARY_TOKEN_KEY, token);
-   LEGACY_TOKEN_KEYS.forEach((key) => localStorage.setItem(key, token));
++  try {
++    localStorage.setItem(PRIMARY_TOKEN_KEY, token);
++    LEGACY_TOKEN_KEYS.forEach((key) => localStorage.setItem(key, token));
++  } finally { publishSessionRevision(); }
  }
  
  export function getToken(): string | null {
@@ -30,10 +57,20 @@
  }
  
  export function logout() {
+-  localStorage.removeItem(PRIMARY_TOKEN_KEY);
+-  LEGACY_TOKEN_KEYS.forEach((key) => localStorage.removeItem(key));
+-  try { localStorage.removeItem("kiarolabs_user_email"); } catch {}
+-  try { localStorage.removeItem("kiarolabs_user_role"); } catch {}
 +  sessionRevision++;
-   localStorage.removeItem(PRIMARY_TOKEN_KEY);
-   LEGACY_TOKEN_KEYS.forEach((key) => localStorage.removeItem(key));
-   try { localStorage.removeItem("kiarolabs_user_email"); } catch {}
++  try {
++    localStorage.removeItem(PRIMARY_TOKEN_KEY);
++    LEGACY_TOKEN_KEYS.forEach((key) => localStorage.removeItem(key));
++    try { localStorage.removeItem("kiarolabs_user_email"); } catch {}
++    try { localStorage.removeItem("kiarolabs_user_role"); } catch {}
++  } finally { publishSessionRevision(); }
+ }
+ 
+ export function isAuthenticated(): boolean {
 --- a/src/lib/access.ts
 +++ b/src/lib/access.ts
 @@ -1,13 +1,89 @@
@@ -190,19 +227,29 @@
                          clearPurchaseIntent();
 --- a/src/pages/Admin.tsx
 +++ b/src/pages/Admin.tsx
+@@ -1,4 +1,4 @@
+-import { useState, useEffect, useCallback, useRef } from "react";
++import { useState, useEffect, useCallback, useRef, useSyncExternalStore } from "react";
+ import { useNavigate } from "react-router-dom";
+ import { ProductLayout } from "@/components/layouts/ProductLayout";
+ import { CompactPageHeader } from "@/components/layouts/CompactPageHeader";
 @@ -28,8 +28,8 @@
    adminBulkResetUserPasswords,
    adminBulkSetUserApps,
  } from "@/lib/api";
 -import { getToken } from "@/lib/auth";
 -import { isAdmin, storeUserEmail, storeUserRole } from "@/lib/access";
-+import { getSessionRevision, getToken } from "@/lib/auth";
++import { getSessionRevision, getToken, subscribeSessionRevision } from "@/lib/auth";
 +import { verifyAdminSession } from "@/lib/access";
  import { toast } from "sonner";
  import {
    Upload, Users, Loader2, Shield, ShieldOff, FileText, CheckCircle,
-@@ -155,45 +155,25 @@
- const Admin = () => {
+@@ -152,48 +152,28 @@
+ };
+ 
+ /* ═══════════════════ COMPONENT ═══════════════════ */
+-const Admin = () => {
++const AdminSession = () => {
    const navigate = useNavigate();
    const token = getToken();
 -  const [canAccess, setCanAccess] = useState<boolean | null>(null);
@@ -258,19 +305,40 @@
  
    return (
      <ProductLayout minimalFooter>
+@@ -1709,6 +1689,12 @@
+   </div>
+ );
+ 
++// Remount the privileged subtree when the session changes, discarding old view state.
++const Admin = () => {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <AdminSession key={revision} />;
++};
++
+ export default Admin;
+ 
+ /* ═══════════════════ MASTERY TAB ═══════════════════ */
 --- a/src/pages/AdminComprehensionUpload.tsx
 +++ b/src/pages/AdminComprehensionUpload.tsx
-@@ -6,7 +6,8 @@
+@@ -1,4 +1,4 @@
+-import { useState, useEffect } from "react";
++import { useState, useEffect, useSyncExternalStore } from "react";
+ import { useNavigate } from "react-router-dom";
+ import { ProductLayout } from "@/components/layouts/ProductLayout";
+ import { CompactPageHeader } from "@/components/layouts/CompactPageHeader";
+@@ -6,55 +6,36 @@
  import { Button } from "@/components/ui/button";
  import { Input } from "@/components/ui/input";
  import { API_BASE, apiFetch, fetchMe } from "@/lib/api";
 -import { isAdmin, storeUserEmail, storeUserRole } from "@/lib/access";
 +import { verifyAdminSession } from "@/lib/access";
-+import { getSessionRevision, getToken } from "@/lib/auth";
++import { getSessionRevision, getToken, subscribeSessionRevision } from "@/lib/auth";
  import { toast } from "sonner";
  import { Upload, FileText, Loader2, CheckCircle, AlertCircle } from "lucide-react";
  
-@@ -15,46 +16,26 @@
+-const AdminComprehensionUpload = () => {
++const AdminComprehensionUploadSession = () => {
+   const navigate = useNavigate();
    const [file, setFile] = useState<File | null>(null);
    const [uploading, setUploading] = useState(false);
    const [status, setStatus] = useState<{ type: "success" | "error"; message: string } | null>(null);
@@ -329,19 +397,43 @@
  
    const handleUpload = async () => {
      if (!file) {
+@@ -163,4 +144,10 @@
+   );
+ };
+ 
++// Remount the privileged subtree when the session changes, discarding old view state.
++const AdminComprehensionUpload = () => {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <AdminComprehensionUploadSession key={revision} />;
++};
++
+ export default AdminComprehensionUpload;
 --- a/src/pages/AdminGrammarUpload.tsx
 +++ b/src/pages/AdminGrammarUpload.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useState } from "react";
++import { useEffect, useState, useSyncExternalStore } from "react";
+ import { useNavigate } from "react-router-dom";
+ import { ProductLayout } from "@/components/layouts/ProductLayout";
+ import { CompactPageHeader } from "@/components/layouts/CompactPageHeader";
 @@ -7,7 +7,8 @@
  import { Input } from "@/components/ui/input";
  import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
  import { API_BASE, apiFetch, fetchMe } from "@/lib/api";
 -import { isAdmin, storeUserEmail, storeUserRole } from "@/lib/access";
 +import { verifyAdminSession } from "@/lib/access";
-+import { getSessionRevision, getToken } from "@/lib/auth";
++import { getSessionRevision, getToken, subscribeSessionRevision } from "@/lib/auth";
  import { GRAMMAR_LESSONS, getGrammarLessonMeta } from "@/lib/grammarLessons";
  import { toast } from "sonner";
  import { Upload, FileText, Loader2, CheckCircle, AlertCircle, Download } from "lucide-react";
-@@ -36,47 +37,27 @@
+@@ -30,53 +31,33 @@
+   "source_ref",
+ ];
+ 
+-const AdminGrammarUpload = ({ embedded = false }: { embedded?: boolean } = {}) => {
++const AdminGrammarUploadSession = ({ embedded = false }: { embedded?: boolean } = {}) => {
+   const navigate = useNavigate();
+   const [file, setFile] = useState<File | null>(null);
    const [uploading, setUploading] = useState(false);
    const [status, setStatus] = useState<{ type: "success" | "error"; message: string } | null>(null);
    const [selectedLessonCode, setSelectedLessonCode] = useState(GRAMMAR_LESSONS[0]?.lesson_code ?? "");
@@ -401,3 +493,15 @@
  
    const downloadTemplate = () => {
      if (!selectedLesson) {
+@@ -276,5 +257,11 @@
+   return <ProductLayout minimalFooter>{body}</ProductLayout>;
+ };
+ 
++// Remount the privileged subtree when the session changes, discarding old view state.
++const AdminGrammarUpload = (props: { embedded?: boolean } = {}) => {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <AdminGrammarUploadSession key={revision} {...props} />;
++};
++
+ export default AdminGrammarUpload;
+ 

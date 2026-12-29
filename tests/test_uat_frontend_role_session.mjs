@@ -12,12 +12,12 @@ import vm from "node:vm";
 
 const pins = {
   "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "4a5f4ea8351957bd02760fe1b5f6432b1caf6feb"],
-  "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "266887196f6cd08d093a4448d44130d114b99669"],
+  "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "56eef6bb18caac7cdacd3fe01e082939b2185e2b"],
   "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "cfc02c7761974f7e76a885eca18d17a4c9b1fefa"],
   "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "38f562b2427d9bde749eb7d4a18b6a993ee480b0"],
-  "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "7eb5232cdc85aedcc62409e581aa05c92ccf844b"],
-  "src/pages/AdminComprehensionUpload.tsx": ["f10ea91e28d27c1711f8fe9f941a71c4860d9b39", "3b76520fff13774f6c07d1994a6f942e28891506"],
-  "src/pages/AdminGrammarUpload.tsx": ["ba804dfeaddddc8853ac9805c498ed0972e3e5b6", "46e24578fb916ba2b1931144c6e62c382ea552fb"]
+  "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "6530dceadaa197cdf59c426e96645f54f75342bd"],
+  "src/pages/AdminComprehensionUpload.tsx": ["f10ea91e28d27c1711f8fe9f941a71c4860d9b39", "87fc7a200732ae055001ddc20b64a4d97891f9aa"],
+  "src/pages/AdminGrammarUpload.tsx": ["ba804dfeaddddc8853ac9805c498ed0972e3e5b6", "087ec123ca531dda46626e986d50e4dd156db483"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -56,7 +56,18 @@ async function load(src, config="", fetch=()=>assert.fail("no network")) {
     setItem:(key,val)=>values.set(key,String(val)),
     removeItem:key=>values.delete(key),
   };
-  const ctx=vm.createContext({localStorage:storage, URL, Headers, FormData, fetch, window:{location:{pathname:"/login",assign:()=>{}}}});
+  const storageListeners=new Set();
+  const window={location:{pathname:"/login",assign:()=>{}},
+    addEventListener:(name,fn)=>{if(name==="storage")storageListeners.add(fn);}};
+  function dispatchStorage(key,value,area=storage){
+    if(area===storage){
+      if(key===null)values.clear();
+      else if(value===null)values.delete(key);
+      else values.set(key,String(value));
+    }
+    for(const fn of storageListeners)fn({key,storageArea:area});
+  }
+  const ctx=vm.createContext({localStorage:storage, URL, Headers, FormData, fetch, window});
   const auth=new vm.SourceTextModule(stripTypeScriptTypes(src[authPath]),{context:ctx});
   await auth.link(()=>{throw Error("unexpected auth import");});await auth.evaluate();
   const access=new vm.SourceTextModule(stripTypeScriptTypes(src[accessPath]),{context:ctx});
@@ -67,7 +78,7 @@ async function load(src, config="", fetch=()=>assert.fail("no network")) {
   });
   await api.link(specifier=>{assert.equal(specifier,"@/lib/auth");return auth;});
   await api.evaluate();
-  return {a:auth.namespace,b:access.namespace,api:api.namespace,storage,values};
+  return {a:auth.namespace,b:access.namespace,api:api.namespace,storage,values,dispatchStorage};
 }
 const signin=async()=>({access_token:bearer});
 function assertCleared(p){
@@ -213,6 +224,89 @@ for(const route of routes){
     assert.equal(g.states.at(-1),null);assert.equal(p.b.isAdmin(),false);repair++;
   }
 }
+// Local writes and relevant cross-tab events must invalidate subscribers.
+// Cache hints, unrelated keys, and sessionStorage events are not session changes.
+{
+  const p=await load(patched), seen=[];
+  const unsubscribe=p.a.subscribeSessionRevision(()=>seen.push([p.a.getSessionRevision(),p.a.getToken()]));
+  p.a.storeToken(bearer);
+  assert.deepEqual(seen,[[1,bearer]]);
+  for(const key of ["kiarolabs_user_role","kiarolabs_user_email","unrelated"]){
+    p.dispatchStorage(key,"ignored");assert.equal(p.a.getSessionRevision(),1);
+  }
+  p.dispatchStorage("access_token","ignored",{});
+  p.dispatchStorage(null,null,{});
+  assert.equal(p.a.getSessionRevision(),1);
+  for(const key of ["access_token","kiarolabs_token","token"]){
+    p.dispatchStorage(key,"other-synthetic-token");
+  }
+  assert.equal(p.a.getSessionRevision(),4);
+  p.dispatchStorage(null,null);
+  assert.deepEqual(seen.at(-1),[5,null]);
+  p.a.storeToken(bearer);p.a.logout();
+  assert.deepEqual(seen.slice(-2),[[6,bearer],[7,null]]);
+  unsubscribe();
+  p.a.storeToken(bearer);assert.equal(seen.length,7);
+  repair++;
+}
+
+// Even a failed local storage mutation must invalidate the previous view.
+for(const operation of ["storeToken","logout"]){
+  const p=await load(patched);seed(p);const revision=p.a.getSessionRevision();
+  let notified=0;p.a.subscribeSessionRevision(()=>notified++);
+  const method=operation==="storeToken"?"setItem":"removeItem";
+  p.storage[method]=()=>{throw Error("synthetic blocked storage");};
+  assert.throws(()=>p.a[operation](bearer),/blocked storage/);
+  assert.equal(p.a.getSessionRevision(),revision+1);assert.equal(notified,1);repair++;
+}
+
+// Delayed stale /me response after a cross-tab token ABA must not authorize.
+{
+  const p=await load(patched);seed(p);
+  const d=deferred();const pending=p.b.verifyAdminSession("old-synthetic-token",()=>d.promise);
+  p.dispatchStorage("access_token","other-synthetic-token");
+  p.dispatchStorage("access_token","old-synthetic-token");
+  d.resolve(identity("admin"));
+  assert.equal(await pending,false);assert.equal(p.b.isAdmin(),false);repair++;
+}
+// Already-verified admin cannot retain the authority after a cross-tab ABA.
+{
+  const p=await load(patched);seed(p);
+  assert.equal(await p.b.verifyAdminSession("old-synthetic-token",async()=>identity("admin")),true);
+  assert.equal(p.b.isAdmin(),true);
+  p.dispatchStorage("access_token","other-synthetic-token");
+  p.dispatchStorage("access_token","old-synthetic-token");
+  assert.equal(p.b.isAdmin(),false);
+  assert.equal(await p.b.verifyAdminSession("old-synthetic-token",async()=>identity("student")),false);
+  assert.equal(p.b.isAdmin(),false);repair++;
+}
+// A pending login must not overwrite a different tab's replacement session.
+{
+  const p=await load(patched);const d=deferred();
+  const active=p.b.authenticateUatPersona(email,"test-only",signin,()=>d.promise);
+  await tick();
+  p.dispatchStorage("access_token","replacement-synthetic-token");
+  d.resolve(identity("admin"));await assert.rejects(active,/Unable to verify/);
+  assert.equal(p.a.getToken(),"replacement-synthetic-token");assert.equal(p.b.isAdmin(),false);repair++;
+}
+// Test the actual route effects and statically pin the reactive keyed remount.
+// This is not a React/browser mount test; server authorization remains mandatory.
+for(const route of routes){
+  const name=route.split("/").at(-1).replace(".tsx","");
+  assert.ok(patched[route].includes("useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision)"));
+  assert.ok(patched[route].includes("<"+name+"Session key={revision}"));
+  if(name==="AdminGrammarUpload")assert.ok(patched[route].includes("Session key={revision} {...props}"));
+  const p=await load(patched);seed(p);const d=deferred();
+  const g=mountGuard(patched,route,p,()=>d.promise);
+  let notified=0;const unsubscribe=p.a.subscribeSessionRevision(()=>notified++);
+  p.dispatchStorage("access_token","other-synthetic-token");
+  p.dispatchStorage("access_token","old-synthetic-token");
+  assert.equal(notified,2);
+  d.resolve(identity("admin"));await tick();
+  assert.equal(g.states.at(-1),null);assert.equal(p.b.isAdmin(),false);
+  unsubscribe();repair++;
+}
+
 // Both staged patches together: default remains disconnected. No token/network access.
 {
   const p=await load(patched,"https://isolated-uat.example.invalid");seed(p);
