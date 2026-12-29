@@ -33,7 +33,9 @@ const pins = {
   "src/pages/GrammarSprintSession.tsx": ["dbdbe14f9773a7e6bb6414344d49022f4f72dc43", "18435a6e5a700449ebe3a966d1c015c1ec340857"],
   "src/pages/Account.tsx": ["ef6880fd208f5a933eb4e89a07bde0d1cb8b5736", "9bf95a32d7932c810ba7311ff047ec3bc9c5b49e"],
   "src/App.tsx": ["a03f9e4dc580ab0c8ba05028659c9d3c8d51113e", "53dc6ffac32376de79d56b7390c087a863d99954"],
-  "src/pages/PrintableUpload.tsx": ["691cd9828ab7b771819fef66b0aabf0a400b532d", "4722cd8c6d5320dc48b04d418908dc7bc4cac231"]
+  "src/pages/PrintableUpload.tsx": ["691cd9828ab7b771819fef66b0aabf0a400b532d", "4722cd8c6d5320dc48b04d418908dc7bc4cac231"],
+  "src/pages/DashboardInsights.tsx": ["79746953f1d4407e436208e861b5315cb2590fd6", "f4b9a8f6e743bfe9396adcf2a96ba14797d51f56"],
+  "src/pages/MyModules.tsx": ["a325e6fc5380c116062b6ff50aab4363c731707e", "561f234ac30a870fcd75679a586adabcfee3bc3a"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -1660,6 +1662,161 @@ for(const mode of ["confirmed-reset","confirmed-retry","no-breakdown","stale","i
   assert.equal(h.c.submissionRound.current,opened?1:0);
   if(opened)assert.equal(h.c.actionCurrent(),false);
   repair++;
+}
+
+// Alternate dashboard routes: exact source effects and parsers, real
+// session/auth/API modules, synthetic fetch only. No actual user records.
+const insightPath="src/pages/DashboardInsights.tsx",modulesPath="src/pages/MyModules.tsx";
+const moduleMapSource=patched["src/hooks/useDashboardData.ts"].match(/export const MODULE_API_KEY: Record<string, string> = (\{[\s\S]*?\});/)[1];
+const verifiedModuleMap=vm.runInNewContext("("+moduleMapSource+")");
+function dashboardExtraEnv(src,p,path,rawFetch){
+  const source=src[path],events=[],token=p.a.getToken(),revision=p.a.getSessionRevision?.();
+  let cleanup;
+  const c={API_BASE:p.api.API_BASE,apiFetch:p.api.apiFetch,fetchMe:p.api.fetchMe,fetch:rawFetch??(()=>assert.fail("raw fetch")),
+    token,revision,session:p.a.bindUatSession?.(token,revision),getToken:p.a.getToken,getSessionRevision:p.a.getSessionRevision,
+    verifyUatSessionIdentity:p.b.verifyUatSessionIdentity,MODULE_API_KEY:verifiedModuleMap,Date,
+    useEffect:f=>{cleanup=f();},navigate:v=>events.push(["Navigate",v]),loggedIn:true,
+    setData:v=>events.push(["Data",v]),setLoading:v=>events.push(["Loading",v]),
+    setGrants:v=>events.push(["Grants",v]),setHasRecommendations:v=>events.push(["Recommend",v])};
+  const fn=name=>vm.runInNewContext(extractPlain(source,name),c);
+  if(src!==original){
+    for(const name of path===insightPath?["readInsightPercentage","readInsightText","readInsightRows","readInsightsData"]:["readModuleGrants"])c[name]=fn(name);
+  }
+  const run=()=>{
+    const start=source.indexOf("  useEffect(() => {"),end=source.indexOf(");",source.indexOf(src===original?"  }, []":"  }, [token, revision, navigate]",start))+2;
+    assert.ok(start>=0&&end>start);
+    vm.runInNewContext(stripTypeScriptTypes(source.slice(start,end)),c);
+  };
+  return {c,events,fn,run,cancel:()=>cleanup?.()};
+}
+// Existing defects reproduced in original exact callbacks.
+{
+  const p=await load(original);seed(p);const d=deferred(),h=dashboardExtraEnv(original,p,insightPath,()=>d.promise);
+  h.run();p.a.storeToken("replacement");d.resolve({ok:true,json:async()=>({tests_taken:7})});await tick();await tick();
+  assert.equal(h.events.find(([k])=>k==="Data")[1].tests_taken,7);baseline++;
+  const bad=dashboardExtraEnv(original,p,insightPath,async()=>({ok:false}));bad.run();await tick();await tick();
+  assert.deepEqual(plain(bad.events.find(([k])=>k==="Data")[1]),{});baseline++;
+  assert.equal(h.fn("recHref")({href:"https://other.example.invalid/misdirect"}),"https://other.example.invalid/misdirect");baseline++;
+  assert.ok(h.fn("recHref")({paper_code:"SYNTHETIC"}).includes("?paper="));baseline++;
+}
+{
+  const p=await load(original);seed(p);const d=deferred(),h=dashboardExtraEnv(original,p,modulesPath,()=>d.promise);
+  h.run();p.a.storeToken("replacement");d.resolve({ok:true,json:async()=>({recommended_words:["synthetic"]})});await tick();await tick();
+  assert.equal(h.events.find(([k])=>k==="Recommend")[1],true);baseline++;
+  const getAccess=vm.runInNewContext(extractHandler(original[modulesPath],"getAccess"),h.c);
+  assert.equal(getAccess(0),"full");assert.equal(getAccess(2),"full");assert.equal(getAccess(3),"preview");baseline++;
+  assert.ok(original[modulesPath].includes("mockProgress.find"));baseline++;
+}
+// Strict optional evidence: unknown is never zero, and untrusted href is not
+// passed into the parsed recommendation or the JSX router.
+{
+  const p=await load(patched),h=dashboardExtraEnv(patched,p,insightPath),parse=h.c.readInsightsData;
+  for(const raw of [null,[],{}, {tests_taken:"0"}, {tests_taken:-1},{tests_taken:0.5},{tests_taken:0,recent_attempts:[{paper_code:"x"}]}, {tests_taken:0,average_score:80}, {tests_taken:0,weak_areas:[{score:20}]},
+    {average_score:NaN},{average_score:101},{best_score:-1},{recent_attempts:"bad"},{recent_attempts:[null]},
+    {weak_areas:[{}]},{recent_attempts:[{percentage:Infinity}]},{recent_attempts:[{score:3,attempted_at:"invalid"}]},
+    {recommended_action:[]},{recommended_action:{href:"https://other.example.invalid"}}]){
+    assert.equal(parse(raw),null);repair++;
+  }
+  const j=parse({tests_taken:0,recent_attempts:[],average_score:null,best_score:null});
+  assert.equal(j.tests_taken,0);assert.equal(j.recent_attempts.length,0);assert.equal(j.average_score,undefined);repair++;
+  const q=parse({average_score:66,best_score:80,recent_attempts:[{paper_code:"synthetic",percentage:66,attempted_at:"2026-12-29"}],
+    weak_areas:[{mock_name:"synthetic",score:44}],recommended_action:{label:"Synthetic recommendation",href:"https://other.example.invalid"}});
+  assert.equal(q.tests_taken,undefined);assert.equal(q.average_score,66);assert.equal(q.weak_areas[0].score,44);
+  assert.equal(q.recommended_action.href,undefined);assert.equal(q.recommended_action.label,"Synthetic recommendation");repair++;
+  const src=patched[insightPath];
+  assert.ok(!/\bfetch\(|recHref|to=\{.*paper=/.test(src));
+  assert.ok(src.includes('if (!session.isCurrent()) return null;'));
+  assert.ok(src.includes('data?.tests_taken === 0 && data?.recent_attempts?.length === 0'));
+  assert.ok(src.includes('!loading && !data'));assert.ok(src.includes('taken ?? "—"'));
+  assert.ok(src.includes('<Link to="/mock-exams">'));repair++;
+}
+// Canonical grant mapping from the inspected dashboard hook. Exact explicit
+// booleans only, no admin override, no inferred purchase or other app grants.
+{
+  const p=await load(patched),h=dashboardExtraEnv(patched,p,modulesPath),parse=h.c.readModuleGrants;
+  for(const raw of [null,{},[],{modules:[]},{modules:{spelling:{unlocked:"true"}}},{modules:{unrelated:{unlocked:true}}},
+    {modules:{maths:{unlocked:true},math:{unlocked:false}}},{modules:{maths:{unlocked:false},math:{unlocked:true}}},
+    {modules:{spelling:{attempts:10,completed_lessons:3}}}]){
+    assert.equal(parse(raw),null);repair++;
+  }
+  for(const [slug,key] of Object.entries(verifiedModuleMap)){
+    const g=parse({modules:{[key]:{unlocked:true,completed_lessons:1,total_lessons:4,completion_percent:25}}});
+    assert.deepEqual(Object.keys(g),[slug]);assert.deepEqual(plain(g[slug]),{unlocked:true,progress:{completed:1,total:4,percentage:25}});repair++;
+  }
+  assert.equal(parse({modules:{math:{unlocked:true}}}).mathsprint.unlocked,true);repair++;
+  assert.equal(parse({modules:{spelling:{unlocked:false,completed_lessons:1,total_lessons:4}}}).spellingsprint.progress,undefined);repair++;
+  for(const row of [{unlocked:true},{unlocked:true,completed_lessons:-1,total_lessons:4},{unlocked:true,completed_lessons:5,total_lessons:4},
+    {unlocked:true,completed_lessons:0,total_lessons:0},{unlocked:true,completed_lessons:1.5,total_lessons:4}]){
+    assert.deepEqual(plain(parse({modules:{spelling:row}}).spellingsprint),{unlocked:true});repair++;
+  }
+  const inconsistent=parse({modules:{spelling:{unlocked:true,completed_lessons:1,total_lessons:4,completion_percent:90}}});
+  assert.deepEqual(plain(inconsistent.spellingsprint),{unlocked:true,progress:{completed:1,total:4}});repair++;
+  const src=patched[modulesPath];
+  assert.ok(!/\bfetch\(|mockProgress|index < 3|to="\/pricing"|Purchased|isAdmin/.test(src));
+  assert.ok(src.includes('if (!session.isCurrent()) return null;'));
+  assert.ok(src.includes('const access = grant?.unlocked === true;'));
+  assert.ok(src.includes('confirmed.spellingsprint?.unlocked !== true'));
+  assert.ok(src.includes('Progress not reported.'));repair++;
+}
+// Run actual session-bound useEffects with the existing isolated API mock.
+for(const route of [insightPath,modulesPath]){
+  const isModules=route===modulesPath,endpoint=isModules?"/dashboard":"/dashboard/insights";
+  for(const mode of ["student","teacher","admin","anonymous","stale-anonymous","disabled","invalid-identity","me-error","me-late-response","me-late-body",
+    "data-error","data-invalid","data-late-response","data-late-body","data-aba","cancelled","transport-error"]){
+    const d=deferred(),calls=[],payload=isModules?{modules:{spelling:{unlocked:false},math:{unlocked:true}}}:{tests_taken:0,recent_attempts:[]};
+    const p=await load(mode==="disabled"?patched:enabled,testOrigin,async(u,o)=>{
+      const path=new URL(u).pathname;calls.push(path);
+      assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+      if(path==="/me"){
+        if(mode==="me-late-response")return d.promise;
+        return {ok:mode!=="me-error",json:()=>mode==="me-late-body"?d.promise:Promise.resolve(identity(mode==="invalid-identity"?"owner":["student","teacher","admin"].includes(mode)?mode:"student"))};
+      }
+      assert.equal(path,endpoint);
+      if(mode==="transport-error")throw Error("synthetic transport loss");
+      if(mode==="data-late-response")return d.promise;
+      return {ok:mode!=="data-error",json:()=>["data-late-body","data-aba","cancelled"].includes(mode)?d.promise:Promise.resolve(mode==="data-invalid"?{}:payload)};
+    });
+    if(!mode.includes("anonymous"))seed(p,"student");
+    const h=dashboardExtraEnv(patched,p,route);
+    if(mode==="stale-anonymous")p.a.storeToken("replacement");
+    h.run();await tick();
+    if(mode.includes("late"))p.a.storeToken("replacement");
+    if(mode==="data-aba"){const t=p.a.getToken();p.a.logout();p.a.storeToken(t);}
+    if(mode==="cancelled")h.cancel();
+    d.resolve(mode==="me-late-response"?{ok:true,json:async()=>identity("student")}:mode==="me-late-body"?identity("student"):mode==="data-late-response"?{ok:true,json:async()=>payload}:payload);
+    await tick();await tick();
+    const noCall=["anonymous","stale-anonymous","disabled"].includes(mode);
+    const onlyMe=["invalid-identity","me-error","me-late-response","me-late-body"].includes(mode);
+    assert.deepEqual(calls,noCall?[]:onlyMe?["/me"]:["/me",endpoint]);
+    const success=["student","teacher","admin"].includes(mode),key=isModules?"Grants":"Data";
+    assert.equal(h.events.filter(([k,v])=>k===key&&v!=null).length,success?1:0);
+    if(mode.includes("anonymous"))assert.deepEqual(h.events.filter(([k])=>k==="Navigate").map(([,v])=>v),mode==="anonymous"?["/login"]:[]);
+    assert.equal(h.events.filter(([k])=>k==="Recommend").length,0);
+    repair++;
+  }
+}
+// Only a current spelling grant can trigger existing spelling dashboard;
+// late responses may not publish recommendations for a replacement account.
+for(const mode of ["success","locked","unknown","empty","bad-shape","invalid-word","response-late","body-late","cancelled","error","transport"]){
+  const d=deferred(),calls=[];
+  const data={modules:{spelling:{unlocked:mode==="locked"?false:mode==="unknown"?undefined:true},math:{unlocked:true}}};
+  const p=await load(enabled,testOrigin,async(u,o)=>{
+    const path=new URL(u).pathname;calls.push(path);
+    assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+    if(path==="/me")return {ok:true,json:async()=>identity("admin")};
+    if(path==="/dashboard")return {ok:true,json:async()=>data};
+    assert.equal(path,"/practice/spelling/dashboard");
+    if(mode==="transport")throw Error("synthetic");
+    if(mode==="response-late")return d.promise;
+    return {ok:mode!=="error",json:()=>["body-late","cancelled"].includes(mode)?d.promise:Promise.resolve({recommended_words:mode==="empty"?[]:mode==="bad-shape"?"synthetic":mode==="invalid-word"?[{},"synthetic",{word:" "}]:[{word:"synthetic"}]})};
+  });
+  seed(p,"admin");const h=dashboardExtraEnv(patched,p,modulesPath);h.run();await tick();
+  if(mode.endsWith("late"))p.a.storeToken("replacement");
+  if(mode==="cancelled")h.cancel();
+  d.resolve(mode==="response-late"?{ok:true,json:async()=>({recommended_words:[{word:"synthetic"}]})}:{recommended_words:[{word:"synthetic"}]});
+  await tick();await tick();
+  assert.deepEqual(calls,["locked","unknown"].includes(mode)?["/me","/dashboard"]:["/me","/dashboard","/practice/spelling/dashboard"]);
+  assert.equal(h.events.filter(([k,v])=>k==="Recommend"&&v).length,mode==="success"?1:0);repair++;
 }
 
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");
