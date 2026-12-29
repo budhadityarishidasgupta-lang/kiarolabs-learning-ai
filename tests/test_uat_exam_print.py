@@ -372,6 +372,43 @@ class AdminPrintReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(FixtureError, "^print source content mismatch$"):
             self.review(ExamPrintDocument.STUDENT_PAPER, bad)
 
+    def test_extractable_but_unreadable_print_layout_is_rejected(self):
+        from coach_foundation import uat_exam_print as module
+        for doc, renderer in ((ExamPrintDocument.STUDENT_PAPER, "_render_paper"),
+                              (ExamPrintDocument.TEACHER_ANSWER_KEY, "_render_key")):
+            original = getattr(module, renderer)
+            ids = IDS[:2]
+            for scenario in ("offpage", "overlap", "white_text", "overlay", "tiny_font"):
+                def damaged(canvas, width, height, *args):
+                    draw = canvas.drawString
+                    if scenario == "offpage":
+                        canvas.translate(1000, 0)
+                    elif scenario == "overlap":
+                        canvas.drawString = lambda x, y, text: draw(x, 400, text)
+                    elif scenario == "white_text":
+                        def white(x, y, text):
+                            canvas.setFillColorRGB(1, 1, 1)
+                            draw(x, y, text)
+                        canvas.drawString = white
+                    elif scenario == "tiny_font":
+                        font = canvas.setFont
+                        canvas.setFont = lambda name, size, *args, **kw: font(name, 1, *args, **kw)
+                    else:
+                        show = canvas.showPage
+                        def covered():
+                            canvas.setFillColorRGB(1, 1, 1)
+                            canvas.rect(0, 0, width, height, fill=1, stroke=0)
+                            show()
+                        canvas.showPage = covered
+                    original(canvas, width, height, *args)
+                with self.subTest(doc=doc, scenario=scenario), patch.object(module, renderer, side_effect=damaged):
+                    data = self.render(doc, ids)
+                    # These artifacts still pass the previous text-only oracle.
+                    with patch.object(module, "_verify_print_layout"):
+                        self.assertEqual(self.review(doc, data, ids).question_count, 2)
+                    with self.assertRaisesRegex(FixtureError, "^print visual layout mismatch$"):
+                        self.review(doc, data, ids)
+
     def test_hidden_metadata_or_active_catalog_or_page_attachments_fail_closed(self):
         from pypdf import PdfReader
         from pypdf.generic import NameObject, TextStringObject, DictionaryObject, ArrayObject

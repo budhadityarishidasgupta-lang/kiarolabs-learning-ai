@@ -20,7 +20,7 @@ from coach_foundation.csv_inspection import AdminCsvReviewDenied, review_admin_c
 from coach_foundation.teacher_gate import (
     TeacherAccessDenied, TeacherAction, TeacherRequest, VerifiedTeacherGrant,
 )
-from coach_foundation.uat_curriculum import load_recovered_lesson
+from coach_foundation.uat_curriculum import FixtureError, load_recovered_lesson
 from coach_foundation.uat_exam_print import (
     AdminPrintReviewDenied, ExamPrintDocument, PrintProofUnavailable,
     render_fraction_exam_pdf, review_admin_fraction_pdf,
@@ -523,6 +523,19 @@ def _admin_print_review(lessons) -> int:
                                                              authorize_admin=decision), AdminPrintReviewDenied)
             cases += 1
             _require(read.call_count == parser.call_count == 0)
+        # Exact text alone cannot establish that the document is printable.
+        from coach_foundation import uat_exam_print as print_module
+        renderer_name = ("_render_paper" if document is ExamPrintDocument.STUDENT_PAPER else "_render_key")
+        render_original = getattr(print_module, renderer_name)
+        def shifted(canvas, width, height, *args):
+            canvas.translate(1000, 0)
+            render_original(canvas, width, height, *args)
+        with patch.object(print_module, renderer_name, side_effect=shifted):
+            damaged = render_fraction_exam_pdf(grant, req, lesson.lesson_id, ids, document,
+                                               enabled=True, verify_course_lesson=verify)
+        _expect_denied(lambda: review_admin_fraction_pdf(*scope, damaged, enabled=True,
+                                                         authorize_admin=decision), FixtureError)
+        cases += 1
         from coach_foundation.uat_exam_print import _review_pdf_reader
         for stop in (2, 3):
             for denied in (False, 1):
@@ -612,7 +625,7 @@ def run_offline_acceptance() -> dict:
             ("maths_csv_preview", _maths_csv_preview, 10, "Exact Maths source rows; required topic/difficulty headers omitted; upload disallowed."),
             ("admin_csv_review", _admin_csv_review, 18, "Current exact admin scope before source read, inspection and delivery; revoked or malformed decision denies; non-publishable summary only."),
             ("maths_print", _maths_print, 3, "Exact approved question/choice text and independently recalculated key in separate A4 PDFs; visual QC remains separate."),
-            ("admin_print_review", _admin_print_review, 18, "Current exact admin scope before source read, PDF parse and delivery for each document; non-publishable summary only."),
+            ("admin_print_review", _admin_print_review, 20, "Current exact admin scope before source read, PDF parse and delivery for each document; off-page layouts denied; non-publishable summary only."),
             ("teacher_denials", _teacher_denials, 33, "Denied before fixture read/render; synthetic scope probes only."),
         ):
             checks.append(_run_check(name, test, lessons, expected_count, evidence))

@@ -20,7 +20,7 @@ PRINT_AVAILABLE = bool(find_spec("reportlab") and find_spec("pypdf"))
 COUNTS = {
     "approved_inventory": 28, "student_pregrade": 56, "student_outage": 16,
     "student_denials": 12, "student_call_admission": 12, "student_delivery_boundary": 16, "student_context_delivery": 24, "teacher_review": 4, "teacher_delivery_boundary": 14, "maths_exam_draft": 10,
-    "maths_print": 3, "teacher_denials": 33, "grammar_csv_preview": 7, "maths_csv_preview": 10, "admin_csv_review": 18, "admin_print_review": 18,
+    "maths_print": 3, "teacher_denials": 33, "grammar_csv_preview": 7, "maths_csv_preview": 10, "admin_csv_review": 18, "admin_print_review": 20,
 }
 
 
@@ -148,6 +148,15 @@ class OfflineAcceptanceTests(unittest.TestCase):
             report = review_admin_fraction_pdf(*args, **kwargs)
             return replace(report, page_count=report.page_count + 1)
         with patch(MODULE + ".review_admin_fraction_pdf", side_effect=corrupt):
+            report = run_offline_acceptance()
+        self.assert_no_live_claim(report)
+        self.assertEqual(report["offline_status"], "FAIL")
+        check = next(c for c in report["checks"] if c["name"] == "admin_print_review")
+        self.assertEqual((check["status"], check["completed_cases"]), ("FAIL", 0))
+
+    @unittest.skipUnless(PRINT_AVAILABLE, "Existing local print tools required")
+    def test_print_visual_layout_check_bypass_fails_acceptance(self):
+        with patch("coach_foundation.uat_exam_print._verify_print_layout"):
             report = run_offline_acceptance()
         self.assert_no_live_claim(report)
         self.assertEqual(report["offline_status"], "FAIL")

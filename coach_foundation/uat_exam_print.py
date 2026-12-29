@@ -290,6 +290,118 @@ def _expected_print_lines(items, document: ExamPrintDocument, lesson_id: str, so
     return [lines]
 
 
+def _verify_print_layout(page, document: ExamPrintDocument, lines: list[str]) -> None:
+    """Check the narrow static A4 layout independently of text extraction.
+
+    Extractable text is not proof it is visible or on the page. Bind drawing
+    positions, fonts, colors and divider strokes to the known local format.
+    This is deliberately not a general PDF sanitizer or visual sign-off.
+    """
+    width, height = float(page.mediabox.width), float(page.mediabox.height)
+    ink, footer_ink = (0.10, 0.13, 0.18), (0.25, 0.28, 0.30)
+    divider, row_divider = (0.65, 0.68, 0.72), (0.85, 0.87, 0.89)
+    placements = [(44, height - 52, "/F2", 21, ink),
+                  (44, height - 75, "/F2", 13, ink),
+                  (44, height - 96, "/F1", 11, ink)]
+    strokes = [(height - 109, divider)]
+    if document is ExamPrintDocument.STUDENT_PAPER:
+        for index in range((len(lines) - 5) // 5):
+            y = height - 140 - 124 * index
+            placements.append((44, y, "/F2", 12, ink))
+            placements.extend((66, y - 22 - 19 * choice, "/F1", 12, ink)
+                              for choice in range(4))
+    else:
+        placements.extend((44, height - offset, "/F1", 11, ink)
+                          for offset in (134, 153, 172))
+        columns = (44, 126, 285)
+        placements.extend((x, height - 209, "/F2", 11, ink) for x in columns)
+        strokes.append((height - 216, divider))
+        for index in range((len(lines) - 11) // 3):
+            y = height - 237 - 29 * index
+            placements.extend((x, y, "/F1", 12, ink) for x in columns)
+            strokes.append((y - 9, row_divider))
+    # Page labels are single-digit in this bounded ten-item A4 format.
+    placements.extend(((44, 29, "/F1", 10, footer_ink),
+                       (width - 95.15, 29, "/F1", 10, footer_ink)))
+    strokes.append((44, divider))
+
+    def matches(actual, expected):
+        return len(actual) == len(expected) and all(
+            abs(float(a) - b) < 0.02 for a, b in zip(actual, expected, strict=True)
+        )
+
+    def require(condition):
+        if not condition:
+            raise FixtureError("print visual layout mismatch")
+
+    fonts = page["/Resources"]["/Font"]
+    require(set(fonts) == {"/F1", "/F2"})
+    for name, font in (("/F1", "/Helvetica"), ("/F2", "/Helvetica-Bold")):
+        require(dict(fonts[name]) == {"/BaseFont": font, "/Encoding": "/WinAnsiEncoding",
+                                     "/Name": name, "/Subtype": "/Type1", "/Type": "/Font"})
+    operations = page.get_contents().operations
+    require(bool(operations) and len(operations) <= 500)
+    text_index = stroke_index = 0
+    font = color = stroke_color = position = path_start = path_end = None
+    in_text = False
+    for index, (args, operator) in enumerate(operations):
+        if operator == b"cm":
+            require(index == 0 and matches(args, (1, 0, 0, 1, 0, 0)))
+        elif operator == b"BT":
+            require(not in_text and not args and position is None)
+            in_text = True
+        elif operator == b"ET":
+            require(in_text and not args and position is None)
+            in_text = False
+        elif operator == b"Tf":
+            require(in_text and len(args) == 2 and args[0] in fonts)
+            font = (str(args[0]), float(args[1]))
+        elif operator == b"TL":
+            require(in_text and len(args) == 1 and 0 < float(args[0]) < 40)
+        elif operator == b"Tm":
+            require(in_text and position is None and len(args) == 6 and
+                    matches(args[:4], (1, 0, 0, 1)))
+            position = args[4:]
+        elif operator == b"T*":
+            require(in_text and not args and position is None)
+        elif operator == b"Tj":
+            require(in_text and len(args) == 1 and position is not None and
+                    text_index < len(placements) and font is not None and color is not None)
+            x, y, expected_font, size, expected_ink = placements[text_index]
+            require(matches(position, (x, y)) and font == (expected_font, size) and
+                    matches(color, expected_ink))
+            position = None
+            text_index += 1
+        elif operator == b"rg":
+            require(not in_text and len(args) == 3)
+            color = args
+        elif operator == b"RG":
+            require(not in_text and len(args) == 3)
+            stroke_color = args
+        elif operator == b"n":
+            require(not in_text and not args and path_start is None and path_end is None)
+        elif operator == b"m":
+            require(not in_text and path_start is None and len(args) == 2)
+            path_start = args
+        elif operator == b"l":
+            require(not in_text and path_start is not None and path_end is None and len(args) == 2)
+            path_end = args
+        elif operator == b"S":
+            require(not in_text and not args and stroke_index < len(strokes) and
+                    path_start is not None and path_end is not None and stroke_color is not None)
+            y, expected_color = strokes[stroke_index]
+            require(matches(path_start, (44, y)) and matches(path_end, (width - 44, y)) and
+                    matches(stroke_color, expected_color))
+            path_start = path_end = None
+            stroke_index += 1
+        else:
+            # No additional transformations, hidden text, fills, clipping,
+            # images, overlays or arbitrary drawing operations in this format.
+            require(False)
+    require(not in_text and position is None and path_start is None and path_end is None and
+            text_index == len(lines) == len(placements) and stroke_index == len(strokes))
+
+
 def review_admin_fraction_pdf(
     subject: Subject, course_id: str, lesson_id: str, question_ids: tuple[str, ...],
     document: ExamPrintDocument, data: bytes, *, enabled: bool = False,
@@ -360,6 +472,7 @@ def review_admin_fraction_pdf(
             actual = [" ".join(line.split()) for line in page.extract_text().splitlines() if line.strip()]
             if actual != lines:
                 raise FixtureError("print source content mismatch")
+            _verify_print_layout(page, document, lines)
     except (FixtureError, PrintProofUnavailable):
         raise
     except Exception:
