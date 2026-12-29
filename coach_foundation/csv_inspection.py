@@ -2,7 +2,7 @@
 import csv
 import io
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from coach_foundation.contracts import Subject
@@ -87,7 +87,10 @@ def review_admin_csv_draft(
     Re-read only the authorised digest-bound subject/lesson; independently
     compare every CSV row, width, order and answer with that source. Return
     only a non-sensitive summary, never source rows, answers or an upload
-    capability. Neither importer is called. No storage, SQL or network.
+    capability. Reject a changed caller-owned artifact after the initial
+    authorization; the exact pinned reviewed bytes and metadata must remain
+    unchanged through delivery. Neither importer is called. No storage, SQL
+    or network.
     """
     if (enabled is not True or (subject is not Subject.GRAMMAR and subject is not Subject.MATHS)
             or not _review_identifier(course_id) or not _review_identifier(lesson_id)
@@ -104,27 +107,47 @@ def review_admin_csv_draft(
     require_current_admin()
 
     # Verify artifact binding only after authorization; don't use the artifact
-    # itself to choose a subject, lesson or permission.
+    # itself to choose a subject, lesson or permission. Keep a separate copy of
+    # the exact validated immutable fields: frozen dataclasses can still be
+    # mutated in-process by a callback holding the caller's original object.
     kind = GrammarCsvDraft if subject is Subject.GRAMMAR else MathsCsvDraft
-    if (type(draft) is not kind or draft.subject is not subject
-            or type(draft.lesson_id) is not str or draft.lesson_id != lesson_id
-            or draft.upload_allowed is not False or type(draft.question_count) is not int
-            or type(draft.csv_text) is not str or not 0 < len(draft.csv_text) <= 65536):
-        raise FixtureError("CSV draft scope or integrity mismatch")
     if subject is Subject.GRAMMAR:
         header, unresolved = _GRAMMAR_CSV_COLUMNS, _GRAMMAR_UNRESOLVED
     else:
         header, unresolved = _MATHS_PREVIEW_COLUMNS, _MATHS_UNRESOLVED
-        if draft.expected_columns != _MATHS_CSV_COLUMNS:
+
+    def strings_tuple(value: object) -> bool:
+        return type(value) is tuple and all(type(item) is str for item in value)
+
+    def validate_artifact() -> None:
+        if (type(draft) is not kind or draft.subject is not subject
+                or type(draft.lesson_id) is not str or draft.lesson_id != lesson_id
+                or draft.upload_allowed is not False or type(draft.question_count) is not int
+                or type(draft.csv_text) is not str or not 0 < len(draft.csv_text) <= 65536
+                or type(draft.review_status) is not str):
+            raise FixtureError("CSV draft scope or integrity mismatch")
+        if subject is Subject.MATHS and (
+            not strings_tuple(draft.expected_columns) or draft.expected_columns != _MATHS_CSV_COLUMNS
+        ):
             raise FixtureError("CSV draft template mismatch")
-    if draft.unresolved_columns != unresolved:
-        raise FixtureError("CSV draft metadata mismatch")
+        if (not strings_tuple(draft.unresolved_columns) or draft.unresolved_columns != unresolved
+                or (subject is Subject.GRAMMAR and not strings_tuple(draft.source_question_ids))):
+            raise FixtureError("CSV draft metadata mismatch")
+
+    validate_artifact()
+    pinned_draft = replace(draft)
+
+    def check_unchanged() -> None:
+        validate_artifact()
+        if draft != pinned_draft:
+            raise FixtureError("CSV draft changed during review")
 
     lesson = load_recovered_lesson(subject, lesson_id)
     require_current_admin()
-    if draft.question_count != len(lesson.items) or not lesson.items:
+    check_unchanged()
+    if pinned_draft.question_count != len(lesson.items) or not lesson.items:
         raise FixtureError("CSV draft row count mismatch")
-    if subject is Subject.GRAMMAR and draft.source_question_ids != tuple(
+    if subject is Subject.GRAMMAR and pinned_draft.source_question_ids != tuple(
         item.question_id for item in lesson.items
     ):
         raise FixtureError("CSV draft source identifiers mismatch")
@@ -132,7 +155,7 @@ def review_admin_csv_draft(
     # Compare parsed rows to source independently of the draft renderer.
     # Use csv.reader (not DictReader) so extra/short rows cannot be ignored.
     try:
-        reader = csv.reader(io.StringIO(draft.csv_text, newline=""), strict=True)
+        reader = csv.reader(io.StringIO(pinned_draft.csv_text, newline=""), strict=True)
         if tuple(next(reader, ())) != header:
             raise FixtureError("CSV draft template mismatch")
         for item in lesson.items:
@@ -152,4 +175,5 @@ def review_admin_csv_draft(
         raise FixtureError("CSV draft malformed") from None
     result = AdminCsvReview(subject, lesson_id, len(lesson.items), unresolved)
     require_current_admin()
+    check_unchanged()
     return result

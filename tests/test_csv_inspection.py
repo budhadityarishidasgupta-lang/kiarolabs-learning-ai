@@ -115,6 +115,37 @@ class AdminCsvReviewTests(unittest.TestCase):
                         self.assertEqual(parser.call_count, int(stop > 2))
                         self.assertEqual(auth.call_args_list, [unittest.mock.call(*scope)] * stop)
 
+    def test_mutated_artifact_after_authorization_cannot_receive_matching_summary(self):
+        for subject, original in self.drafts.items():
+            scope = (subject, "test-course", original.lesson_id)
+            fields = (
+                ("subject", Subject.SPELLING), ("subject", subject.value),
+                ("lesson_id", "other"), ("upload_allowed", True),
+                ("question_count", original.question_count + 1),
+                ("csv_text", "synthetic changed artifact"), ("csv_text", "x" * 65537),
+                ("unresolved_columns", ()), ("review_status", "synthetic changed status"),
+                (("source_question_ids", ()) if subject is Subject.GRAMMAR
+                 else ("expected_columns", ())),
+            )
+            for stop in (2, 3):
+                for name, value in fields:
+                    draft = replace(original)
+                    events = []
+                    def auth(*args):
+                        events.append(args)
+                        if len(events) == stop:
+                            object.__setattr__(draft, name, value)
+                        return True
+                    with self.subTest(subject=subject, stage=stop, field=name), patch(
+                        "coach_foundation.csv_inspection.load_recovered_lesson",
+                        wraps=load_recovered_lesson,
+                    ) as read, patch("coach_foundation.csv_inspection.csv.reader", wraps=csv.reader) as parser:
+                        with self.assertRaises(FixtureError):
+                            self.review(subject, draft, authorize_admin=auth)
+                        read.assert_called_once_with(subject, original.lesson_id)
+                        self.assertEqual(parser.call_count, int(stop == 3))
+                        self.assertEqual(events, [scope] * stop)
+
     def test_default_off_student_teacher_wrong_course_subject_lesson_and_untrusted_decisions(self):
         draft = self.drafts[Subject.MATHS]
         scope = (Subject.MATHS, "test-course", "4")
