@@ -7363,3 +7363,182 @@ diff --git a/src/pages/OnlinePractice.tsx b/src/pages/OnlinePractice.tsx
 +);
  
  export default OnlinePractice;
+diff --git a/src/pages/Results.tsx b/src/pages/Results.tsx
+--- a/src/pages/Results.tsx
++++ b/src/pages/Results.tsx
+@@ -1,146 +1,37 @@
+-import { useParams, Link } from "react-router-dom";
++import { Link } from "react-router-dom";
+ import { Button } from "@/components/ui/button";
+ import { Card, CardContent } from "@/components/ui/card";
+-import { Badge } from "@/components/ui/badge";
+ import Navbar from "@/components/Navbar";
+ import Footer from "@/components/Footer";
+-import { Trophy, RotateCcw, ArrowRight, Home, BarChart3, Clock } from "lucide-react";
+-import { cn } from "@/lib/utils";
+ 
+-const Results = () => {
+-  const { sessionId } = useParams<{ sessionId: string }>();
+-
+-  // Mock session result data
+-  const result = {
+-    moduleName: "MathSprint",
+-    moduleSlug: "mathsprint",
+-    lessonName: "Mental Addition",
+-    score: 8,
+-    total: 10,
+-    accuracy: 80,
+-    timeSpent: "4m 32s",
+-    xpEarned: 120,
+-    streakDays: 3,
+-    strengths: ["Arithmetic", "Fractions"],
+-    weaknesses: ["Word Problems"],
+-    nextLesson: "Column Subtraction",
+-  };
+-
+-  const isGood = result.accuracy >= 70;
+-
+-  return (
+-    <div className="min-h-screen flex flex-col bg-background">
+-      <Navbar />
+-
+-      <main className="flex-1 py-20 lg:py-28">
+-        <div className="container max-w-2xl px-6 lg:px-8">
+-          {/* Score Card */}
+-          <Card className="border border-border bg-card shadow-sm mb-6">
+-            <CardContent className="p-8 sm:p-10 text-center">
+-              <div className={cn(
+-                "mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full",
+-                isGood ? "bg-accent/10" : "bg-primary/10"
+-              )}>
+-                <Trophy size={32} className={isGood ? "text-accent" : "text-primary"} />
+-              </div>
+-
+-              <h1 className="text-2xl font-black text-foreground sm:text-3xl">Session Complete!</h1>
+-              <p className="mt-2 text-muted-foreground">
+-                {result.accuracy >= 90
+-                  ? "Outstanding — new personal best! 🏆"
+-                  : result.accuracy >= 70
+-                  ? "Great work — you're making real progress! 🎉"
+-                  : result.accuracy >= 50
+-                  ? "Good effort — keep practising and you'll improve! 💪"
+-                  : "Keep going — every session builds your skills! 🌱"}
+-              </p>
+-
+-              <div className="mt-8 flex justify-center gap-8">
+-                <div>
+-                  <p className="text-4xl font-black text-foreground">{result.score}/{result.total}</p>
+-                  <p className="text-xs text-muted-foreground">Correct</p>
+-                </div>
+-                <div>
+-                  <p className="text-4xl font-black text-foreground">{result.accuracy}%</p>
+-                  <p className="text-xs text-muted-foreground">Accuracy</p>
+-                </div>
+-              </div>
+-
+-              <div className="mt-6 flex justify-center gap-4 text-xs text-muted-foreground">
+-                <span className="flex items-center gap-1"><Clock size={12} /> {result.timeSpent}</span>
+-                <Badge variant="secondary" className="text-[10px]">+{result.xpEarned} XP</Badge>
+-                <Badge variant="outline" className="text-[10px]">🔥 {result.streakDays} day streak</Badge>
+-              </div>
+-            </CardContent>
+-          </Card>
+-
+-          {/* Strengths & Weaknesses */}
+-          <div className="grid gap-4 sm:grid-cols-2 mb-6">
+-            <Card className="border border-border">
+-              <CardContent className="p-6">
+-                <h3 className="text-sm font-bold text-foreground mb-3">💪 Strengths</h3>
+-                <ul className="space-y-1 text-sm text-muted-foreground">
+-                  {result.strengths.map((s, i) => <li key={i}>✓ {s}</li>)}
+-                </ul>
+-              </CardContent>
+-            </Card>
+-            <Card className="border border-border">
+-              <CardContent className="p-6">
+-                <h3 className="text-sm font-bold text-foreground mb-3">📚 Topics to Review</h3>
+-                <ul className="space-y-1 text-sm text-muted-foreground">
+-                  {result.weaknesses.map((w, i) => <li key={i}>→ {w}</li>)}
+-                </ul>
+-              </CardContent>
+-            </Card>
+-          </div>
+-
+-          {/* Recommended Next */}
+-          <Card className="border border-accent/20 bg-accent/5 mb-6">
+-            <CardContent className="flex items-center gap-4 p-5">
+-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-accent/10">
+-                <BarChart3 size={18} className="text-accent" />
+-              </div>
+-              <div className="flex-1">
+-                <p className="text-sm font-bold text-foreground">Recommended Next</p>
+-                <p className="text-xs text-muted-foreground">{result.nextLesson} — continue building your skills.</p>
+-              </div>
+-              <Button size="sm" asChild className="text-xs font-bold">
+-                <Link to={`/practice/session/${result.moduleSlug}`}>
+-                  Start <ArrowRight size={12} className="ml-1" />
+-                </Link>
+-              </Button>
+-            </CardContent>
+-          </Card>
+-
+-          {/* Actions */}
+-          <div className="grid gap-3 sm:grid-cols-2">
+-            <Button asChild className="h-10 font-bold">
+-              <Link to={`/practice/session/${result.moduleSlug}`}>
+-                <RotateCcw size={14} className="mr-1" /> Practice Again
+-              </Link>
+-            </Button>
+-            <Button asChild variant="outline" className="h-10 font-bold">
+-              <Link to={`/practice/module/${result.moduleSlug}`}>
+-                Review Module
+-              </Link>
++// A route parameter alone cannot establish ownership, subject, completion or a
++// grade. No authoritative session-result retrieval contract is verified for
++// this generic route. Subject-specific confirmed results remain in their
++// existing practice flows; the practice hub rechecks identity and grants.
++const Results = () => (
++  <div className="min-h-screen flex flex-col bg-background">
++    <Navbar />
++
++    <main className="flex-1 py-20 lg:py-28">
++      <div className="container max-w-2xl px-6 lg:px-8">
++        <Card className="border border-border bg-card shadow-sm">
++          <CardContent className="p-8 sm:p-10 text-center">
++            <h1 className="text-2xl font-black text-foreground sm:text-3xl">
++              Session results unavailable
++            </h1>
++            <p className="mt-2 text-muted-foreground" role="status">
++              This page cannot verify a session result. No score, completion or next lesson can be confirmed here.
++            </p>
++            <Button asChild className="mt-6 h-10 font-bold">
++              <Link to="/practice">Return to practice modules</Link>
+             </Button>
+-            <Button asChild variant="outline" className="h-10 font-bold">
+-              <Link to="/dashboard">
+-                <Home size={14} className="mr-1" /> Dashboard
+-              </Link>
+-            </Button>
+-            <Button asChild variant="outline" className="h-10 font-bold">
+-              <Link to="/practice">
+-                Continue to Next Lesson
+-              </Link>
+-            </Button>
+-          </div>
+-        </div>
+-      </main>
+-
+-      <Footer />
+-    </div>
+-  );
+-};
++          </CardContent>
++        </Card>
++      </div>
++    </main>
++
++    <Footer />
++  </div>
++);
+ 
+ export default Results;

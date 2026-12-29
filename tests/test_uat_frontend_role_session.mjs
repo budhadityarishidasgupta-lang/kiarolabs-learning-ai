@@ -43,7 +43,8 @@ const pins = {
   "src/lib/comprehension.ts": ["46d613b1857f7a7f9519a427e6570e54d2259102", "46d613b1857f7a7f9519a427e6570e54d2259102"],
   "src/pages/PracticeHub.tsx": ["4cd6efc14093fc88c4f7934a94f90443797c4009", "090a051b6eade80764ae07f12539e689fd0c9a56"],
   "src/components/practice/PracticeModuleCard.tsx": ["5f8b5e1172da51c7695bba49a6ddfc7bc353e3dd", "5f8b5e1172da51c7695bba49a6ddfc7bc353e3dd"],
-  "src/pages/OnlinePractice.tsx": ["65d551bc03d7758031a7d372457e5dace77bdcd0", "943b2f5e82cca33dbdbc90d55e9c54e3c4b5a155"]
+  "src/pages/OnlinePractice.tsx": ["65d551bc03d7758031a7d372457e5dace77bdcd0", "943b2f5e82cca33dbdbc90d55e9c54e3c4b5a155"],
+  "src/pages/Results.tsx": ["7cc1564dc0ac70a95283dfc75fa6435164281823", "608a5eeb62835e7d2aec1a9870ad719528b051c4"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -2428,5 +2429,34 @@ const onlinePath="src/pages/OnlinePractice.tsx";
   assert.ok(staged.includes("Adaptive AI and personalized feedback require verified UAT evidence"));
   assert.ok(patched["src/App.tsx"].includes('path="/practice" element={<PracticeHub />}'));
   repair++;
+}
+// Generic session result URL is not evidence of an attempt or permission.
+const resultsPath="src/pages/Results.tsx";
+{
+  const src=original[resultsPath];
+  const a=src.indexOf("  const { sessionId }"), b=src.indexOf("  return (",a);
+  assert.ok(a>=0&&b>a);
+  // Execute old real route parameter and fake result initialization.
+  for(const sessionId of ["unknown-id","another-principal-session","another-subject-session"]){
+    const fake=vm.runInNewContext("(()=>{"+src.slice(a,b).replace("<{ sessionId: string }>", "")+"return result;})()",
+      {useParams:()=>({sessionId})});
+    assert.equal(fake.moduleSlug,"mathsprint");assert.equal(fake.score,8);
+    assert.equal(fake.total,10);assert.equal(fake.accuracy,80);baseline++;
+  }
+  assert.ok(src.includes("Session Complete!")&&src.includes("result.xpEarned")&&src.includes("result.strengths")&&src.includes("result.nextLesson"));baseline++;
+  assert.equal((src.match(/to=\{`\/practice\/session\/\$\{result\.moduleSlug\}`\}/g)||[]).length,2);baseline++;
+  const staged=patched[resultsPath];
+  const entry=staged.slice(staged.indexOf("const Results ="),staged.indexOf("export default Results"));
+  const body=entry.slice(entry.indexOf("<main"),entry.indexOf("</main>")+7);
+  assert.ok(body.includes("Session results unavailable")&&body.includes('role="status"'));repair++;
+  assert.ok(body.includes("No score, completion or next lesson can be confirmed here."));repair++;
+  // Static route markup: cannot interpolate an ID, cached result, role, grade or subject.
+  assert.ok(!/[{}]/.test(entry));
+  assert.ok(!/useParams|useLocation|useSearchParams|localStorage|sessionStorage|fetch|apiFetch|useEffect|useState|navigate|onClick|sessionId|result\.[A-Za-z_$]/.test(entry));repair++;
+  assert.deepEqual([...body.matchAll(/<Link to="([^"]+)"/g)].map(m=>m[1]),["/practice"]);
+  assert.ok(!/Practice Again|Review Module|Recommended Next|Session Complete!|MathSprint|XP|streak|\b80%/.test(body));repair++;
+  assert.ok(patched["src/App.tsx"].includes('path="/results/:sessionId" element={<Results />}'));
+  assert.ok(patched["src/App.tsx"].includes('path="/practice" element={<PracticeHub />}'));
+  assert.ok(patched[hubPath].includes("readModuleGrants")&&patched[hubPath].includes("useSyncExternalStore"));repair++;
 }
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");
