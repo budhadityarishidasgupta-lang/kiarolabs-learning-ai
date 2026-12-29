@@ -82,7 +82,7 @@
  export function isAuthenticated(): boolean {
 --- a/src/lib/access.ts
 +++ b/src/lib/access.ts
-@@ -1,13 +1,89 @@
+@@ -1,13 +1,100 @@
 -/**
 - * UAT Test User Access Bypass
 - * 
@@ -159,27 +159,38 @@
 +  } finally { loginPending = false; }
 +}
 +
-+// UI gate only. The isolated backend must still authorize every privileged request.
-+export async function verifyAdminSession(token: string, readMe: IdentityReader): Promise<boolean> {
++// Verify the exact current session without accepting cached identity hints.
++// A view may additionally cancel verification when it unmounts.
++export async function verifyUatSessionIdentity(
++  token: string, readMe: IdentityReader, active: () => boolean = () => true,
++): Promise<PersonaIdentity | null> {
 +  const revision = getSessionRevision();
-+  if (!currentSession(token, revision)) return false;
++  const current = () => active() && currentSession(token, revision);
++  if (!current()) return null;
 +  try {
 +    const identity = readIdentity(await readMe(token));
-+    if (!currentSession(token, revision)) return false;
++    if (!current()) return null;
 +    cacheVerifiedIdentity(token, identity);
-+    return identity.role === "admin";
++    return identity;
 +  } catch {
-+    if (currentSession(token, revision)) {
++    if (current()) {
 +      clearUserEmail();
 +      clearUserRole();
 +    }
-+    return false;
++    return null;
 +  }
++}
++
++// UI gate only. The isolated backend must still authorize every privileged request.
++export async function verifyAdminSession(token: string, readMe: IdentityReader): Promise<boolean> {
++  const revision = getSessionRevision();
++  const identity = await verifyUatSessionIdentity(token, readMe);
++  return currentSession(token, revision) && identity?.role === "admin";
 +}
  
  /** Store the user's role from backend (e.g. "admin" | "student") */
  export function storeUserRole(role: string | null | undefined) {
-@@ -24,12 +100,23 @@
+@@ -24,12 +111,23 @@
  
  /** Clear stored role on logout */
  export function clearUserRole() {
@@ -205,7 +216,7 @@
  }
  
  /** Store the user's email after login/fetchMe */
-@@ -47,9 +134,9 @@
+@@ -47,9 +145,9 @@
    try { localStorage.removeItem(EMAIL_KEY); } catch {}
  }
  
@@ -2481,3 +2492,173 @@
  
    if (isMobile) {
      return (
+--- a/src/pages/Dashboard.tsx
++++ b/src/pages/Dashboard.tsx
+@@ -1,7 +1,7 @@
+-import { useEffect, useState } from "react";
+-import { fetchMe, API_BASE } from "@/lib/api";
+-import { getToken, logout } from "@/lib/auth";
+-import { storeUserEmail, storeUserRole } from "@/lib/access";
++import { useEffect, useRef, useState, useSyncExternalStore } from "react";
++import { fetchMe, API_BASE, apiFetch } from "@/lib/api";
++import { getToken, logout, bindUatSession, getSessionRevision, subscribeSessionRevision } from "@/lib/auth";
++import { verifyUatSessionIdentity } from "@/lib/access";
+ import { useNavigate, Link } from "react-router-dom";
+ import { ProductLayout } from "@/components/layouts/ProductLayout";
+ import { Button } from "@/components/ui/button";
+@@ -15,7 +15,6 @@
+ import { useDashboardData } from "@/hooks/useDashboardData";
+ import { PRACTICE_MODULE_PURCHASES } from "@/lib/practiceModulePurchases";
+ import { cn } from "@/lib/utils";
+-import { storePurchaseIntent } from "@/lib/purchaseIntent";
+ import { isTestUser } from "@/lib/access";
+ import {
+   Flame,
+@@ -129,6 +128,14 @@
+ }
+ 
+ export default function Dashboard() {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
++  return <DashboardContent key={revision} revision={revision} />;
++}
++
++function DashboardContent({ revision }: { revision: number }) {
++  const [token] = useState(getToken);
++  const [session] = useState(() => bindUatSession(token, revision));
++  const mounted = useRef(false);
+   const [user, setUser] = useState<any>(null);
+   const [engagement, setEngagement] = useState<{ xp: number; streak: number } | null>(null);
+   const [weeklyImprovement, setWeeklyImprovement] = useState<{ improvement: number } | null>(null);
+@@ -138,63 +145,68 @@
+   const [insights, setInsights] = useState<any>(null);
+ 
+   useEffect(() => {
+-    const token = getToken();
++    let cancelled = false;
++    mounted.current = true;
++    const cleanup = () => { cancelled = true; mounted.current = false; };
++    const current = () => !cancelled && session.isCurrent();
+     if (!token) {
+-      navigate("/account");
+-      return;
++      // A stale anonymous mount must not redirect a replacement login.
++      if (!getToken() && getSessionRevision() === revision) navigate("/account");
++      return cleanup;
++    }
++
++    async function readDashboardValue(path: string, deliver: (value: any) => void) {
++      if (!current()) return;
++      try {
++        const response = await apiFetch(path);
++        if (!current()) return;
++        const data = response.ok ? await response.json() : null;
++        if (current()) deliver(data);
++      } catch {
++        // Keep this section unavailable; never expose stale data or retry a changed session.
++      }
+     }
+-    fetchMe(token)
+-      .then((data) => {
+-        setUser({ name: data.email.split("@")[0], email: data.email });
+-        storeUserEmail(data.email);
+-        storeUserRole(data.role ?? null);
+-      })
+-      .catch(() => {
++
++    async function loadDashboard() {
++      if (!token || !current()) return;
++      const identity = await verifyUatSessionIdentity(token, fetchMe, current);
++      if (!current()) return;
++      if (!identity) {
+         logout();
+         navigate("/account");
+-      });
+-    fetch(`${API_BASE}/practice/resume`, { headers: { Authorization: `Bearer ${token}` } })
+-      .then((r) => (r.ok ? r.json() : null))
+-      .then((d) => setResumeData(d))
+-      .catch(() => {});
+-    fetch(`${API_BASE}/dashboard/insights`, {
+-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+-    })
+-      .then((r) => (r.ok ? r.json() : null))
+-      .then((d) => setInsights(d))
+-      .catch(() => {});
+-    fetch(`${API_BASE}/practice/engagement`, {
+-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+-    })
+-      .then((r) => (r.ok ? r.json() : null))
+-      .then((d) => {
+-        if (import.meta.env.DEV) {
+-          console.log("Dashboard engagement payload", d);
+-        }
+-        setEngagement(d);
+-      })
+-      .catch(() => {});
+-    fetch(`${API_BASE}/practice/progress/weekly-improvement`, {
+-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+-    })
+-      .then((r) => (r.ok ? r.json() : null))
+-      .then((d) => setWeeklyImprovement(d))
+-      .catch(() => {});
+-  }, [navigate]);
++        return;
++      }
++      setUser({ name: identity.email.split("@")[0], email: identity.email });
++      void readDashboardValue(`${API_BASE}/practice/resume`, setResumeData);
++      void readDashboardValue(`${API_BASE}/dashboard/insights`, setInsights);
++      void readDashboardValue(`${API_BASE}/practice/engagement`, setEngagement);
++      void readDashboardValue(`${API_BASE}/practice/progress/weekly-improvement`, setWeeklyImprovement);
++    }
++    void loadDashboard();
++    return cleanup;
++  }, [navigate, revision, session, token]);
+ 
+-  if (!user) {
++  if (!user || !session.isCurrent()) {
+     return <div className="p-20 text-center text-muted-foreground">Loading…</div>;
+   }
+ 
+   /* ── Reused logic from /dashboard ── */
+-  const fixItems = (dashboardData?.recommended_words ?? []).slice(0, 4).map((w) => ({
+-    ...w,
+-    module: w.module ?? "Practice",
+-    href:
+-      w.module === "SpellingSprint"
+-        ? `/practice/session/spellingsprint?word_id=${w.word_id}&mode=micro`
+-        : `/practice/session/wordsprint?word_id=${w.word_id}&mode=micro`,
+-  }));
++  // Recommendations may only carry IDs into their explicitly identified subject.
++  // Never infer WordSprint when the source module is absent or unfamiliar.
++  const fixItems = (Array.isArray(dashboardData?.recommended_words) ? dashboardData.recommended_words : [])
++    .filter((w) =>
++      w && (w.module === "SpellingSprint" || w.module === "WordSprint") &&
++      typeof w.word_id === "number" && Number.isSafeInteger(w.word_id) && w.word_id > 0
++    )
++    .slice(0, 4)
++    .map((w) => ({
++      ...w,
++      module: w.module!,
++      href:
++        w.module === "SpellingSprint"
++          ? `/practice/session/spellingsprint?word_id=${w.word_id}&mode=micro`
++          : `/practice/session/wordsprint?word_id=${w.word_id}&mode=micro`,
++    }));
+ 
+   const strongest = dashboardData?.insights?.strongest ?? null;
+   const weakest = dashboardData?.insights?.weakest ?? null;
+@@ -458,13 +470,8 @@
+                   const lbl = statusLabel(status, attempts, accuracy);
+ 
+                   const handleBuyClick = () => {
+-                    if (purchase.url) {
+-                      const token = getToken();
+-                      if (!token) {
+-                        storePurchaseIntent({ product: m.slug, gumroadUrl: purchase.url, returnPath: "/dashboard" });
+-                        navigate("/account");
+-                        return;
+-                      }
++                    // An old dashboard closure must not act for a replacement account.
++                    if (mounted.current && session.isCurrent() && purchase.url) {
+                       window.open(purchase.url, "_blank", "noopener");
+                     }
+                   };

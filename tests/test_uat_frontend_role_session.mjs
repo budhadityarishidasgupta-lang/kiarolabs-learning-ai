@@ -1,4 +1,4 @@
-// Offline executable regression for sixteen reviewed role-session source blobs plus the prior API boundary patch.
+// Offline executable regression for seventeen reviewed role-session source blobs plus the prior API boundary patch.
 // Run with Node 24: node --experimental-vm-modules tests/test_uat_frontend_role_session.mjs /path/to/original/frontend
 import assert from "node:assert/strict";
 import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
@@ -13,7 +13,7 @@ import vm from "node:vm";
 const pins = {
   "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "4a5f4ea8351957bd02760fe1b5f6432b1caf6feb"],
   "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "ee874305738a75e376ec3be0e7349134e3b350e6"],
-  "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "0eb6e8f8d1f962659af68da514b942598fb4260b"],
+  "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "d3bcf45f22773f2d444715a84720b8446dc9126e"],
   "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "38f562b2427d9bde749eb7d4a18b6a993ee480b0"],
   "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "6530dceadaa197cdf59c426e96645f54f75342bd"],
   "src/pages/AdminComprehensionUpload.tsx": ["f10ea91e28d27c1711f8fe9f941a71c4860d9b39", "87fc7a200732ae055001ddc20b64a4d97891f9aa"],
@@ -27,7 +27,8 @@ const pins = {
   "src/components/practice/WordSprintCurriculumRail.tsx": ["e6407e5d0ec10c3dabb9e875172323196d8beec3", "d9d2131ac43681b7dce43ff70c36228e1d6879ef"],
   "src/pages/PracticeSession.tsx": ["a8a2e295914d96b061159820a28e70f800f270d4", "af2381715eed2e301b205367103d613222bf101a"],
   "src/hooks/useDashboardData.ts": ["31444fa614207df7ca5848e8d32ba361844b8925", "c940e58ff92ddd0206ca9f7293946b7c5cd55315"],
-  "src/components/practice/MathSprintCurriculumRail.tsx": ["f4d61fb663f2b54a13eddacc4051eabdd008af68", "be19ebbc9af7e03ad9a92b9f7cfb2a4c4ca34070"]
+  "src/components/practice/MathSprintCurriculumRail.tsx": ["f4d61fb663f2b54a13eddacc4051eabdd008af68", "be19ebbc9af7e03ad9a92b9f7cfb2a4c4ca34070"],
+  "src/pages/Dashboard.tsx": ["a56cf64a732c15dd3322ccd701567320cda093e3", "521584d66c7c53e7efdcc6c7847c645eddc653ab"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -907,5 +908,181 @@ for(const subject of ["math","nvr"]){
       repair++;
     }
   }
+}
+// Exact dashboard effect and role verification through the actual API boundary.
+const dashboardPage="src/pages/Dashboard.tsx";
+const dashboardReads=["/practice/resume","/dashboard/insights","/practice/engagement","/practice/progress/weekly-improvement"];
+const stateKeys=["Resume","Insights","Engagement","Weekly"];
+function dashboardPageEffect(src,p,{me=p.api.fetchMe,request=p.api.apiFetch,raw=()=>assert.fail("direct dashboard fetch bypass"),snapshot}={}){
+  const source=src[dashboardPage],begin=source.indexOf("  useEffect(() => {"),end=source.indexOf(");",source.indexOf("  }, [navigate",begin))+2;
+  assert.ok(begin>=0&&end>begin);
+  const token=snapshot?snapshot.token:p.a.getToken(),revision=snapshot?snapshot.revision:p.a.getSessionRevision();
+  const states=[],nav=[],mounted={current:false};
+  const session=p.a.bindUatSession(token,revision);
+  let cleanup;
+  const c={token,revision,session,mounted,API_BASE:p.api.API_BASE,
+    getToken:p.a.getToken,getSessionRevision:p.a.getSessionRevision,logout:p.a.logout,
+    storeUserEmail:p.b.storeUserEmail,storeUserRole:p.b.storeUserRole,
+    verifyUatSessionIdentity:p.b.verifyUatSessionIdentity,
+    fetchMe:me,apiFetch:request,fetch:raw,console:{log:()=>{}},
+    navigate:r=>nav.push(r),setUser:v=>states.push(["User",v]),
+    setResumeData:v=>states.push(["Resume",v]),setInsights:v=>states.push(["Insights",v]),
+    setEngagement:v=>states.push(["Engagement",v]),setWeeklyImprovement:v=>states.push(["Weekly",v]),
+    useEffect:f=>{cleanup=f();}
+  };
+  // The original contains only this dev logging conditional; remove its
+  // environment expression, not its request/control flow, for VM script evaluation.
+  const body=source.slice(begin,end).replace("import.meta.env.DEV","false");
+  vm.runInNewContext(stripTypeScriptTypes(body),c);
+  return {states,nav,cleanup,mounted};
+}
+{
+  // Original starts all four direct reads even when shared UAT origin is disabled;
+  // delayed identity/data of the old student are delivered under the replacement.
+  const p=await load(patched);seed(p);const d=deferred(),m=deferred(),calls=[];
+  const h=dashboardPageEffect(original,p,{me:()=>m.promise,raw:async(u,o)=>{calls.push([u,o.headers.Authorization]);return {ok:true,json:()=>d.promise};}});
+  assert.deepEqual(calls,dashboardReads.map(path=>[p.api.API_BASE+path,"Bearer old-synthetic-token"]));
+  p.a.storeToken("replacement-synthetic-token");p.b.storeUserRole("student");
+  m.resolve(identity("admin","old@example.invalid"));d.resolve({old:true});await tick();
+  assert.equal(p.b.getUserRole(),"admin");assert.equal(h.states.length,5);assert.equal(p.a.getToken(),"replacement-synthetic-token");baseline++;
+}
+{
+  const p=await load(patched);seed(p);const d=deferred();
+  const h=dashboardPageEffect(original,p,{me:()=>d.promise,raw:async()=>({ok:true,json:async()=>null})});
+  p.a.storeToken("replacement-synthetic-token");d.reject(Error("old request failed"));await tick();
+  assert.equal(p.a.getToken(),null);assert.deepEqual(h.nav,["/account"]);baseline++;
+}
+assert.ok(patched[dashboardPage].includes("<DashboardContent key={revision} revision={revision} />"));
+assert.ok(patched[dashboardPage].includes("if (!user || !session.isCurrent())"));
+function recs(src,values){
+  const source=src[dashboardPage],begin=source.indexOf("  const fixItems = "),end=source.indexOf("\n\n  const strongest",begin);
+  assert.ok(begin>=0&&end>begin);
+  const expr=stripTypeScriptTypes(source.slice(begin,end)+"\nfixItems;");
+  return JSON.parse(JSON.stringify(vm.runInNewContext(expr,{dashboardData:{recommended_words:values}})));
+}
+{
+  const prior=recs(original,[{word:"synthetic",word_id:7,module:"MathSprint"}]);
+  assert.match(prior[0].href,/wordsprint/);baseline++;
+}
+for(const [module,id,expected] of [
+  ["SpellingSprint",7,"spellingsprint"],["WordSprint",8,"wordsprint"],
+  ["MathSprint",7,null],["GrammarSprint",7,null],["NVR",7,null],
+  [undefined,7,null],["unknown",7,null],["WordSprint",undefined,null],
+  ["WordSprint","7&mode=other",null],["WordSprint",0,null],
+  ["SpellingSprint",-1,null],["SpellingSprint",1.5,null],
+  ["WordSprint",Infinity,null],["WordSprint",Number.MAX_SAFE_INTEGER+1,null],
+]){
+  const values=recs(patched,[{word:"synthetic",word_id:id,module,reason:"synthetic"}]);
+  if(expected)assert.deepEqual(values,[{word:"synthetic",word_id:id,module,reason:"synthetic",href:"/practice/session/"+expected+"?word_id="+id+"&mode=micro"}]);
+  else assert.deepEqual(values,[]);
+  repair++;
+}
+for(const values of [null,{},[null]]){assert.deepEqual(recs(patched,values),[]);repair++;}
+{
+  const sample=[{word:"invalid",word_id:1,module:"NVR"},...Array.from({length:6},(_,i)=>({word:"synthetic",word_id:i+1,module:i%2?"WordSprint":"SpellingSprint"}))];
+  assert.deepEqual(recs(patched,sample).map(x=>x.word_id),[1,2,3,4]);repair++;
+}
+
+// The real API and real verification helper are exercised for each persona.
+for(const role of ["student","teacher","admin"]){
+  const calls=[];
+  const p=await load(enabled,testOrigin,async(url,o)=>{
+    const headers=new Headers(o.headers);assert.equal(headers.get("Authorization"),"Bearer old-synthetic-token");
+    assert.equal(o.credentials,"omit");assert.equal(o.redirect,"error");assert.equal(o.method??"GET","GET");
+    const path=new URL(url).pathname;assert.equal(new URL(url).origin,testOrigin);calls.push(path);
+    return {ok:true,status:200,json:async()=>path==="/me"?identity(role):{section:path}};
+  });
+  seed(p,"admin","wrong@example.invalid");
+  const h=dashboardPageEffect(patched,p);await tick();
+  assert.deepEqual(calls,["/me",...dashboardReads]);assert.equal(h.states.length,5);
+  assert.equal(h.states[0][0],"User");assert.equal(h.states[0][1].email,email);
+  for(let i=0;i<4;i++){const value=h.states.find(([k])=>k===stateKeys[i]);assert.equal(value[1].section,dashboardReads[i]);}
+  assert.equal(p.b.getUserRole(),role);assert.equal(p.b.isAdmin(),role==="admin");assert.deepEqual(h.nav,[]);
+  repair++;
+}
+// Invalid identity and disabled origin must not trigger supplemental reads.
+for(const mode of ["disabled","unauthorized","invalid","missing-role","identity-error","anonymous","stale-anonymous"]){
+  const calls=[];
+  const p=await load(mode==="disabled"?patched:enabled,testOrigin,async(url,o)=>{
+    calls.push(new URL(url).pathname);
+    if(mode==="identity-error")throw Error("synthetic transport");
+    return {ok:mode!=="unauthorized",status:mode==="unauthorized"?401:200,json:async()=>mode==="invalid"?{email:"bad@example.invalid",role:"owner"}:mode==="missing-role"?{email}:identity("student")};
+  });
+  if(!mode.includes("anonymous"))seed(p);
+  const snapshot={token:p.a.getToken(),revision:p.a.getSessionRevision()};
+  if(mode==="stale-anonymous")p.a.storeToken("replacement-synthetic-token");
+  const h=dashboardPageEffect(patched,p,{snapshot});await tick();
+  assert.deepEqual(calls,["disabled","anonymous","stale-anonymous"].includes(mode)?[]:["/me"]);
+  assert.deepEqual(h.states,[]);
+  assert.deepEqual(h.nav,mode==="stale-anonymous"?[]:["/account"]);
+  assert.equal(p.a.getToken(),mode==="stale-anonymous"?"replacement-synthetic-token":null);
+  repair++;
+}
+// Hold identity response at each async stage, or complete it after replacement/ABA/unmount.
+for(const mode of ["replace-response","replace-body","reject-response","reject-body","aba","cancelled","logout"]){
+  const pending=deferred(),calls=[];
+  const p=await load(enabled,testOrigin,async(url,o)=>{
+    const path=new URL(url).pathname;calls.push(path);assert.equal(path,"/me");
+    return ["replace-response","reject-response","aba","logout"].includes(mode)?pending.promise:{ok:true,json:()=>pending.promise};
+  });
+  seed(p,"student","current@example.invalid");
+  const h=dashboardPageEffect(patched,p);await tick();
+  if(mode==="cancelled")h.cleanup();
+  else if(mode==="logout")p.a.logout();
+  else if(mode==="aba"){p.dispatchStorage("access_token","alternate");p.dispatchStorage("access_token","old-synthetic-token");}
+  else {p.a.storeToken("replacement-synthetic-token");p.b.storeUserRole("teacher");p.b.storeUserEmail("replacement@example.invalid");}
+  const before={token:p.a.getToken(),role:p.b.getUserRole(),email:p.b.getUserEmail()};
+  if(mode.startsWith("reject"))pending.reject(Error("obsolete identity response"));
+  else pending.resolve(["replace-response","aba","logout"].includes(mode)?{ok:true,json:async()=>identity("admin")}:identity("admin"));
+  await tick();assert.deepEqual(calls,["/me"]);assert.deepEqual(h.states,[]);assert.deepEqual(h.nav,[]);
+  assert.deepEqual({token:p.a.getToken(),role:p.b.getUserRole(),email:p.b.getUserEmail()},before);
+  repair++;
+}
+// Supplemental requests remain guarded after BOTH fetch and JSON boundaries.
+for(const mode of ["replace-response","replace-body","aba","cancelled","logout","http-error","body-error"]){
+  const pending=deferred(),calls=[];
+  const p=await load(enabled,testOrigin,async(url,o)=>{
+    const path=new URL(url).pathname;calls.push(path);
+    assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+    if(path==="/me")return {ok:true,json:async()=>identity("student")};
+    if(mode==="http-error")return {ok:false,status:503,json:async()=>assert.fail("unchecked response")};
+    if(mode==="body-error")return {ok:true,json:async()=>{throw Error("synthetic invalid JSON");}};
+    return mode==="replace-response"?pending.promise:{ok:true,json:()=>pending.promise};
+  });
+  seed(p);const h=dashboardPageEffect(patched,p);await tick();
+  assert.deepEqual(calls,["/me",...dashboardReads]);assert.equal(h.states[0][0],"User");
+  if(mode.startsWith("replace"))p.a.storeToken("replacement-synthetic-token");
+  if(mode==="aba"){p.dispatchStorage("access_token","alternate");p.dispatchStorage("access_token","old-synthetic-token");}
+  if(mode==="cancelled")h.cleanup();
+  if(mode==="logout")p.a.logout();
+  pending.resolve(mode==="replace-response"?{ok:true,json:async()=>({old:true})}:{old:true});await tick();
+  if(mode==="http-error"){
+    assert.equal(h.states.length,5);assert.ok(h.states.slice(1).every(([,v])=>v===null));
+  } else assert.equal(h.states.length,1);
+  assert.deepEqual(h.nav,[]);repair++;
+}
+
+// Real purchase handler isolated in a VM; never open a real external URL.
+for(const mode of ["current","replacement","aba","logout","unmounted"]){
+  const p=await load(patched);seed(p);
+  const source=patched[dashboardPage],begin=source.indexOf("const handleBuyClick = "),end=source.indexOf("\n                  };",begin);
+  assert.ok(begin>=0&&end>begin);
+  const expression=source.slice(begin,end+21)+"\nhandleBuyClick;";
+  const opens=[],session=p.a.bindUatSession(p.a.getToken(),p.a.getSessionRevision()),mounted={current:mode!=="unmounted"};
+  const handler=vm.runInNewContext(expression,{session,mounted,purchase:{url:"https://synthetic.example.invalid"},window:{open:(...args)=>opens.push(args)}});
+  if(mode==="replacement")p.a.storeToken("replacement");
+  if(mode==="aba"){p.dispatchStorage("access_token","alternate");p.dispatchStorage("access_token","old-synthetic-token");}
+  if(mode==="logout")p.a.logout();
+  handler();
+  assert.deepEqual(opens,mode==="current"?[["https://synthetic.example.invalid","_blank","noopener"]]:[]);repair++;
+}
+// A role refresh must not approve an old admin after the verification
+// helper resolves but before the compatibility wrapper resumes.
+{
+  const p=await load(patched);seed(p);const d=deferred();
+  const result=p.b.verifyAdminSession(p.a.getToken(),()=>d.promise);
+  d.resolve(identity("admin"));
+  queueMicrotask(()=>p.a.storeToken("replacement-synthetic-token"));
+  assert.equal(await result,false);assert.equal(p.b.isAdmin(),false);repair++;
 }
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");
