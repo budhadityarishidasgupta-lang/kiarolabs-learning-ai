@@ -435,6 +435,18 @@ def review_admin_fraction_pdf(
     require_current_admin()
     if type(data) is not bytes or not 0 < len(data) <= 65536 or not data.startswith(b"%PDF-"):
         raise FixtureError("invalid internal print artifact")
+    # The current invariant renderer emits one classic xref and exactly one
+    # terminal EOF, with a final LF. PDF readers can silently ignore trailing
+    # bytes after EOF (including hidden text or an answer payload). Reject
+    # noncanonical framing before any fixture read or PDF parser. This is a
+    # narrow internal-renderer check, not a general PDF sanitizer.
+    framing = re.search(rb"\nstartxref\n([0-9]{1,5})\n%%EOF\n\Z", data)
+    if (framing is None or data.count(b"%%EOF") != 1
+            or data.count(b"\nstartxref\n") != 1):
+        raise FixtureError("unexpected print file framing")
+    offset = int(framing.group(1))
+    if offset >= framing.start() or data[offset:offset + 5] != b"xref\n":
+        raise FixtureError("unexpected print file framing")
     lesson = load_recovered_lesson(subject, lesson_id)
     require_current_admin()
     items = tuple(lesson.question(q) for q in question_ids)

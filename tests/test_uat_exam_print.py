@@ -253,6 +253,13 @@ class LocalPdfProofTests(unittest.TestCase):
             self.assertEqual(re.findall(r"FRAC_Q\d+", key_text), list(ids))
 
 
+# Framing-only synthetic bytes for dependency-order probes: these are not a
+# valid document and contain no curriculum. They pass only the new raw framing
+# boundary, so source/optional parser failures remain independently exercised.
+_FRAMED_PROBE = (b"%PDF-1.3\nxref\n0 1\n0000000000 65535 f \ntrailer\n"
+                 b"<< /Size 1 >>\nstartxref\n9\n%%EOF\n")
+
+
 class AdminPrintBoundaryTests(unittest.TestCase):
     def test_denial_precedes_source_and_parser_for_all_scope_dimensions(self):
         for document in ExamPrintDocument:
@@ -291,14 +298,14 @@ class AdminPrintBoundaryTests(unittest.TestCase):
             read.assert_not_called(); parser.assert_not_called()
         with patch("pathlib.Path.read_bytes", return_value=b"unapproved"),              patch("coach_foundation.uat_exam_print._review_pdf_reader") as parser:
             with self.assertRaisesRegex(FixtureError, "^approved fixture integrity check failed$"):
-                review_admin_fraction_pdf(*args, b"%PDF-", enabled=True, authorize_admin=lambda *_: True)
+                review_admin_fraction_pdf(*args, _FRAMED_PROBE, enabled=True, authorize_admin=lambda *_: True)
             parser.assert_not_called()
 
     def test_missing_local_verifier_is_blocked_not_fallback(self):
         with patch.dict(sys.modules, {"pypdf": None}):
             with self.assertRaisesRegex(PrintProofUnavailable, "local PDF verifier"):
                 review_admin_fraction_pdf(Subject.MATHS, "qc-course", "4", IDS,
-                                           ExamPrintDocument.STUDENT_PAPER, b"%PDF-",
+                                           ExamPrintDocument.STUDENT_PAPER, _FRAMED_PROBE,
                                            enabled=True, authorize_admin=lambda *_: True)
 
 
@@ -371,6 +378,31 @@ class AdminPrintReviewTests(unittest.TestCase):
             bad = self.render(ExamPrintDocument.STUDENT_PAPER)
         with self.assertRaisesRegex(FixtureError, "^print source content mismatch$"):
             self.review(ExamPrintDocument.STUDENT_PAPER, bad)
+
+    def test_noncanonical_pdf_framing_rejected_before_source_or_parser(self):
+        ids = IDS[:2]
+        for doc in ExamPrintDocument:
+            data = self.render(doc, ids)
+            self.assertEqual(self.review(doc, data, ids).question_count, len(ids))
+            framing = re.search(rb"\nstartxref\n([0-9]+)\n%%EOF\n\Z", data)
+            self.assertIsNotNone(framing)
+            for malformed in (
+                data + b"\n% synthetic hidden data marker\n",
+                data + b"\n", data + b"%%EOF\n", data[:-1],
+                data[:framing.start()] + b"\nstartxref\n1\n%%EOF\n",
+                data[:framing.start()] + b"\nstartxref\n999999\n%%EOF\n",
+                data[:framing.start()] + b"\nstartxref\n" + b"9" * 5000 + b"\n%%EOF\n",
+                data[:framing.start()] + b"\n%%EOF\n" + data[framing.start():],
+            ):
+                auth = Mock(return_value=True)
+                with self.subTest(doc=doc, length=len(malformed)), patch(
+                    "coach_foundation.uat_exam_print.load_recovered_lesson"
+                ) as read, patch("coach_foundation.uat_exam_print._review_pdf_reader") as parser:
+                    with self.assertRaisesRegex(FixtureError, "^unexpected print file framing$"):
+                        self.review(doc, malformed, ids, auth)
+                    read.assert_not_called()
+                    parser.assert_not_called()
+                    auth.assert_called_once_with(Subject.MATHS, "qc-course", "4", ids, doc)
 
     def test_extractable_but_unreadable_print_layout_is_rejected(self):
         from coach_foundation import uat_exam_print as module
