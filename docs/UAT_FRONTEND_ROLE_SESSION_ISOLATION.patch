@@ -3835,3 +3835,573 @@
            <Route path="/dashboard" element={<Dashboard />} />
            <Route path="/dashboard/modules" element={<MyModules />} />
            <Route path="/dashboard/progress" element={<Navigate to="/dashboard" replace />} />
+--- a/src/pages/PrintableUpload.tsx
++++ b/src/pages/PrintableUpload.tsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useMemo, useRef, useState } from "react";
++import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+ import { Link, useNavigate, useSearchParams } from "react-router-dom";
+ import { ProductLayout } from "@/components/layouts/ProductLayout";
+ import { CompactPageHeader } from "@/components/layouts/CompactPageHeader";
+@@ -16,9 +16,9 @@
+   RefreshCw,
+ } from "lucide-react";
+ import { apiFetch, API_BASE } from "@/lib/api";
++import { bindUatSession, getToken, getSessionRevision, subscribeSessionRevision } from "@/lib/auth";
+ import { cn } from "@/lib/utils";
+ import { ResultBreakdown, type BreakdownItem } from "@/components/practice/printable/ResultBreakdown";
+-import { AttemptHistory, type Attempt } from "@/components/practice/printable/AttemptHistory";
+ import { mapStudentError, type ErrorTone } from "@/lib/printableErrors";
+ 
+ type SubmitState = "idle" | "loading" | "success" | "error";
+@@ -34,7 +34,8 @@
+   const normalized = paperCode.trim().toLowerCase();
+   if (normalized.startsWith("vr-") || normalized.startsWith("vr-p")) return "verbal-reasoning";
+   if (normalized.startsWith("eng-") || normalized.startsWith("eng-p")) return "english";
+-  return "maths";
++  if (normalized.startsWith("maths-")) return "maths";
++  return null;
+ }
+ 
+ function getPrintableMetaEndpoint(subject: string, paperCode: string) {
+@@ -59,65 +60,77 @@
+     : `${API_BASE}/practice/math/submit`;
+ }
+ 
+-const HISTORY_KEY_PREFIX = "printable_attempts_v1:";
+-
+-function loadHistory(paperCode: string): Attempt[] {
+-  if (!paperCode) return [];
+-  try {
+-    const raw = localStorage.getItem(HISTORY_KEY_PREFIX + paperCode);
+-    return raw ? (JSON.parse(raw) as Attempt[]) : [];
+-  } catch {
+-    return [];
+-  }
+-}
+-
+-function saveHistory(paperCode: string, attempts: Attempt[]) {
+-  if (!paperCode) return;
+-  try {
+-    localStorage.setItem(HISTORY_KEY_PREFIX + paperCode, JSON.stringify(attempts));
+-  } catch {
+-    // ignore
+-  }
+-}
+-
+-function buildBreakdown(
+-  userAnswers: string[],
+-  correctAnswers: (string | null | undefined)[] | undefined,
+-  perItemCorrect: boolean[] | undefined,
+-  total: number,
++// Never derive a mark from an answer key or a missing response field.
++// Only the existing server grade fields can authorize a visible result.
++function readPrintableGrade(
++  value: unknown,
++  payloadAnswers: string[],
+   questionIndices?: number[]
+-): BreakdownItem[] {
+-  const items: BreakdownItem[] = [];
+-  for (let i = 0; i < total; i++) {
+-    const userAnswer = userAnswers[i] ?? "";
+-    const correctAnswer = correctAnswers?.[i] ?? null;
+-    let correct = false;
+-    if (perItemCorrect && typeof perItemCorrect[i] === "boolean") {
+-      correct = perItemCorrect[i];
+-    } else if (correctAnswer != null) {
+-      correct =
+-        userAnswer.trim().toLowerCase() ===
+-        String(correctAnswer).trim().toLowerCase();
++): ResultData | null {
++  if (!value || typeof value !== "object") return null;
++  const data = value as Record<string, unknown>;
++  const total = typeof data.total === "number" ? data.total : data.total_questions;
++  const score = typeof data.score === "number" ? data.score : data.correct;
++  if (typeof total !== "number" || !Number.isSafeInteger(total) || total <= 0 ||
++      total !== payloadAnswers.length ||
++      typeof score !== "number" || !Number.isSafeInteger(score) || score < 0 || score > total) return null;
++  if ((typeof data.total === "number" && typeof data.total_questions === "number" && data.total !== data.total_questions) ||
++      (typeof data.score === "number" && typeof data.correct === "number" && data.score !== data.correct)) return null;
++
++  // Aggregate grade remains useful even when question-level grading is absent.
++  // Never synthesize correctness or permit a retry from an unverified breakdown.
++  const breakdown: BreakdownItem[] = [];
++  if (Array.isArray(data.breakdown) && data.breakdown.length === total) {
++    for (let i = 0; i < total; i++) {
++      const row = data.breakdown[i];
++      if (!row || typeof row !== "object") break;
++      const r = row as Record<string, unknown>;
++      const index = questionIndices?.[i] ?? i + 1;
++      const correct = r.correct ?? r.is_correct;
++      if (typeof correct !== "boolean" ||
++          (typeof r.correct === "boolean" && typeof r.is_correct === "boolean" && r.correct !== r.is_correct) ||
++          (r.question_number != null && r.question_number !== index) ||
++          (r.user_answer != null && String(r.user_answer) !== payloadAnswers[i])) break;
++      breakdown.push({
++        index,
++        userAnswer: payloadAnswers[i],
++        correctAnswer: r.correct_answer != null ? String(r.correct_answer) : null,
++        correct,
++        explanation: typeof r.explanation === "string" ? r.explanation : null,
++      });
+     }
+-    items.push({
+-      index: questionIndices?.[i] ?? i + 1,
+-      userAnswer,
+-      correctAnswer: correctAnswer ?? null,
+-      correct,
+-    });
+   }
+-  return items;
++  const confirmed = breakdown.length === total && breakdown.filter((r) => r.correct).length === score;
++  return { score, total, percentage: Math.round(score / total * 100), breakdown: confirmed ? breakdown : [] };
+ }
+ 
+ const PrintableUpload = () => {
++  const revision = useSyncExternalStore(subscribeSessionRevision, getSessionRevision, getSessionRevision);
+   const [searchParams] = useSearchParams();
+-  const navigate = useNavigate();
+   const paperCode = searchParams.get("paper_code") ?? "";
+   const paperName = searchParams.get("name") ?? "Printable Practice Paper";
++  return <PrintableUploadContent key={JSON.stringify([revision, paperCode])} revision={revision} paperCode={paperCode} paperName={paperName} />;
++};
++
++function PrintableUploadContent({ revision, paperCode, paperName }: { revision: number; paperCode: string; paperName: string }) {
++  const navigate = useNavigate();
++  const [token] = useState(getToken);
++  const [session] = useState(() => bindUatSession(token, revision));
++  const mounted = useRef(true);
++  const isLiveCurrent = () => mounted.current && session.isCurrent();
+   const printableSubject = inferPrintableSubject(paperCode);
++  const metaVerified = useRef(false);
++  const submissionClosed = useRef(false);
++  const submissionInFlight = useRef(false);
++  const submissionRound = useRef(0);
++  const [renderRound, setRenderRound] = useState(0);
++  const actionCurrent = () => isLiveCurrent() && renderRound === submissionRound.current;
++  const advanceRound = () => {
++    submissionRound.current++;
++    setRenderRound(submissionRound.current);
++  };
+ 
+-  // Question count: try meta, fallback to a default of 20 if it fails
+-  const [questionCount, setQuestionCount] = useState<number>(20);
++  const [questionCount, setQuestionCount] = useState<number>(0);
+   const [metaLoaded, setMetaLoaded] = useState(false);
+   const [answers, setAnswers] = useState<string[]>([]);
+   const [state, setState] = useState<SubmitState>("idle");
+@@ -130,83 +143,60 @@
+   const [retryIndices, setRetryIndices] = useState<number[]>([]); // 1-based question numbers
+   const [retryAnswers, setRetryAnswers] = useState<string[]>([]);
+ 
+-  const [attempts, setAttempts] = useState<Attempt[]>([]);
+-
+   const inputRefs = useRef<(HTMLInputElement | null)[]>([]);
+   const resultsRef = useRef<HTMLDivElement>(null);
+   const retryRef = useRef<HTMLDivElement>(null);
+ 
+-  // Load history on mount / paper change
+-  useEffect(() => {
+-    setAttempts(loadHistory(paperCode));
+-  }, [paperCode]);
++  // Keyed remount plus layout cleanup invalidates the old paper before paint.
++  useLayoutEffect(() => {
++    mounted.current = true;
++    return () => { mounted.current = false; };
++  }, []);
+ 
+-  // Fetch question meta
+   useEffect(() => {
+-    if (!paperCode) {
++    let cancelled = false;
++    const current = () => !cancelled && isLiveCurrent();
++    metaVerified.current = false;
++    if (!token) {
++      if (!getToken() && getSessionRevision() === revision) navigate("/login");
++      return;
++    }
++    if (!current()) return;
++    if (!paperCode || !printableSubject) {
++      setSubmitBlocked(true);
++      setErrorMsg("This paper or subject is not available for isolated UAT.");
+       setMetaLoaded(true);
+       return;
+     }
+-    let cancelled = false;
+     (async () => {
+       try {
+-        const res = await apiFetch(
+-          getPrintableMetaEndpoint(printableSubject, paperCode),
+-          { redirectOnMissingAuth: false }
+-        );
+-        if (res.ok) {
+-          const data = await res.json().catch(() => ({}));
+-          const count =
+-            Array.isArray(data.questions)
+-              ? data.questions.length
+-              : typeof data.question_count === "number"
+-              ? data.question_count
+-              : typeof data.total === "number"
+-              ? data.total
+-              : 20;
+-          if (!cancelled) {
+-            setQuestionCount(count);
+-            setAnswers(Array(count).fill(""));
+-          }
+-        } else if (!cancelled) {
+-          if (printableSubject === "verbal-reasoning" || printableSubject === "english") {
+-            setQuestionCount(0);
+-            setAnswers([]);
+-            setSubmitBlocked(true);
+-            setErrorMsg(
+-              printableSubject === "english"
+-                ? "This English paper is locked, unavailable, or not ready yet."
+-                : "This verbal reasoning paper is locked, unavailable, or not ready yet.",
+-            );
+-            setErrorTone("muted");
+-          } else {
+-            setAnswers(Array(20).fill(""));
+-          }
+-        }
++        const res = await apiFetch(getPrintableMetaEndpoint(printableSubject, paperCode));
++        if (!current()) return;
++        if (!res.ok) throw new Error("Paper metadata unavailable");
++        const data = await res.json();
++        if (!current()) return;
++        const count = Array.isArray(data?.questions) ? data.questions.length :
++          typeof data?.question_count === "number" ? data.question_count : data?.total;
++        // A missing/invalid server count is not permission to submit a guessed paper.
++        if (typeof count !== "number" || !Number.isSafeInteger(count) || count <= 0 ||
++            count > 1000) throw new Error("Invalid paper metadata");
++        setQuestionCount(count);
++        setAnswers(Array(count).fill(""));
++        metaVerified.current = true;
+       } catch {
+-        if (!cancelled) {
+-          if (printableSubject === "verbal-reasoning" || printableSubject === "english") {
+-            setQuestionCount(0);
+-            setAnswers([]);
+-            setSubmitBlocked(true);
+-            setErrorMsg(
+-              printableSubject === "english"
+-                ? "We could not load this English paper right now."
+-                : "We could not load this verbal reasoning paper right now.",
+-            );
+-            setErrorTone("muted");
+-          } else {
+-            setAnswers(Array(20).fill(""));
+-          }
++        if (current()) {
++          setQuestionCount(0);
++          setAnswers([]);
++          setSubmitBlocked(true);
++          setErrorMsg("This paper is locked, unavailable, or not ready. No answers can be submitted.");
++          setErrorTone("muted");
+         }
+       } finally {
+-        if (!cancelled) setMetaLoaded(true);
++        if (current()) setMetaLoaded(true);
+       }
+     })();
+-    return () => {
+-      cancelled = true;
+-    };
+-  }, [paperCode]);
++    return () => { cancelled = true; };
++  }, [paperCode, printableSubject, token, revision, navigate]);
+ 
+   const filledCount = useMemo(
+     () => answers.filter((a) => a.trim().length > 0).length,
+@@ -223,6 +213,7 @@
+   };
+ 
+   const handleChange = (idx: number, value: string, isRetry = false) => {
++    if (!actionCurrent() || submissionClosed.current) return;
+     const setter = isRetry ? setRetryAnswers : setAnswers;
+     setter((prev) => {
+       const next = [...prev];
+@@ -232,6 +223,7 @@
+   };
+ 
+   const handleBlurNormalise = (idx: number, isRetry = false) => {
++    if (!actionCurrent() || submissionClosed.current) return;
+     const setter = isRetry ? setRetryAnswers : setAnswers;
+     setter((prev) => {
+       const next = [...prev];
+@@ -245,6 +237,7 @@
+     e: React.ClipboardEvent<HTMLInputElement>,
+     isRetry = false
+   ) => {
++    if (!actionCurrent() || submissionClosed.current) return;
+     const text = e.clipboardData.getData("text");
+     const parts = text.split(/[,\n\t]/).map((p) => p.trim()).filter(Boolean);
+     if (parts.length <= 1) return;
+@@ -260,6 +253,7 @@
+   };
+ 
+   const handleKeyDown = (idx: number, e: React.KeyboardEvent<HTMLInputElement>) => {
++    if (!actionCurrent() || submissionClosed.current) return;
+     if (e.key === "Enter") {
+       e.preventDefault();
+       const next = inputRefs.current[idx + 1];
+@@ -272,16 +266,22 @@
+     questionIndices?: number[],
+     isRetry = false
+   ) => {
++    if (!actionCurrent() || !metaVerified.current || !printableSubject || !paperCode ||
++        submissionClosed.current || submissionInFlight.current || submitBlocked) return;
++    const expectedCount = isRetry ? retryIndices.length : questionCount;
++    if (!expectedCount || payloadAnswers.length !== expectedCount ||
++        payloadAnswers.some((answer) => typeof answer !== "string" || !answer.trim()) ||
++        isRetry !== retryMode ||
++        (isRetry ? !questionIndices || questionIndices.length !== expectedCount ||
++          questionIndices.some((index, i) => index !== retryIndices[i] || !Number.isSafeInteger(index) || index < 1 || index > questionCount) ||
++          new Set(questionIndices).size !== expectedCount : questionIndices !== undefined)) return;
++
++    // Claim synchronously; only a deliberate action after a confirmed grade
++    // opens another submission. An uncertain outcome must not auto-retry.
++    submissionClosed.current = true;
++    submissionInFlight.current = true;
+     setErrorMsg(null);
+     setErrorTone("destructive");
+-
+-    if (!paperCode) {
+-      setErrorMsg("This paper could not be found.");
+-      setErrorTone("destructive");
+-      setSubmitBlocked(true);
+-      return;
+-    }
+-
+     setState("loading");
+     try {
+       const endpoint = isRetry
+@@ -305,9 +305,11 @@
+         method: "POST",
+         body: JSON.stringify(body),
+       });
++      if (!isLiveCurrent()) return;
+ 
+       if (!res.ok) {
+         const errBody = await res.json().catch(() => ({}));
++        if (!isLiveCurrent()) return;
+         const detail =
+           (typeof errBody?.detail === "string" && errBody.detail) ||
+           (typeof errBody?.message === "string" && errBody.message) ||
+@@ -316,73 +318,32 @@
+         setState("error");
+         setErrorMsg(friendly.message);
+         setErrorTone(friendly.tone);
+-        setSubmitBlocked(Boolean(friendly.blockSubmit));
++        setSubmitBlocked(true);
+         return;
+       }
+ 
+-      const data = await res.json().catch(() => ({}));
+-      const total =
+-        typeof data.total === "number"
+-          ? data.total
+-          : typeof data.total_questions === "number"
+-          ? data.total_questions
+-          : payloadAnswers.length;
+-      const score =
+-        typeof data.score === "number"
+-          ? data.score
+-          : typeof data.correct === "number"
+-          ? data.correct
+-          : 0;
+-      const percentage =
+-        typeof data.percentage === "number"
+-          ? data.percentage
+-          : total > 0
+-          ? Math.round((score / total) * 100)
+-          : 0;
+-
+-      const correctAnswers: (string | null)[] | undefined =
+-        Array.isArray(data.correct_answers)
+-          ? data.correct_answers
+-          : Array.isArray(data.answers_key)
+-          ? data.answers_key
+-          : undefined;
+-      // Use rich breakdown from API (includes explanation) when available
+-      const breakdown: BreakdownItem[] = Array.isArray(data.breakdown) && data.breakdown.length > 0
+-        ? (data.breakdown as Record<string, unknown>[]).map((r, i) => ({
+-            index: typeof r.question_number === "number" ? r.question_number : (questionIndices?.[i] ?? i + 1),
+-            userAnswer: String(r.user_answer ?? payloadAnswers[i] ?? ""),
+-            correctAnswer: r.correct_answer != null ? String(r.correct_answer) : null,
+-            correct: Boolean(r.correct ?? r.is_correct),
+-            explanation: r.explanation ? String(r.explanation) : null,
+-          }))
+-        : buildBreakdown(payloadAnswers, correctAnswers, undefined, total, questionIndices);
+-
+-      setResult({ score, total, percentage, breakdown });
++      const data = await res.json();
++      if (!isLiveCurrent()) return;
++      const grade = readPrintableGrade(data, payloadAnswers, questionIndices);
++      if (!grade) throw new Error("Unconfirmed grade");
++      setResult(grade);
+       setState("success");
+       setSubmitBlocked(false);
+ 
+-      // Save to history
+-      const newAttempt: Attempt = {
+-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+-        score,
+-        total,
+-        percentage,
+-        timestamp: Date.now(),
+-        isRetry,
+-      };
+-      const updated = [...loadHistory(paperCode), newAttempt];
+-      saveHistory(paperCode, updated);
+-      setAttempts(updated);
+-
+-      // Smooth scroll to results
++      // Grades are presented only in this mounted session. Never read or
++      // mutate the legacy browser history keyed solely by paper code.
+       setTimeout(() => {
+-        resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
++        if (actionCurrent() && submissionClosed.current)
++          resultsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+       }, 50);
+     } catch {
++      if (!isLiveCurrent()) return;
+       setState("error");
+-      const friendly = mapStudentError("");
+-      setErrorMsg(friendly.message);
+-      setErrorTone(friendly.tone);
++      setErrorMsg("Submission status or grade could not be confirmed. Do not retry this submission automatically.");
++      setErrorTone("destructive");
++      setSubmitBlocked(true);
++    } finally {
++      submissionInFlight.current = false;
+     }
+   };
+ 
+@@ -392,12 +353,13 @@
+       const el = inputRefs.current[firstEmpty];
+       if (el) {
+         el.scrollIntoView({ behavior: "smooth", block: "center" });
+-        setTimeout(() => el.focus(), 250);
++        setTimeout(() => { if (isLiveCurrent()) el.focus(); }, 250);
+       }
+     }
+   };
+ 
+   const handleSubmit = () => {
++    if (!actionCurrent() || !metaVerified.current || submissionClosed.current || submitBlocked) return;
+     if (!allFilled) {
+       setErrorMsg(`Please answer every question before submitting. ${filledCount} / ${questionCount} answered.`);
+       setErrorTone("amber");
+@@ -408,10 +370,12 @@
+   };
+ 
+   const handleRetryStart = () => {
+-    if (!result) return;
++    if (!actionCurrent() || !result || state !== "success" || submissionInFlight.current || !submissionClosed.current) return;
+     const incorrect = result.breakdown.filter((b) => !b.correct);
+     if (incorrect.length === 0) return;
+     const indices = incorrect.map((b) => b.index);
++    advanceRound();
++    submissionClosed.current = false;
+     setRetryIndices(indices);
+     setRetryAnswers(Array(indices.length).fill(""));
+     setRetryMode(true);
+@@ -420,11 +384,12 @@
+     setSubmitBlocked(false);
+     setErrorMsg(null);
+     setTimeout(() => {
+-      retryRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
++      if (isLiveCurrent()) retryRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+     }, 50);
+   };
+ 
+   const handleRetrySubmit = () => {
++    if (!actionCurrent() || !metaVerified.current || submissionClosed.current || submitBlocked) return;
+     const filledRetry = retryAnswers.filter((a) => a.trim().length > 0).length;
+     const allRetryFilled = filledRetry === retryIndices.length;
+     if (!allRetryFilled) {
+@@ -437,6 +402,9 @@
+   };
+ 
+   const handleReset = () => {
++    if (!actionCurrent() || !result || state !== "success" || submissionInFlight.current || !submissionClosed.current) return;
++    advanceRound();
++    submissionClosed.current = false;
+     setAnswers(Array(questionCount).fill(""));
+     setRetryMode(false);
+     setRetryIndices([]);
+@@ -458,11 +426,13 @@
+ 
+   const incorrectCount = result?.breakdown.filter((b) => !b.correct).length ?? 0;
+ 
++  if (!session.isCurrent()) return null;
++
+   return (
+     <ProductLayout minimalFooter>
+       <CompactPageHeader
+         title={`Upload Answers — ${paperName}`}
+-        subtitle="Enter your answers, get instant feedback, and track your improvement."
++        subtitle="Enter your answers and view server-confirmed results for this session."
+       />
+ 
+       <section className="bg-background py-8 lg:py-12">
+@@ -498,11 +468,7 @@
+                       </Badge>
+                     )}
+                   </div>
+-                  {!retryMode && attempts.length === 0 && (
+-                    <p className="text-xs font-semibold text-primary">
+-                      This is your first attempt
+-                    </p>
+-                  )}
++
+                 </div>
+ 
+                 {!metaLoaded ? (
+@@ -603,9 +569,10 @@
+                         <Button
+                           variant="outline"
+                           onClick={() => {
++                            if (!actionCurrent() || submissionClosed.current || submissionInFlight.current) return;
++                            advanceRound();
+                             setRetryMode(false);
+                             setErrorMsg(null);
+-                            setSubmitBlocked(false);
+                           }}
+                           className="h-11 font-bold"
+                           disabled={state === "loading"}
+@@ -691,7 +658,9 @@
+                     })()}
+                   </div>
+ 
+-                  <ResultBreakdown items={result.breakdown} />
++                  {result.breakdown.length > 0 ? <ResultBreakdown items={result.breakdown} /> : (
++                    <p className="text-sm text-muted-foreground">Question-level marks and retry selection are unavailable because the server did not confirm them.</p>
++                  )}
+ 
+                   <div className="flex flex-col gap-2 sm:flex-row">
+                     {incorrectCount > 0 && (
+@@ -723,22 +692,10 @@
+                 </CardContent>
+               </Card>
+ 
+-              <Card className="border-border">
+-                <CardContent className="p-6">
+-                  <AttemptHistory attempts={attempts} />
+-                </CardContent>
+-              </Card>
++              <p className="text-sm text-muted-foreground">This result is for the current session only. Previous attempt history is unavailable in isolated UAT.</p>
+             </div>
+           )}
+ 
+-          {/* History on initial screen too (if there are past attempts) */}
+-          {state !== "success" && attempts.length > 0 && (
+-            <Card className="border-border">
+-              <CardContent className="p-6">
+-                <AttemptHistory attempts={attempts} />
+-              </CardContent>
+-            </Card>
+-          )}
+         </div>
+       </section>
+     </ProductLayout>

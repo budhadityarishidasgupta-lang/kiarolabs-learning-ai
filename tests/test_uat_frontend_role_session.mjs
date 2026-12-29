@@ -32,7 +32,8 @@ const pins = {
   "src/pages/ComprehensionSprintSession.tsx": ["2528d5a847200f25e3bfe9fbc81037acfca63f14", "67778291ff59d035959f2ca049b00e604315f72e"],
   "src/pages/GrammarSprintSession.tsx": ["dbdbe14f9773a7e6bb6414344d49022f4f72dc43", "18435a6e5a700449ebe3a966d1c015c1ec340857"],
   "src/pages/Account.tsx": ["ef6880fd208f5a933eb4e89a07bde0d1cb8b5736", "9bf95a32d7932c810ba7311ff047ec3bc9c5b49e"],
-  "src/App.tsx": ["a03f9e4dc580ab0c8ba05028659c9d3c8d51113e", "53dc6ffac32376de79d56b7390c087a863d99954"]
+  "src/App.tsx": ["a03f9e4dc580ab0c8ba05028659c9d3c8d51113e", "53dc6ffac32376de79d56b7390c087a863d99954"],
+  "src/pages/PrintableUpload.tsx": ["691cd9828ab7b771819fef66b0aabf0a400b532d", "4722cd8c6d5320dc48b04d418908dc7bc4cac231"]
 };
 const original = {}, patched = {};
 const blob = (s) => createHash("sha1").update("blob " + Buffer.byteLength(s) + "\0").update(s).digest("hex");
@@ -1495,6 +1496,170 @@ for(const mode of ["signin-unmount","me-unmount","signin-replacement","me-replac
   const mounted={current:false};let cleanup;
   vm.runInNewContext(source.slice(start,end),{mounted,useEffect:f=>{cleanup=f();}});
   assert.equal(mounted.current,true);cleanup();assert.equal(mounted.current,false);repair++;
+}
+
+// Printable learner submission: actual callback/body parsing and shared API,
+// with synthetic in-memory answers and mocked transport; no curriculum recovery.
+const printPath="src/pages/PrintableUpload.tsx";
+function printableEnv(src,p,code,request=p.api.apiFetch,options={}){
+  const source=src[printPath],events=[],timers=[],token=p.a.getToken(),revision=p.a.getSessionRevision?.();
+  const c={API_BASE:p.api.API_BASE,paperCode:code,token,revision,session:p.a.bindUatSession?.(token,revision),
+    getToken:p.a.getToken,getSessionRevision:p.a.getSessionRevision,mounted:{current:true},
+    metaVerified:{current:options.meta!==false},submissionClosed:{current:false},submissionInFlight:{current:false},
+    submissionRound:{current:0},renderRound:0,questionCount:4,retryMode:!!options.retry,retryIndices:options.retry?[2,4]:[],
+    submitBlocked:false,state:"idle",result:null,apiFetch:request,localStorage:p.storage,Date,Math,Set,
+    mapStudentError:()=>({message:"Synthetic rejected",tone:"muted",blockSubmit:false}),
+    resultsRef:{current:{scrollIntoView:()=>events.push(["Scroll",true])}},
+    retryRef:{current:{scrollIntoView:()=>events.push(["RetryScroll",true])}},
+    setTimeout:f=>timers.push(f),navigate:v=>events.push(["Navigate",v])};
+  c.isLiveCurrent=()=>c.mounted.current&&c.session?.isCurrent();
+  c.actionCurrent=()=>c.isLiveCurrent()&&c.renderRound===c.submissionRound.current;
+  c.advanceRound=()=>{c.submissionRound.current++;events.push(["Round",c.submissionRound.current]);};
+  for(const name of ["ErrorMsg","ErrorTone","State","SubmitBlocked","Result","Attempts","QuestionCount","Answers","MetaLoaded","RetryIndices","RetryAnswers","RetryMode"])
+    c["set"+name]=v=>events.push([name,v]);
+  const fn=name=>vm.runInNewContext(extractPlain(source,name),c);
+  for(const name of ["inferPrintableSubject","getPrintableMetaEndpoint","getPrintableSubmitEndpoint"])
+    c[name]=fn(name);
+  c.printableSubject=c.inferPrintableSubject(code);
+  if(src===original){
+    c.HISTORY_KEY_PREFIX="printable_attempts_v1:";
+    for(const name of ["loadHistory","saveHistory","buildBreakdown"])c[name]=fn(name);
+  }else c.readPrintableGrade=fn("readPrintableGrade");
+  return {c,events,timers,fn,handler:name=>vm.runInNewContext(extractHandler(source,name),c)};
+}
+{
+  const p=await load(original);const h=printableEnv(original,p,"maths-01",async()=>({ok:true,json:async()=>({})}));
+  const key="printable_attempts_v1:maths-01";
+  p.storage.setItem(key,JSON.stringify([{id:"other-synthetic-user",score:3,total:4,percentage:75,timestamp:1}]));
+  assert.equal(h.c.loadHistory("maths-01")[0].id,"other-synthetic-user");baseline++;
+  await h.handler("submit")(["A","B","C","D"]);
+  assert.equal(h.events.find(([k])=>k==="Result")[1].score,0); // Missing grade fabricated.
+  assert.equal(JSON.parse(p.storage.getItem(key)).length,2);baseline++;
+  assert.equal(h.c.inferPrintableSubject("comprehension-01"),"maths");baseline++;
+}
+{
+  const p=await load(patched),h=printableEnv(patched,p,"maths-01"),s=h.c.inferPrintableSubject;
+  for(const [code,expected] of [["maths-01","maths"],["VR-P1","verbal-reasoning"],["vr-01","verbal-reasoning"],["ENG-P1","english"],["comprehension-01",null],["NVR-P1",null],["",null]]){
+    assert.equal(s(code),expected);repair++;
+  }
+  const source=patched[printPath];assert.ok(!/localStorage|loadHistory|saveHistory|AttemptHistory|This is your first attempt/.test(source));
+  assert.ok(source.includes('key={JSON.stringify([revision, paperCode])}'));
+  assert.ok(source.includes("if (!session.isCurrent()) return null;"));repair++;
+  const grade=h.c.readPrintableGrade,answers=["A","B"];
+  for(const invalid of [null,{}, {score:1},{total:2},{total:2,score:"1"},{total:2,score:3},{total:2,score:-1},{total:2,score:0.5},{total:3,score:2},{total:2,score:NaN},{total:2,score:Infinity},{total:2,total_questions:3,score:1},{total:2,score:1,correct:2}]){
+    assert.equal(grade(invalid,answers),null);repair++;
+  }
+  for(const value of [
+    {total:2,score:1},{total_questions:2,correct:1},
+    {total:2,score:1,correct_answers:["A","A"]},
+    {total:2,score:1,breakdown:[{correct:"false"},{correct:true}]},
+    {total:2,score:1,breakdown:[{correct:true},{correct:true}]},
+    {total:2,score:1,breakdown:[{correct:true,question_number:2},{correct:false,question_number:2}]},
+    {total:2,score:1,breakdown:[{correct:true,user_answer:"other"},{correct:false}]},
+    {total:2,score:1,breakdown:[{correct:true,is_correct:false},{correct:false}]}
+  ]){
+    const g=grade(value,answers);assert.equal(g.score,1);assert.equal(g.percentage,50);assert.equal(g.breakdown.length,0);repair++;
+  }
+  const g=grade({total:2,score:1,breakdown:[{question_number:2,is_correct:true},{question_number:4,correct:false}]},answers,[2,4]);
+  assert.deepEqual(plain(g.breakdown.map(x=>[x.index,x.correct])),[[2,true],[4,false]]);repair++;
+}
+const printSubjects=[["maths-01","/practice/math/printable/questions/meta","/practice/math/submit","/practice/math/retry-incorrect"],
+  ["VR-P1","/practice/vr/questions","/practice/vr/submit","/practice/vr/submit"],
+  ["ENG-P1","/practice/english/printable/questions/meta","/practice/english/submit","/practice/english/submit"]];
+for(const [code,metaPath,submitPath,retryPath] of printSubjects){
+  for(const retry of [false,true]){
+    const calls=[],payload=retry?["A","D"]:["A","B","C","D"],indices=retry?[2,4]:undefined;
+    const p=await load(enabled,testOrigin,async(u,o)=>{
+      calls.push([new URL(u).pathname,o.method,JSON.parse(o.body),new Headers(o.headers).get("Authorization")]);
+      return {ok:true,json:async()=>({total:payload.length,score:1,breakdown:payload.map((_,i)=>({question_number:indices?.[i]??i+1,correct:i===0}))})};
+    });
+    seed(p,"student");const h=printableEnv(patched,p,code,p.api.apiFetch,{retry});
+    const oldKey="printable_attempts_v1:"+code;p.storage.setItem(oldKey,"synthetic prior protected bytes");
+    const submit=h.handler("submit");
+    await submit(payload,indices,retry);await submit(payload,indices,retry);
+    const originalBody={paper_code:code,answers:retry&&code!=="maths-01"?payload.map((a,i)=>({question_number:indices[i],student_answer:a})):payload};
+    if(retry&&code==="maths-01")originalBody.incorrect_questions=indices;
+    assert.deepEqual(calls,[[retry?retryPath:submitPath,"POST",originalBody,"Bearer old-synthetic-token"]]);
+    // Separately execute the exact original handler against a mock; compare
+    // path, method and body, not the original unsafe host.
+    const oldP=await load(original),oldCalls=[];
+    const oldH=printableEnv(original,oldP,code,async(u,o)=>{
+      oldCalls.push([new URL(u).pathname,o.method,JSON.parse(o.body)]);
+      return {ok:true,json:async()=>({total:payload.length,score:1})};
+    },{retry});
+    await oldH.handler("submit")(payload,indices,retry);
+    assert.deepEqual(oldCalls,calls.map(c=>c.slice(0,3)));repair++;
+    assert.equal(p.storage.getItem(oldKey),"synthetic prior protected bytes");
+    assert.equal(h.events.filter(([k,v])=>k==="State"&&v==="success").length,1);
+    assert.equal(h.events.find(([k])=>k==="Result")[1].breakdown.length,payload.length);
+    assert.equal(h.c.submissionClosed.current,true);repair++;
+  }
+  for(const mode of ["success","locked","invalid-count","missing-count","late-response","late-body","cancelled","anonymous","stale-anonymous"]){
+    const calls=[],d=deferred();
+    const p=await load(enabled,testOrigin,async(u,o)=>{
+      calls.push([new URL(u).pathname,new URL(u).search,new Headers(o.headers).get("Authorization")]);
+      if(mode==="late-response")return d.promise;
+      return {ok:mode!=="locked",json:()=>mode==="late-body"||mode==="cancelled"?d.promise:Promise.resolve(mode==="invalid-count"?{question_count:-1}:mode==="missing-count"?{}:{question_count:4})};
+    });
+    if(!mode.includes("anonymous"))seed(p,"student");
+    const h=printableEnv(patched,p,code,p.api.apiFetch,{meta:false});
+    if(mode==="stale-anonymous")p.a.storeToken("replacement");
+    let cleanup;h.c.useEffect=f=>{cleanup=f();};
+    const source=patched[printPath],start=source.indexOf("  useEffect(() => {"),end=source.indexOf(");",source.indexOf("  }, [paperCode, printableSubject, token, revision, navigate]",start))+2;
+    assert.ok(start>=0&&end>start);vm.runInNewContext(stripTypeScriptTypes(source.slice(start,end)),h.c);await tick();
+    if(mode.startsWith("late"))p.a.storeToken("replacement");
+    if(mode==="cancelled")cleanup();
+    d.resolve(mode==="late-response"?{ok:true,json:async()=>({question_count:4})}:{question_count:4});await tick();
+    assert.equal(calls.length,mode.includes("anonymous")?0:1);
+    if(calls.length)assert.deepEqual(calls[0],[metaPath,"?paper_code="+encodeURIComponent(code),"Bearer old-synthetic-token"]);
+    assert.equal(h.c.metaVerified.current,mode==="success");
+    assert.equal(h.events.filter(([k,v])=>k==="QuestionCount"&&v===4).length,mode==="success"?1:0);
+    if(["locked","invalid-count","missing-count"].includes(mode))assert.ok(h.events.some(([k,v])=>k==="SubmitBlocked"&&v));
+    if(mode.includes("anonymous"))assert.deepEqual(h.events.filter(([k])=>k==="Navigate").map(([,v])=>v),mode==="anonymous"?["/login"]:[]);
+    repair++;
+  }
+}
+// Async grade must not escape the initiating paper/session, and invalid or
+// ambiguous results lock the UI instead of resubmitting an attempt.
+for(const mode of ["duplicate","late-response","late-body","late-error","late-aba","unmount","error","missing-grade","no-breakdown","reject","unverified-meta","stale","stale-round","invalid-answer","invalid-count","wrong-retry","unknown-paper"]){
+  const calls=[],d=deferred();
+  const p=await load(enabled,testOrigin,async(u,o)=>{
+    calls.push(u);
+    if(mode==="late-response")return d.promise;
+    if(mode==="reject")throw Error("synthetic transport loss");
+    return {ok:!["error","late-error"].includes(mode),json:()=>["duplicate","late-body","late-error","late-aba","unmount"].includes(mode)?d.promise:Promise.resolve(mode==="missing-grade"?{}:{total:4,score:1})};
+  });
+  seed(p,"student");const h=printableEnv(patched,p,mode==="unknown-paper"?"comprehension-01":"maths-01",p.api.apiFetch,{meta:mode!=="unverified-meta"});
+  if(mode==="stale")p.a.storeToken("replacement");
+  if(mode==="stale-round")h.c.submissionRound.current++;
+  const submit=h.handler("submit"),payload=mode==="invalid-answer"?["A","","C","D"]:mode==="invalid-count"?["A"]:["A","B","C","D"];
+  const run=submit(payload,mode==="wrong-retry"?[2,4]:undefined,mode==="wrong-retry");await tick();
+  if(mode==="duplicate")await submit(payload);
+  if(mode==="late-response"||mode==="late-body"||mode==="late-error")p.a.storeToken("replacement");
+  if(mode==="late-aba"){const t=p.a.getToken();p.a.logout();p.a.storeToken(t);}
+  if(mode==="unmount")h.c.mounted.current=false;
+  d.resolve(mode==="late-response"?{ok:true,json:async()=>({total:4,score:1})}:{total:4,score:1});await run;
+  const noCall=["unverified-meta","stale","stale-round","invalid-answer","invalid-count","wrong-retry","unknown-paper"].includes(mode);
+  assert.equal(calls.length,noCall?0:1);
+  const successful=["duplicate","no-breakdown"].includes(mode);
+  assert.equal(h.events.filter(([k,v])=>k==="State"&&v==="success").length,successful?1:0);
+  assert.equal(h.events.filter(([k])=>k==="Result").length,successful?1:0);
+  if(["error","missing-grade","reject"].includes(mode))assert.ok(h.events.some(([k,v])=>k==="SubmitBlocked"&&v));
+  if(!noCall){await submit(payload);assert.equal(calls.length,1);}
+  repair++;
+}
+for(const mode of ["confirmed-reset","confirmed-retry","no-breakdown","stale","inflight"]){
+  const p=await load(patched);seed(p);const h=printableEnv(patched,p,"maths-01");
+  h.c.state="success";h.c.result={total:4,score:3,percentage:75,breakdown:mode==="no-breakdown"?[]:[{index:2,correct:false}]};
+  h.c.submissionClosed.current=true;
+  if(mode==="stale")p.a.logout();
+  if(mode==="inflight")h.c.submissionInFlight.current=true;
+  h.handler(mode==="confirmed-reset"?"handleReset":"handleRetryStart")();
+  const opened=["confirmed-reset","confirmed-retry"].includes(mode);
+  assert.equal(h.c.submissionClosed.current,!opened);
+  assert.equal(h.c.submissionRound.current,opened?1:0);
+  if(opened)assert.equal(h.c.actionCurrent(),false);
+  repair++;
 }
 
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");
