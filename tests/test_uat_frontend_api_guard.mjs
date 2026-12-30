@@ -23,7 +23,7 @@ try {
   execFileSync("git", ["apply", patch], {cwd:root});
   patched = readFileSync(join(root, "src/lib/api.ts"), "utf8");
 } finally { rmSync(root, {recursive:true, force:true}); }
-assert.equal(blob(patched), "ba458bcfb884495ef814ae38a134cfb76933bcd6");
+assert.equal(blob(patched), "ce251d358c7e66b957973959f2ea5b1b1e7beb16");
 
 const sentinel = "https://uat-api-not-configured.invalid";
 const simulated = "https://isolated-uat.example.invalid";
@@ -183,4 +183,22 @@ await noSession.api.fetchMe("candidate-synthetic-token");
 assert.equal(noSession.calls.at(-1).target,simulated+"/me");
 assert.equal(noSession.calls.at(-1).options.headers.Authorization,"Bearer candidate-synthetic-token");cases++;
 
+// Deny the exact inspected commerce reporting endpoints before bearer access,
+ // regardless of method, case, decoded slash, normalized dot path or query.
+const commerce=await load(future,simulated);
+for(const path of [
+  "/admin/purchases/events",
+  "/admin/purchases/events?student_email=synthetic%40example.invalid",
+  "/admin/purchases/events/export.csv",
+  "/ADMIN//PURCHASES/Events/EXPORT.CSV/",
+  "/admin%2Fpurchases%2Fevents",
+  "/admin%5Cpurchases%5Cevents%5Cexport.csv?x=1",
+  "/admin/purchases/other/../events/export.csv",
+  "/admin/purchases/other%2F..%2Fevents",
+]){
+  for(const method of ["GET","POST","DELETE"]){
+    await assert.rejects(()=>commerce.api.apiFetch(simulated+path,{method}),/Commerce reporting is disabled in isolated UAT/);cases++;
+  }
+}
+assert.equal(commerce.calls.length,0);assert.equal(commerce.reads(),0);assert.equal(commerce.redirects.length,0);
 console.log("PASS: "+cases+" offline cases (including 6 baseline defect reproductions; no network)");

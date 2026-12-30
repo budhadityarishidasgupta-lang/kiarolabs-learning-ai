@@ -11,10 +11,11 @@ import { stripTypeScriptTypes } from "node:module";
 import vm from "node:vm";
 
 const pins = {
+  "src/components/admin/PurchaseEventsTab.tsx": ["c4b8bd49f6a29045318094d82d57b71d98c6610e", "0215c99831b2cad2b163c564c985bbbfe3dea998"],
   "src/components/admin/ManagePrintablePapersTab.tsx": ["61294a1bc24857bacb9bda39dfbaef368b41b858", "b7c27b046f7484af0c0c35b1d6e423da9a0de5af"],
   "src/components/admin/ContentIngestionTab.tsx": ["fd145df0afd3a2bb8b567a413b12476b642d9cec", "8346a75ed4e333d8a382a4e7edd58e670d311a4e"],
   "src/components/admin/CurriculumAdminTab.tsx": ["2e034a870041139dcaa4458e247b57789b603630", "aba3b14cae0e125afb627e3feb1a5fd5b06400f8"],
-  "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "ba458bcfb884495ef814ae38a134cfb76933bcd6"],
+  "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "ce251d358c7e66b957973959f2ea5b1b1e7beb16"],
   "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "e1cddb606494c32c51ac015c7042701d3a80ac32"],
   "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "0f64c4762a8c712576d38e07f7f2d55200b758a5"],
   "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "53901dbe10d5a85ed0c277a6db055343ba506884"],
@@ -3906,5 +3907,72 @@ for(const tab of progressTabs){
     assert.deepEqual(h.notices,tab[2]==="Users"&&!allowed?["error"]:[]);
     repair++;
   }
+}
+// Purchases are expressly excluded from UAT. Reconstruct the prior reviewed
+// transport by removing only this cycle's new guard, then verify its blob.
+const purchasesPath="src/components/admin/PurchaseEventsTab.tsx";
+const priorCommerceApi=patched["src/lib/api.ts"]
+  .replace(/\/\/ Commerce reporting is outside the approved UAT scope, even for admins\.\nconst blockedUatCommercePaths = new Set\(\[\n  "\/admin\/purchases\/events",\n  "\/admin\/purchases\/events\/export\.csv",\n\]\);\n\n/, "")
+  .replace('  if (blockedUatCommercePaths.has("/" + routeParts.join("/"))) {\n    throw new Error("Commerce reporting is disabled in isolated UAT");\n  }\n', "");
+assert.equal(blob(priorCommerceApi),"ba458bcfb884495ef814ae38a134cfb76933bcd6");
+const previousCommerce={...patched,"src/lib/api.ts":priorCommerceApi.replace("new Set<string>();",'new Set<string>(["https://isolated-uat.example.invalid"]);')};
+function commerceHarness(p) {
+  const page=original[purchasesPath],start=page.indexOf("  const fetchRows = async"),end=page.indexOf("  useEffect",start);
+  assert.ok(start>0&&end>start);
+  const effects=[],downloads=[],notices=[];
+  const h=vm.runInNewContext(stripTypeScriptTypes(page.slice(start,end)+"\n({fetchRows,exportCsv})"),{
+    API_BASE:origin,apiFetch:p.api.apiFetch,query:"student_email=synthetic%40example.invalid",
+    setLoading:x=>effects.push(["loading",x]),setItems:x=>effects.push(["items",x]),setGaps:x=>effects.push(["gaps",x]),
+    toast:{error:e=>notices.push(e)},
+    URL:{createObjectURL:()=> "blob:synthetic",revokeObjectURL:()=>{}},
+    document:{body:{appendChild:()=>{}},createElement:()=>({click:()=>downloads.push("download"),remove:()=>{}})}
+  });
+  return {h,effects,downloads,notices};
+}
+assert.match(original[purchasesPath],/useEffect\(\(\) => \{\s*fetchRows\(\)/);baseline++;
+const commerceData=()=>({items:[{buyer_email:"synthetic@example.invalid"}],reporting_gaps:[]});
+for(const action of ["fetchRows","exportCsv"]){
+  const calls=[];
+  const p=await load(previousCommerce,origin,async(target,o)=>{
+    calls.push([target,new Headers(o.headers).get("Authorization")]);
+    return {ok:true,json:async()=>commerceData(),blob:async()=>new Blob(["synthetic"])};
+  });
+  const session=await usersAdmin(p),h=commerceHarness(p);
+  await usersRevoke(p,"admin",session);
+  await h.h[action]();
+  assert.equal(calls.length,1);assert.equal(calls[0][1],"Bearer replacement-synthetic-token");
+  if(action==="exportCsv")assert.deepEqual(h.downloads,["download"]);
+  else assert.ok(h.effects.some(x=>x[0]==="items"&&x[1].length===1));
+  baseline++;
+}
+for(const action of ["fetchRows","exportCsv"]){
+  const d=deferred();
+  const p=await load(previousCommerce,origin,async()=>({ok:true,json:()=>d.promise,blob:()=>d.promise}));
+  const session=await usersAdmin(p),h=commerceHarness(p),pending=h.h[action]();
+  await tick();await usersRevoke(p,"student",session);
+  d.resolve(action==="fetchRows"?commerceData():new Blob(["synthetic"]));
+  await pending;
+  if(action==="exportCsv")assert.deepEqual(h.downloads,["download"]);
+  else assert.ok(h.effects.some(x=>x[0]==="items"&&x[1].length===1));
+  baseline++;
+}
+// The actual pinned replacement is inert: no lifecycle reads, inputs, event
+// handlers, commerce client or download capability. TSX rendering is not run.
+const purchasePage=patched[purchasesPath];
+assert.match(purchasePage,/Purchase-event reporting and export are unavailable in isolated UAT/);repair++;
+assert.doesNotMatch(purchasePage,/apiFetch|fetch\(|useEffect|useState|useMemo|onClick|onChange|<Button|<Input|<Select|createObjectURL|document\.|\/admin\/purchases/);repair++;
+assert.equal(purchasePage.match(/^import /gm).length,1);assert.match(purchasePage,/from "@\/components\/ui\/card"/);repair++;
+assert.match(patched["src/pages/Admin.tsx"],/<TabsContent value="purchases"><PurchaseEventsTab \/><\/TabsContent>/);repair++;
+// Even an accidentally retained legacy caller cannot reach the two excluded
+// endpoints with a current or replacement identity in the shared transport.
+for(const mode of ["admin-current","admin","student","teacher","logout","quarantine","same-token-ABA"]){
+  const p=await load(future,origin,()=>assert.fail("purchase reporting must not reach network"));
+  const session=await usersAdmin(p),h=commerceHarness(p);
+  if(mode!=="admin-current")await usersRevoke(p,mode,session);
+  await h.h.fetchRows();await h.h.exportCsv();
+  assert.deepEqual(h.downloads,[]);
+  assert.equal(h.effects.some(x=>x[0]==="items"||x[0]==="gaps"),false);
+  assert.equal(h.notices.length,2);
+  assert.ok(h.notices.every(x=>x==="Commerce reporting is disabled in isolated UAT"));repair++;
 }
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");

@@ -10583,3 +10583,217 @@ diff --git a/src/components/PrintablePapersPreview.tsx b/src/components/Printabl
      </div>
    );
  };
+--- a/src/components/admin/PurchaseEventsTab.tsx
++++ b/src/components/admin/PurchaseEventsTab.tsx
+@@ -1,205 +1,17 @@
+-import { useEffect, useMemo, useState } from "react";
+-import { API_BASE, apiFetch } from "@/lib/api";
+ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+-import { Input } from "@/components/ui/input";
+-import { Button } from "@/components/ui/button";
+-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+-import { Badge } from "@/components/ui/badge";
+-import { Download, RefreshCw } from "lucide-react";
+-import { toast } from "sonner";
+-
+-type PurchaseEvent = {
+-  purchase_datetime: string;
+-  buyer_email: string;
+-  member_email: string;
+-  member_id: number | null;
+-  gumroad_product_title: string;
+-  gumroad_permalink: string;
+-  sale_id: string;
+-  event_type: string;
+-  product_category: string;
+-  price: string;
+-  currency: string;
+-  vat_tax: string;
+-  total_paid: string;
+-  entitlement_target: string;
+-  entitlement_granted: string;
+-  processing_status: string;
+-  error_message: string;
+-  test_id: string;
+-};
+-
+-const STATUS_OPTIONS = [
+-  "all",
+-  "processed",
+-  "pending_user_not_found",
+-  "ignored_disabled_product",
+-  "unknown_product",
+-  "failed",
+-];
+-
+-const CATEGORY_OPTIONS = [
+-  "all",
+-  "online_practice",
+-  "mock_exam",
+-  "vr_printable",
+-  "comprehension_printable",
+-  "disabled",
+-  "unknown",
+-];
+ 
++// Live commerce, buyer/member reporting and CSV exports are outside isolated UAT.
+ export function PurchaseEventsTab() {
+-  const [items, setItems] = useState<PurchaseEvent[]>([]);
+-  const [loading, setLoading] = useState(false);
+-  const [studentEmail, setStudentEmail] = useState("");
+-  const [permalink, setPermalink] = useState("");
+-  const [dateFrom, setDateFrom] = useState("");
+-  const [dateTo, setDateTo] = useState("");
+-  const [status, setStatus] = useState("all");
+-  const [category, setCategory] = useState("all");
+-  const [gaps, setGaps] = useState<string[]>([]);
+-
+-  const query = useMemo(() => {
+-    const params = new URLSearchParams();
+-    if (studentEmail.trim()) params.set("student_email", studentEmail.trim());
+-    if (permalink.trim()) params.set("permalink", permalink.trim());
+-    if (dateFrom) params.set("date_from", dateFrom);
+-    if (dateTo) params.set("date_to", dateTo);
+-    if (status !== "all") params.set("status", status);
+-    if (category !== "all") params.set("category", category);
+-    return params.toString();
+-  }, [studentEmail, permalink, dateFrom, dateTo, status, category]);
+-
+-  const fetchRows = async () => {
+-    setLoading(true);
+-    try {
+-      const res = await apiFetch(`${API_BASE}/admin/purchases/events${query ? `?${query}` : ""}`);
+-      if (!res.ok) {
+-        const payload = await res.json().catch(() => null);
+-        throw new Error(payload?.detail || `Request failed (${res.status})`);
+-      }
+-      const payload = await res.json();
+-      setItems(Array.isArray(payload?.items) ? payload.items : []);
+-      setGaps(Array.isArray(payload?.reporting_gaps) ? payload.reporting_gaps : []);
+-    } catch (err: any) {
+-      toast.error(err?.message || "Could not load purchase events");
+-    } finally {
+-      setLoading(false);
+-    }
+-  };
+-
+-  const exportCsv = async () => {
+-    try {
+-      const res = await apiFetch(`${API_BASE}/admin/purchases/events/export.csv${query ? `?${query}` : ""}`);
+-      if (!res.ok) {
+-        const payload = await res.json().catch(() => null);
+-        throw new Error(payload?.detail || `Export failed (${res.status})`);
+-      }
+-      const blob = await res.blob();
+-      const url = URL.createObjectURL(blob);
+-      const a = document.createElement("a");
+-      a.href = url;
+-      a.download = "kiarolabs_purchase_events.csv";
+-      document.body.appendChild(a);
+-      a.click();
+-      a.remove();
+-      URL.revokeObjectURL(url);
+-    } catch (err: any) {
+-      toast.error(err?.message || "CSV export failed");
+-    }
+-  };
+-
+-  useEffect(() => {
+-    fetchRows();
+-    // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, []);
+-
+   return (
+     <Card>
+-      <CardHeader className="pb-3">
++      <CardHeader>
+         <CardTitle className="text-lg">Gumroad Purchase Tracking</CardTitle>
+-        <p className="text-sm text-muted-foreground">Admin-only event trace for accounting, tax support, and entitlement troubleshooting.</p>
+       </CardHeader>
+-      <CardContent className="space-y-4">
+-        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+-          <Input placeholder="Student or buyer email" value={studentEmail} onChange={(e) => setStudentEmail(e.target.value)} />
+-          <Input placeholder="Gumroad permalink" value={permalink} onChange={(e) => setPermalink(e.target.value)} />
+-          <Input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
+-          <Input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
+-          <Select value={status} onValueChange={setStatus}>
+-            <SelectTrigger><SelectValue placeholder="Status" /></SelectTrigger>
+-            <SelectContent>{STATUS_OPTIONS.map((option) => <SelectItem key={option} value={option}>{option}</SelectItem>)}</SelectContent>
+-          </Select>
+-          <Select value={category} onValueChange={setCategory}>
+-            <SelectTrigger><SelectValue placeholder="Category" /></SelectTrigger>
+-            <SelectContent>{CATEGORY_OPTIONS.map((option) => <SelectItem key={option} value={option}>{option}</SelectItem>)}</SelectContent>
+-          </Select>
+-          <div className="flex gap-2">
+-            <Button onClick={fetchRows} disabled={loading} className="gap-1">
+-              <RefreshCw size={14} className={loading ? "animate-spin" : ""} /> Apply
+-            </Button>
+-            <Button variant="outline" onClick={exportCsv} className="gap-1">
+-              <Download size={14} /> Export CSV
+-            </Button>
+-          </div>
+-        </div>
+-
+-        {gaps.length > 0 && (
+-          <div className="space-y-1">
+-            {gaps.map((gap) => (
+-              <p key={gap} className="text-xs text-amber-700">{gap}</p>
+-            ))}
+-          </div>
+-        )}
+-
+-        <div className="rounded-md border overflow-auto">
+-          <Table>
+-            <TableHeader>
+-              <TableRow>
+-                <TableHead>Date/Time</TableHead>
+-                <TableHead>Buyer</TableHead>
+-                <TableHead>Member</TableHead>
+-                <TableHead>Product</TableHead>
+-                <TableHead>Permalink</TableHead>
+-                <TableHead>Sale ID</TableHead>
+-                <TableHead>Category</TableHead>
+-                <TableHead>Price</TableHead>
+-                <TableHead>Entitlement Target</TableHead>
+-                <TableHead>Granted</TableHead>
+-                <TableHead>Status</TableHead>
+-                <TableHead>Error</TableHead>
+-              </TableRow>
+-            </TableHeader>
+-            <TableBody>
+-              {items.map((row, idx) => (
+-                <TableRow key={`${row.sale_id}-${row.purchase_datetime}-${idx}`}>
+-                  <TableCell className="text-xs">{row.purchase_datetime || "—"}</TableCell>
+-                  <TableCell className="text-xs">{row.buyer_email || "—"}</TableCell>
+-                  <TableCell className="text-xs">{row.member_email || "—"} {row.member_id ? `(#${row.member_id})` : ""}</TableCell>
+-                  <TableCell className="text-xs">{row.gumroad_product_title || "—"}</TableCell>
+-                  <TableCell className="text-xs">{row.gumroad_permalink || "—"}</TableCell>
+-                  <TableCell className="text-xs">{row.sale_id || "—"}</TableCell>
+-                  <TableCell className="text-xs">{row.product_category || "—"}</TableCell>
+-                  <TableCell className="text-xs">{row.price ? `${row.price} ${row.currency || ""}`.trim() : "—"}</TableCell>
+-                  <TableCell className="text-xs">{row.entitlement_target || "—"}</TableCell>
+-                  <TableCell className="text-xs">{row.entitlement_granted || "no"}</TableCell>
+-                  <TableCell className="text-xs">
+-                    <Badge variant={row.processing_status === "processed" ? "default" : "secondary"}>
+-                      {row.processing_status || "unknown"}
+-                    </Badge>
+-                  </TableCell>
+-                  <TableCell className="text-xs">{row.error_message || "—"}</TableCell>
+-                </TableRow>
+-              ))}
+-              {items.length === 0 && (
+-                <TableRow><TableCell colSpan={12} className="text-center text-sm text-muted-foreground py-6">No purchase events found for current filters.</TableCell></TableRow>
+-              )}
+-            </TableBody>
+-          </Table>
+-        </div>
++      <CardContent>
++        <p className="text-sm text-muted-foreground" role="status">
++          Purchase-event reporting and export are unavailable in isolated UAT.
++        </p>
+       </CardContent>
+     </Card>
+   );
+ }
+-
