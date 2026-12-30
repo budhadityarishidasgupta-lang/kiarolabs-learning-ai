@@ -11,12 +11,13 @@ import { stripTypeScriptTypes } from "node:module";
 import vm from "node:vm";
 
 const pins = {
+  "src/components/admin/ContentIngestionTab.tsx": ["fd145df0afd3a2bb8b567a413b12476b642d9cec", "8346a75ed4e333d8a382a4e7edd58e670d311a4e"],
   "src/components/admin/CurriculumAdminTab.tsx": ["2e034a870041139dcaa4458e247b57789b603630", "aba3b14cae0e125afb627e3feb1a5fd5b06400f8"],
   "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "ba458bcfb884495ef814ae38a134cfb76933bcd6"],
   "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "e1cddb606494c32c51ac015c7042701d3a80ac32"],
   "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "0f64c4762a8c712576d38e07f7f2d55200b758a5"],
   "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "53901dbe10d5a85ed0c277a6db055343ba506884"],
-  "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "95f72c343ac79086677f893efaea2083d5424a25"],
+  "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "8ef168e7c4859ba4936f25bb9dd81ac48bd36506"],
   "src/pages/AdminComprehensionUpload.tsx": ["f10ea91e28d27c1711f8fe9f941a71c4860d9b39", "87fc7a200732ae055001ddc20b64a4d97891f9aa"],
   "src/pages/AdminGrammarUpload.tsx": ["ba804dfeaddddc8853ac9805c498ed0972e3e5b6", "087ec123ca531dda46626e986d50e4dd156db483"],
   "src/pages/AdminMathsUpload.tsx": ["9107302408df483f706951d6c6f0440e60a50499", "76e88457acde83124164bf65a9a948d98b7c7e4d"],
@@ -3356,6 +3357,231 @@ for(const correct of [true,false]){
   if(correct)assert.equal(h.state.AnswerDrafts[101],"read answer");
   else {assert.equal(h.state.LessonContent,null);assert.deepEqual(h.notices,["error"]);}
   repair++;
+}
+
+const ingestionPath="src/components/admin/ContentIngestionTab.tsx";
+const ingestionCards=["MathsIngestionCard","ComprehensionIngestionCard","VerbalReasoningReviewedCsvCard","VerbalReasoningAnswerCsvCard","EnglishPaperAnswerCsvCard","BrandingGenerationCard"];
+function ingestionHarness(src,p,session,name,options={}){
+  const page=src[ingestionPath];
+  const start=page.indexOf("const "+name+" = ");
+  assert.ok(start>=0);
+  const end=page.indexOf("\n  return (\n",start);
+  assert.ok(end>start);
+  const card=page.slice(start,end);
+  const effects=[],notices=[],downloads=[],readEffects=[],cleanups=[];
+  const selectedFile=new File(["synthetic security regression only"],"test.csv",{type:"text/csv"});
+  const sourcePdf=new File(["synthetic security regression only"],"test.pdf",{type:"application/pdf"});
+  const state={Result:{file_url:options.fileUrl??origin+"/test.pdf",status:"success"}};
+  const guardStart=page.indexOf("function useAdminIngestionGuard(");
+  const isPatched=guardStart>=0;
+  const c={session,bindVerifiedAdminSession:p.b.bindVerifiedAdminSession,
+    useMemo:fn=>fn(),useRef:x=>({current:x}),useLayoutEffect:fn=>cleanups.push(fn()),useEffect:fn=>readEffects.push(fn),
+    API_BASE:p.api.API_BASE,apiFetch:p.api.apiFetch,FormData,File,URL,Blob,
+    paperCode:"sample-security-id",file:selectedFile,title:"synthetic test title",subtitle:"synthetic subtitle",paperType:"vr",sourcePdf,result:state.Result,
+    toast:{success:v=>notices.push("success"),error:v=>notices.push("error")},
+    document:{createElement:()=>({click:()=>downloads.push("click"),remove:()=>{}}),body:{appendChild:()=>{}}},
+    window:{URL:{createObjectURL:()=>{downloads.push("object");return "blob:synthetic";},revokeObjectURL:()=>downloads.push("revoked")}},
+  };
+  if(options.noFile)c.file=null;
+  for(const n of ["UploadStatus","Uploading","Papers","LoadingPapers","Status","Result","Generating","Downloading"]){
+    c["set"+n]=v=>{effects.push(n);state[n]=v;};
+  }
+  const action=name==="BrandingGenerationCard"?"handleGenerate":"handleUpload";
+  const codeStart=card.indexOf("  const validateFile = ");
+  const handlerStart=card.indexOf("  const "+action+" = ");
+  let code=card.slice(codeStart>=0?codeStart:handlerStart);
+  let names=[action];
+  const effectStart=card.indexOf("  useEffect(");
+  if(effectStart>=0)code=card.slice(effectStart,codeStart)+code;
+  if(isPatched){
+    const guardEnd=page.indexOf("const downloadCsvTemplate",guardStart);
+    assert.ok(guardEnd>guardStart);
+    code=page.slice(guardStart,guardEnd)+"\nconst isCurrent=useAdminIngestionGuard(session);\n"+code;
+    if(name==="BrandingGenerationCard")names.push("handleDownload");
+  }
+  const ctx=vm.createContext(c);
+  const actions=vm.runInContext(stripTypeScriptTypes(code+"\n({"+names.join(",")+"})"),ctx,{
+    importModuleDynamically:async(specifier)=>{
+      assert.equal(specifier,"@/lib/printableErrors");
+      const map=await (options.errorMapper??Promise.resolve((message,fallback)=>fallback));
+      const m=new vm.SyntheticModule(["mapAdminError"],function(){this.setExport("mapAdminError",map);},{context:ctx});
+      await m.link(()=>{throw Error("unexpected import");});await m.evaluate();return m;
+    }
+  });
+  return {actions,action,effects,notices,downloads,state,readEffects,unmount:()=>{for(const cleanup of cleanups)cleanup?.();}};
+}
+function ingestionOK(name){
+  return {ok:true,json:async()=>name==="BrandingGenerationCard"?{file_url:origin+"/test.pdf",status:"success"}:{rows:1,questions_processed:1,answers_inserted:1}};
+}
+const originalIngestion=readFileSync(resolve(process.argv[2],ingestionPath),"utf8");
+const ingestionOriginal={...original,[ingestionPath]:originalIngestion};
+for(const name of ingestionCards){
+  const calls=[];
+  const p=await load(future,origin,async(target,o)=>{calls.push([target,new Headers(o.headers).get("Authorization")]);return ingestionOK(name);});
+  const session=await usersAdmin(p),h=ingestionHarness(ingestionOriginal,p,session,name);
+  await usersRevoke(p,"admin",session);
+  await h.actions[h.action]();
+  assert.equal(calls.length,1);assert.equal(calls[0][1],"Bearer replacement-synthetic-token");
+  baseline++;
+}
+for(const name of ["MathsIngestionCard","VerbalReasoningAnswerCsvCard","EnglishPaperAnswerCsvCard"]){
+  const calls=[];
+  const p=await load(future,origin,async(target,o)=>{calls.push([target,new Headers(o.headers).get("Authorization")]);return {ok:true,json:async()=>[]};});
+  const session=await usersAdmin(p),h=ingestionHarness(ingestionOriginal,p,session,name);
+  await usersRevoke(p,"admin",session);
+  h.readEffects[0]();await tick();await tick();
+  assert.equal(calls.length,1);assert.equal(calls[0][1],"Bearer replacement-synthetic-token");baseline++;
+}
+{
+  const d=deferred();
+  const p=await load(future,origin,async()=>({ok:true,json:()=>d.promise}));
+  const session=await usersAdmin(p),h=ingestionHarness(ingestionOriginal,p,session,"BrandingGenerationCard");
+  const pending=h.actions[h.action]();await tick();await usersRevoke(p,"admin",session);
+  d.resolve({file_url:"https://other.example.invalid/test.pdf",status:"success"});await pending;
+  assert.equal(h.state.Result.file_url,"https://other.example.invalid/test.pdf");
+  assert.deepEqual(h.notices,["success"]);
+  assert.match(originalIngestion,/<a href=\{result.file_url\}/);
+  baseline++;
+}
+const ingestion=patched[ingestionPath];
+for(const name of ["ContentIngestionTab","BrandingGenerationTab"]){
+  assert.ok(patched["src/pages/Admin.tsx"].includes("<"+name+" key={verified.revision} session={verified} />"));repair++;
+}
+assert.doesNotMatch(ingestion,/<a href=\{result.file_url\}/);repair++;
+assert.match(ingestion,/onClick=\{handleDownload\}/);repair++;
+
+for(const name of ingestionCards){
+  for(const mode of ["admin","student","teacher","logout","quarantine","same-token-ABA","unmount"]){
+    const p=await load(future,origin,()=>assert.fail("revoked file workspace must not send requests"));
+    const session=await usersAdmin(p),h=ingestionHarness(patched,p,session,name);
+    if(mode==="unmount")h.unmount();else await usersRevoke(p,mode,session);
+    await h.actions[h.action]();
+    assert.deepEqual(h.effects,[]);assert.deepEqual(h.notices,[]);repair++;
+  }
+  // Existing allowed method, URL, multipart fields and exact original bytes.
+  {
+    const observations=[];
+    for(const src of [ingestionOriginal,patched]){
+      const calls=[];
+      const p=await load(future,origin,async(target,o)=>{
+        const fields=[];for(const [k,v] of o.body.entries())fields.push([k,typeof v==="string"?v:[v.name,v.type,await v.text()]]);
+        calls.push([target,o.method,new Headers(o.headers).get("Authorization"),fields]);return ingestionOK(name);
+      });
+      const session=await usersAdmin(p),h=ingestionHarness(src,p,session,name);
+      await h.actions[h.action]();
+      assert.equal(calls.length,1);assert.equal(calls[0][1],"POST");assert.deepEqual(h.notices,["success"]);
+      observations.push(calls);
+    }
+    assert.deepEqual(observations[0],observations[1]);repair++;
+  }
+  for(const transition of ["admin","same-token-ABA","unmount"]){
+    for(const phase of ["transport-success","transport-error","success-body","error-body"]){
+      const d=deferred();let calls=0,bodies=0;
+      const p=await load(future,origin,async(target,o)=>{
+        calls++;assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+        return phase.endsWith("body")?{ok:phase==="success-body",json:()=>{bodies++;return d.promise;}}:d.promise;
+      });
+      const session=await usersAdmin(p),h=ingestionHarness(patched,p,session,name);
+      const pending=h.actions[h.action]();await tick();
+      assert.equal(calls,1);if(phase.endsWith("body"))assert.equal(bodies,1);
+      const count=h.effects.length;
+      if(transition==="unmount")h.unmount();else await usersRevoke(p,transition,session);
+      if(phase==="transport-error")d.reject(Error("synthetic transport error"));
+      else if(phase==="transport-success")d.resolve(ingestionOK(name));
+      else d.resolve(phase==="success-body"?await ingestionOK(name).json():{detail:"synthetic error"});
+      await pending;
+      assert.equal(calls,1);assert.equal(h.effects.length,count);assert.deepEqual(h.notices,[]);assert.deepEqual(h.downloads,[]);repair++;
+    }
+  }
+  if(name!=="BrandingGenerationCard"){
+    for(const transition of ["admin","unmount"]){
+      const d=deferred(),started=deferred();
+      const p=await load(future,origin,async()=>{throw Error("synthetic error");});
+      const session=await usersAdmin(p),h=ingestionHarness(patched,p,session,name,{errorMapper:{then(resolve){started.resolve();d.promise.then(resolve);}}});
+      const pending=h.actions[h.action]();await started.promise;
+      const count=h.effects.length;
+      if(transition==="unmount")h.unmount();else await usersRevoke(p,transition,session);
+      d.resolve((message,fallback)=>fallback);await pending;
+      assert.equal(h.effects.length,count);assert.deepEqual(h.notices,[]);repair++;
+    }
+  }
+}
+for(const name of ["MathsIngestionCard","VerbalReasoningAnswerCsvCard","EnglishPaperAnswerCsvCard"]){
+  for(const mode of ["admin","unmount","same-token-ABA"]){
+    const p=await load(future,origin,()=>assert.fail("revoked catalogue effect cannot send"));
+    const session=await usersAdmin(p),h=ingestionHarness(patched,p,session,name);
+    if(mode==="unmount")h.unmount();else await usersRevoke(p,mode,session);
+    h.readEffects[0]();await tick();assert.deepEqual(h.effects,[]);assert.deepEqual(h.notices,[]);repair++;
+  }
+  {
+    const p=await load(future,origin,async()=>({ok:true,json:async()=>[{paper_code:"synthetic-id",paper_name:"Synthetic"}]}));
+    const session=await usersAdmin(p),h=ingestionHarness(patched,p,session,name);
+    h.readEffects[0]();await tick();await tick();
+    assert.deepEqual(h.effects,["Papers","LoadingPapers"]);assert.equal(h.state.Papers.length,1);assert.deepEqual(h.notices,[]);repair++;
+  }
+  for(const transition of ["admin","unmount","cleanup"]){
+    for(const phase of ["transport-success","transport-error","body"]){
+      const d=deferred();let calls=0,bodies=0;
+      const p=await load(future,origin,async(target,o)=>{
+        calls++;assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+        return phase==="body"?{ok:true,json:()=>{bodies++;return d.promise;}}:d.promise;
+      });
+      const session=await usersAdmin(p),h=ingestionHarness(patched,p,session,name);
+      const cleanup=h.readEffects[0]();await tick();assert.equal(calls,1);if(phase==="body")assert.equal(bodies,1);
+      if(transition==="unmount")h.unmount();else if(transition==="cleanup")cleanup();else await usersRevoke(p,transition,session);
+      if(phase==="transport-error")d.reject(Error("synthetic error"));else if(phase==="body")d.resolve([]);else d.resolve({ok:true,json:async()=>[]});
+      await tick();await tick();
+      assert.deepEqual(h.effects,[]);assert.deepEqual(h.notices,[]);repair++;
+    }
+  }
+}
+const brandName="BrandingGenerationCard";
+const invalidPdfTargets=["https://other.example.invalid/test.pdf","//other.example.invalid/test.pdf","http://isolated-uat.example.invalid/test.pdf","https://user@isolated-uat.example.invalid/test.pdf","https://isolated-uat.example.invalid/test.pdf#fragment","javascript:void(0)"];
+for(const fileUrl of invalidPdfTargets){
+  let requests=0;
+  const p=await load(future,origin,async()=>{requests++;return {ok:true,json:async()=>({file_url:fileUrl})};});
+  const session=await usersAdmin(p),h=ingestionHarness(patched,p,session,brandName,{fileUrl});
+  await h.actions.handleGenerate();assert.equal(requests,1);assert.equal(h.state.Result,null);assert.deepEqual(h.notices,["error"]);
+  await h.actions.handleDownload();assert.equal(requests,1);assert.deepEqual(h.downloads,[]);repair+=2;
+}
+for(const mode of ["admin","student","teacher","logout","quarantine","same-token-ABA","unmount"]){
+  const p=await load(future,origin,()=>assert.fail("stale PDF download must not send"));
+  const session=await usersAdmin(p),h=ingestionHarness(patched,p,session,brandName);
+  if(mode==="unmount")h.unmount();else await usersRevoke(p,mode,session);
+  await h.actions.handleDownload();
+  assert.deepEqual(h.effects,[]);assert.deepEqual(h.notices,[]);assert.deepEqual(h.downloads,[]);repair++;
+}
+function pdfResponse(type="application/pdf",ok=true,blob=()=>Promise.resolve(new Blob(["synthetic bytes"],{type}))){
+  return {ok,headers:new Headers({"content-type":type}),blob};
+}
+for(const fileUrl of [origin+"/test.pdf","/test.pdf"]){
+  const calls=[];
+  const p=await load(future,origin,async(target,o)=>{calls.push([target,new Headers(o.headers).get("Authorization"),o.redirect,o.credentials]);return pdfResponse();});
+  const session=await usersAdmin(p),h=ingestionHarness(patched,p,session,brandName,{fileUrl});
+  await h.actions.handleDownload();
+  assert.deepEqual(calls,[[origin+"/test.pdf","Bearer old-synthetic-token","error","omit"]]);
+  assert.deepEqual(h.downloads,["object","click","revoked"]);assert.deepEqual(h.notices,[]);repair++;
+}
+for(const type of ["text/html","application/json",""]){
+  const p=await load(future,origin,async()=>pdfResponse(type,true,()=>assert.fail("non-PDF body")));
+  const session=await usersAdmin(p),h=ingestionHarness(patched,p,session,brandName);
+  await h.actions.handleDownload();assert.deepEqual(h.downloads,[]);assert.deepEqual(h.notices,["error"]);repair++;
+}
+for(const transition of ["admin","same-token-ABA","unmount"]){
+  for(const phase of ["headers","blob","error"]){
+    const d=deferred();let calls=0,blobs=0;
+    const p=await load(future,origin,async(target,o)=>{
+      calls++;return phase==="blob"?pdfResponse("application/pdf",true,()=>{blobs++;return d.promise;}):d.promise;
+    });
+    const session=await usersAdmin(p),h=ingestionHarness(patched,p,session,brandName);
+    const pending=h.actions.handleDownload();await tick();assert.equal(calls,1);
+    if(phase==="blob")assert.equal(blobs,1);
+    const count=h.effects.length;
+    if(transition==="unmount")h.unmount();else await usersRevoke(p,transition,session);
+    if(phase==="error")d.reject(Error("synthetic outage"));
+    else if(phase==="blob")d.resolve(new Blob(["synthetic bytes"]));else d.resolve(pdfResponse());
+    await pending;assert.equal(h.effects.length,count);assert.deepEqual(h.downloads,[]);assert.deepEqual(h.notices,[]);repair++;
+  }
 }
 
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");

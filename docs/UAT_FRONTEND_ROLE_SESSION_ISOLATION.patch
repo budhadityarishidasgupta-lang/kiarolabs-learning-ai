@@ -495,19 +495,23 @@
  
    return (
      <ProductLayout minimalFooter>
-@@ -245,10 +225,10 @@
+@@ -245,12 +225,12 @@
            <TabsContent value="nvr"><NVRTab /></TabsContent>
            <TabsContent value="comprehension"><ContentTab /></TabsContent>
            <TabsContent value="grammar"><GrammarTab /></TabsContent>
 -          <TabsContent value="curriculum"><CurriculumAdminTab /></TabsContent>
+-          <TabsContent value="ingestion"><ContentIngestionTab /></TabsContent>
 +          <TabsContent value="curriculum"><CurriculumAdminTab key={verified.revision} session={verified} /></TabsContent>
-           <TabsContent value="ingestion"><ContentIngestionTab /></TabsContent>
++          <TabsContent value="ingestion"><ContentIngestionTab key={verified.revision} session={verified} /></TabsContent>
            <TabsContent value="manage"><ManagePrintablePapersTab /></TabsContent>
 -          <TabsContent value="users"><UsersTab /></TabsContent>
 +          <TabsContent value="users"><UsersTab session={verified} /></TabsContent>
            <TabsContent value="purchases"><PurchaseEventsTab /></TabsContent>
-           <TabsContent value="branding"><BrandingGenerationTab /></TabsContent>
+-          <TabsContent value="branding"><BrandingGenerationTab /></TabsContent>
++          <TabsContent value="branding"><BrandingGenerationTab key={verified.revision} session={verified} /></TabsContent>
            <TabsContent value="activity"><UserActivityTab /></TabsContent>
+           <TabsContent value="mastery"><MasteryTab /></TabsContent>
+         </Tabs>
 @@ -692,7 +672,11 @@
  const MathsTab = () => <AdminMathsUpload embedded />;
  const NVRTab = () => <AdminNVRUpload embedded />;
@@ -9461,3 +9465,529 @@ diff --git a/src/components/PrintablePapersPreview.tsx b/src/components/Printabl
                                                ...prev,
                                                [item.item_id]: event.target.value,
                                              }))
+--- a/src/components/admin/ContentIngestionTab.tsx
++++ b/src/components/admin/ContentIngestionTab.tsx
+@@ -1,4 +1,4 @@
+-import { useState, useRef, useEffect, useMemo } from "react";
++import { useState, useRef, useEffect, useLayoutEffect, useMemo } from "react";
+ import { Card, CardHeader, CardTitle, CardContent, CardDescription } from "@/components/ui/card";
+ import { Button } from "@/components/ui/button";
+ import { Input } from "@/components/ui/input";
+@@ -7,12 +7,37 @@
+   Select, SelectTrigger, SelectValue, SelectContent, SelectItem,
+ } from "@/components/ui/select";
+ import { API_BASE, apiFetch } from "@/lib/api";
++import { bindVerifiedAdminSession } from "@/lib/access";
+ import { toast } from "sonner";
+ import {
+   Upload, Loader2, CheckCircle, AlertCircle, Calculator, KeyRound, BookOpen, Palette, Download,
+ } from "lucide-react";
+ 
+ type Status = { type: "success" | "error"; message: string } | null;
++type AdminIngestionSession = { token: string; revision: number };
++
++// Bind each file workspace to the exact verified admin and its mounted lifetime.
++function useAdminIngestionGuard(session: AdminIngestionSession) {
++  const guard = useMemo(() => bindVerifiedAdminSession(session.token, session.revision),
++    [session.token, session.revision]);
++  const mounted = useRef(false);
++  useLayoutEffect(() => {
++    mounted.current = true;
++    return () => { mounted.current = false; };
++  }, [guard]);
++  return useMemo(() => () => mounted.current && guard.isCurrent(), [guard]);
++}
++
++function resolveUatBrandingPdfUrl(fileUrl: string): string {
++  let target: URL;
++  try { target = new URL(fileUrl, API_BASE); }
++  catch { throw new Error("Invalid UAT PDF target"); }
++  if (!fileUrl.trim() || target.protocol !== "https:" || target.origin !== API_BASE ||
++      target.username || target.password || target.hash) {
++    throw new Error("Disallowed UAT PDF target");
++  }
++  return target.href;
++}
+ 
+ const downloadCsvTemplate = (filename: string, content: string) => {
+   const blob = new Blob([content], { type: "text/csv;charset=utf-8;" });
+@@ -55,7 +80,8 @@
+ /* Maths Ingestion Card — dropdown + answer key CSV only              */
+ /* ------------------------------------------------------------------ */
+ 
+-const MathsIngestionCard = () => {
++const MathsIngestionCard = ({ session }: { session: AdminIngestionSession }) => {
++  const isCurrent = useAdminIngestionGuard(session);
+   const [papers, setPapers] = useState<Array<{ code: string; title: string }>>([]);
+   const [loadingPapers, setLoadingPapers] = useState(true);
+   const [paperCode, setPaperCode] = useState("");
+@@ -65,10 +91,12 @@
+   const fileRef = useRef<HTMLInputElement>(null);
+ 
+   useEffect(() => {
++    if (!isCurrent()) return;
+     let active = true;
+     (async () => {
+       try {
+         const res = await apiFetch(`${API_BASE}/practice/math/printable/papers`);
++        if (!active || !isCurrent()) return;
+         if (!res.ok) throw new Error(`Failed (${res.status})`);
+         const data = await res.json();
+         const paperOptions: Array<{ code: string; title: string }> = Array.isArray(data)
+@@ -80,15 +108,15 @@
+               })
+               .filter(Boolean) as Array<{ code: string; title: string }>
+           : [];
+-        if (active) setPapers(paperOptions);
++        if (active && isCurrent()) setPapers(paperOptions);
+       } catch {
+-        if (active) toast.error("Could not load maths papers");
++        if (active && isCurrent()) toast.error("Could not load maths papers");
+       } finally {
+-        if (active) setLoadingPapers(false);
++        if (active && isCurrent()) setLoadingPapers(false);
+       }
+     })();
+     return () => { active = false; };
+-  }, []);
++  }, [isCurrent]);
+ 
+   const validateFile = (f: File) => {
+     const name = f.name.toLowerCase();
+@@ -97,6 +125,7 @@
+   };
+ 
+   const handleUpload = async () => {
++    if (!isCurrent()) return;
+     setUploadStatus(null);
+     if (!paperCode) {
+       toast.error("Please select a paper");
+@@ -122,11 +151,13 @@
+         method: "POST",
+         body: fd,
+       });
++      if (!isCurrent()) return;
+       if (!res.ok) {
+         const d = await res.json().catch(() => null);
+         throw new Error(d?.detail || `Upload failed (${res.status})`);
+       }
+       const data = await res.json().catch(() => ({}));
++      if (!isCurrent()) return;
+       const rows = Number(data?.rows ?? 0);
+       const inserted = Number(data?.answers_inserted ?? 0);
+       const updated = Number(data?.answers_updated ?? 0);
+@@ -135,12 +166,14 @@
+       setUploadStatus({ type: "success", message: msg });
+       toast.success(msg);
+     } catch (e: any) {
++      if (!isCurrent()) return;
+       const { mapAdminError } = await import("@/lib/printableErrors");
++      if (!isCurrent()) return;
+       const msg = mapAdminError(e?.message, "Upload failed - check maths answer CSV format");
+       setUploadStatus({ type: "error", message: msg });
+       toast.error(msg);
+     } finally {
+-      setUploading(false);
++      if (isCurrent()) setUploading(false);
+     }
+   };
+ 
+@@ -246,7 +279,8 @@
+ /* Comprehension Ingestion Card — paper_code + CSV/PDF upload         */
+ /* ------------------------------------------------------------------ */
+ 
+-const ComprehensionIngestionCard = () => {
++const ComprehensionIngestionCard = ({ session }: { session: AdminIngestionSession }) => {
++  const isCurrent = useAdminIngestionGuard(session);
+   const [paperCode, setPaperCode] = useState("");
+   const [file, setFile] = useState<File | null>(null);
+   const [uploading, setUploading] = useState(false);
+@@ -264,6 +298,7 @@
+   };
+ 
+   const handleUpload = async () => {
++    if (!isCurrent()) return;
+     setUploadStatus(null);
+     if (!paperCode.trim()) {
+       toast.error("Please enter a paper code");
+@@ -289,6 +324,7 @@
+         method: "POST",
+         body: fd,
+       });
++      if (!isCurrent()) return;
+ 
+       if (!res.ok) {
+         const d = await res.json().catch(() => null);
+@@ -296,6 +332,7 @@
+       }
+ 
+       const data = await res.json().catch(() => ({}));
++      if (!isCurrent()) return;
+       const count =
+         data?.questions_processed ?? data?.processed ?? data?.count ?? data?.total ?? null;
+       const msg = count != null
+@@ -305,12 +342,14 @@
+       setUploadStatus({ type: "success", message: msg });
+       toast.success(msg);
+     } catch (e: any) {
++      if (!isCurrent()) return;
+       const { mapAdminError } = await import("@/lib/printableErrors");
++      if (!isCurrent()) return;
+       const msg = mapAdminError(e?.message, "Upload failed — check file format");
+       setUploadStatus({ type: "error", message: msg });
+       toast.error(msg);
+     } finally {
+-      setUploading(false);
++      if (isCurrent()) setUploading(false);
+     }
+   };
+ 
+@@ -403,7 +442,8 @@
+   );
+ };
+ 
+-const VerbalReasoningReviewedCsvCard = () => {
++const VerbalReasoningReviewedCsvCard = ({ session }: { session: AdminIngestionSession }) => {
++  const isCurrent = useAdminIngestionGuard(session);
+   const [file, setFile] = useState<File | null>(null);
+   const [uploading, setUploading] = useState(false);
+   const [uploadStatus, setUploadStatus] = useState<Status>(null);
+@@ -416,6 +456,7 @@
+   };
+ 
+   const handleUpload = async () => {
++    if (!isCurrent()) return;
+     setUploadStatus(null);
+     if (!file) {
+       toast.error("Please select a reviewed CSV file");
+@@ -436,6 +477,7 @@
+         method: "POST",
+         body: fd,
+       });
++      if (!isCurrent()) return;
+ 
+       if (!res.ok) {
+         const d = await res.json().catch(() => null);
+@@ -443,6 +485,7 @@
+       }
+ 
+       const data = await res.json().catch(() => ({}));
++      if (!isCurrent()) return;
+       const count = data?.rows ?? data?.processed ?? data?.count ?? null;
+       const msg = count != null
+         ? `Upload successful - ${count} approved rows imported`
+@@ -451,12 +494,14 @@
+       setUploadStatus({ type: "success", message: msg });
+       toast.success(msg);
+     } catch (e: any) {
++      if (!isCurrent()) return;
+       const { mapAdminError } = await import("@/lib/printableErrors");
++      if (!isCurrent()) return;
+       const msg = mapAdminError(e?.message, "Upload failed - check reviewed CSV format");
+       setUploadStatus({ type: "error", message: msg });
+       toast.error(msg);
+     } finally {
+-      setUploading(false);
++      if (isCurrent()) setUploading(false);
+     }
+   };
+ 
+@@ -526,7 +571,8 @@
+   );
+ };
+ 
+-const VerbalReasoningAnswerCsvCard = () => {
++const VerbalReasoningAnswerCsvCard = ({ session }: { session: AdminIngestionSession }) => {
++  const isCurrent = useAdminIngestionGuard(session);
+   const [papers, setPapers] = useState<string[]>([]);
+   const [loadingPapers, setLoadingPapers] = useState(true);
+   const [paperCode, setPaperCode] = useState("");
+@@ -536,24 +582,26 @@
+   const fileRef = useRef<HTMLInputElement>(null);
+ 
+   useEffect(() => {
++    if (!isCurrent()) return;
+     let active = true;
+     (async () => {
+       try {
+         const res = await apiFetch(`${API_BASE}/practice/verbal-reasoning/printable/papers`);
++        if (!active || !isCurrent()) return;
+         if (!res.ok) throw new Error(`Failed (${res.status})`);
+         const data = await res.json();
+         const codes: string[] = Array.isArray(data)
+           ? data.map((p: any) => p?.paper_code).filter(Boolean)
+           : [];
+-        if (active) setPapers(codes);
++        if (active && isCurrent()) setPapers(codes);
+       } catch {
+-        if (active) toast.error("Could not load verbal reasoning papers");
++        if (active && isCurrent()) toast.error("Could not load verbal reasoning papers");
+       } finally {
+-        if (active) setLoadingPapers(false);
++        if (active && isCurrent()) setLoadingPapers(false);
+       }
+     })();
+     return () => { active = false; };
+-  }, []);
++  }, [isCurrent]);
+ 
+   const validateFile = (f: File) => {
+     const name = f.name.toLowerCase();
+@@ -562,6 +610,7 @@
+   };
+ 
+   const handleUpload = async () => {
++    if (!isCurrent()) return;
+     setUploadStatus(null);
+     if (!paperCode) {
+       toast.error("Please select a paper");
+@@ -587,6 +636,7 @@
+         method: "POST",
+         body: fd,
+       });
++      if (!isCurrent()) return;
+ 
+       if (!res.ok) {
+         const d = await res.json().catch(() => null);
+@@ -594,6 +644,7 @@
+       }
+ 
+       const data = await res.json().catch(() => ({}));
++      if (!isCurrent()) return;
+       const rows = Number(data?.rows ?? 0);
+       const inserted = Number(data?.answers_inserted ?? 0);
+       const updated = Number(data?.answers_updated ?? 0);
+@@ -603,12 +654,14 @@
+       setUploadStatus({ type: "success", message: msg });
+       toast.success(msg);
+     } catch (e: any) {
++      if (!isCurrent()) return;
+       const { mapAdminError } = await import("@/lib/printableErrors");
++      if (!isCurrent()) return;
+       const msg = mapAdminError(e?.message, "Upload failed - check answer CSV format");
+       setUploadStatus({ type: "error", message: msg });
+       toast.error(msg);
+     } finally {
+-      setUploading(false);
++      if (isCurrent()) setUploading(false);
+     }
+   };
+ 
+@@ -710,7 +763,8 @@
+   );
+ };
+ 
+-const EnglishPaperAnswerCsvCard = () => {
++const EnglishPaperAnswerCsvCard = ({ session }: { session: AdminIngestionSession }) => {
++  const isCurrent = useAdminIngestionGuard(session);
+   const [papers, setPapers] = useState<Array<{ code: string; title: string }>>([]);
+   const [loadingPapers, setLoadingPapers] = useState(true);
+   const [paperCode, setPaperCode] = useState("");
+@@ -720,10 +774,12 @@
+   const fileRef = useRef<HTMLInputElement>(null);
+ 
+   useEffect(() => {
++    if (!isCurrent()) return;
+     let active = true;
+     (async () => {
+       try {
+         const res = await apiFetch(`${API_BASE}/practice/english/printable/papers`);
++        if (!active || !isCurrent()) return;
+         if (!res.ok) throw new Error(`Failed (${res.status})`);
+         const data = await res.json();
+         const paperOptions: Array<{ code: string; title: string }> = Array.isArray(data)
+@@ -735,15 +791,15 @@
+               })
+               .filter(Boolean) as Array<{ code: string; title: string }>
+           : [];
+-        if (active) setPapers(paperOptions);
++        if (active && isCurrent()) setPapers(paperOptions);
+       } catch {
+-        if (active) toast.error("Could not load English papers");
++        if (active && isCurrent()) toast.error("Could not load English papers");
+       } finally {
+-        if (active) setLoadingPapers(false);
++        if (active && isCurrent()) setLoadingPapers(false);
+       }
+     })();
+     return () => { active = false; };
+-  }, []);
++  }, [isCurrent]);
+ 
+   const validateFile = (f: File) => {
+     const name = f.name.toLowerCase();
+@@ -752,6 +808,7 @@
+   };
+ 
+   const handleUpload = async () => {
++    if (!isCurrent()) return;
+     setUploadStatus(null);
+     if (!paperCode) {
+       toast.error("Please select a paper");
+@@ -777,6 +834,7 @@
+         method: "POST",
+         body: fd,
+       });
++      if (!isCurrent()) return;
+ 
+       if (!res.ok) {
+         const d = await res.json().catch(() => null);
+@@ -784,6 +842,7 @@
+       }
+ 
+       const data = await res.json().catch(() => ({}));
++      if (!isCurrent()) return;
+       const rows = Number(data?.rows ?? 0);
+       const inserted = Number(data?.answers_inserted ?? 0);
+       const updated = Number(data?.answers_updated ?? 0);
+@@ -793,12 +852,14 @@
+       setUploadStatus({ type: "success", message: msg });
+       toast.success(msg);
+     } catch (e: any) {
++      if (!isCurrent()) return;
+       const { mapAdminError } = await import("@/lib/printableErrors");
++      if (!isCurrent()) return;
+       const msg = mapAdminError(e?.message, "Upload failed - check English answer CSV format");
+       setUploadStatus({ type: "error", message: msg });
+       toast.error(msg);
+     } finally {
+-      setUploading(false);
++      if (isCurrent()) setUploading(false);
+     }
+   };
+ 
+@@ -900,17 +961,20 @@
+   );
+ };
+ 
+-const BrandingGenerationCard = () => {
++const BrandingGenerationCard = ({ session }: { session: AdminIngestionSession }) => {
++  const isCurrent = useAdminIngestionGuard(session);
+   const [title, setTitle] = useState("");
+   const [subtitle, setSubtitle] = useState("");
+   const [paperType, setPaperType] = useState("vr");
+   const [sourcePdf, setSourcePdf] = useState<File | null>(null);
+   const [generating, setGenerating] = useState(false);
++  const [downloading, setDownloading] = useState(false);
+   const [result, setResult] = useState<{ file_url: string; status: string } | null>(null);
+   const [status, setStatus] = useState<Status>(null);
+   const sourcePdfRef = useRef<HTMLInputElement>(null);
+ 
+   const handleGenerate = async () => {
++    if (!isCurrent()) return;
+     setStatus(null);
+     setResult(null);
+ 
+@@ -940,7 +1004,9 @@
+         method: "POST",
+         body: fd,
+       });
++      if (!isCurrent()) return;
+       const data = await res.json().catch(() => null);
++      if (!isCurrent()) return;
+       if (!res.ok) {
+         throw new Error(data?.detail || `Generation failed (${res.status})`);
+       }
+@@ -950,15 +1016,48 @@
+         throw new Error("Branding service did not return a file URL");
+       }
+ 
+-      setResult({ file_url, status: String(data?.status || "success") });
++      setResult({ file_url: resolveUatBrandingPdfUrl(file_url), status: String(data?.status || "success") });
+       setStatus({ type: "success", message: "Branded PDF generated successfully" });
+       toast.success("Branded PDF generated");
+     } catch (e: any) {
++      if (!isCurrent()) return;
+       const message = e?.message || "Could not generate branded PDF";
+       setStatus({ type: "error", message });
+       toast.error(message);
+     } finally {
+-      setGenerating(false);
++      if (isCurrent()) setGenerating(false);
++    }
++  };
++
++  const handleDownload = async () => {
++    if (!isCurrent() || !result?.file_url) return;
++    setDownloading(true);
++    try {
++      const fileUrl = resolveUatBrandingPdfUrl(result.file_url);
++      // The central UAT transport enforces the approved exact origin, bearer
++      // and redirect:error. Do not expose a server-returned link to navigation.
++      const res = await apiFetch(fileUrl);
++      if (!isCurrent()) return;
++      if (!res.ok || res.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/pdf") {
++        throw new Error("UAT PDF download unavailable");
++      }
++      const pdf = await res.blob();
++      if (!isCurrent()) return;
++      const objectUrl = window.URL.createObjectURL(pdf);
++      try {
++        const anchor = document.createElement("a");
++        anchor.href = objectUrl;
++        anchor.download = "kiarolabs-branded.pdf";
++        document.body.appendChild(anchor);
++        anchor.click();
++        anchor.remove();
++      } finally {
++        window.URL.revokeObjectURL(objectUrl);
++      }
++    } catch {
++      if (isCurrent()) toast.error("Could not download isolated UAT PDF");
++    } finally {
++      if (isCurrent()) setDownloading(false);
+     }
+   };
+ 
+@@ -1048,10 +1147,8 @@
+             )}
+           </Button>
+           {result?.file_url && (
+-            <Button asChild variant="outline" className="font-bold gap-2 text-xs h-9">
+-              <a href={result.file_url} target="_blank" rel="noreferrer">
+-                <Download size={14} /> Download PDF
+-              </a>
++            <Button type="button" onClick={handleDownload} disabled={downloading} variant="outline" className="font-bold gap-2 text-xs h-9">
++              <Download size={14} /> {downloading ? "Downloading…" : "Download PDF"}
+             </Button>
+           )}
+         </div>
+@@ -1070,7 +1167,7 @@
+   );
+ };
+ 
+-export const BrandingGenerationTab = () => {
++export const BrandingGenerationTab = ({ session }: { session: AdminIngestionSession }) => {
+   return (
+     <div className="space-y-6">
+       <div>
+@@ -1079,12 +1176,12 @@
+           Generate branded PDFs using the dedicated branding service without touching learning data.
+         </p>
+       </div>
+-      <BrandingGenerationCard />
++      <BrandingGenerationCard session={session} />
+     </div>
+   );
+ };
+ 
+-export const ContentIngestionTab = () => {
++export const ContentIngestionTab = ({ session }: { session: AdminIngestionSession }) => {
+   return (
+     <div className="space-y-6">
+       <div>
+@@ -1095,10 +1192,10 @@
+       </div>
+ 
+         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+-          <MathsIngestionCard />
+-          <VerbalReasoningAnswerCsvCard />
+-          <EnglishPaperAnswerCsvCard />
+-          <ComprehensionIngestionCard />
++          <MathsIngestionCard session={session} />
++          <VerbalReasoningAnswerCsvCard session={session} />
++          <EnglishPaperAnswerCsvCard session={session} />
++          <ComprehensionIngestionCard session={session} />
+         </div>
+       </div>
+   );
