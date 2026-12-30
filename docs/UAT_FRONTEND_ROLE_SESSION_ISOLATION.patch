@@ -419,7 +419,7 @@
 +++ b/src/pages/Admin.tsx
 @@ -1,4 +1,4 @@
 -import { useState, useEffect, useCallback, useRef } from "react";
-+import { useState, useEffect, useCallback, useRef, useSyncExternalStore } from "react";
++import { useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore } from "react";
  import { useNavigate } from "react-router-dom";
  import { ProductLayout } from "@/components/layouts/ProductLayout";
  import { CompactPageHeader } from "@/components/layouts/CompactPageHeader";
@@ -430,7 +430,7 @@
 -import { getToken } from "@/lib/auth";
 -import { isAdmin, storeUserEmail, storeUserRole } from "@/lib/access";
 +import { getSessionRevision, getToken, subscribeSessionRevision } from "@/lib/auth";
-+import { verifyAdminSession } from "@/lib/access";
++import { bindVerifiedAdminSession, verifyAdminSession } from "@/lib/access";
  import { toast } from "sonner";
  import {
    Upload, Users, Loader2, Shield, ShieldOff, FileText, CheckCircle,
@@ -495,7 +495,272 @@
  
    return (
      <ProductLayout minimalFooter>
-@@ -1709,6 +1689,12 @@
+@@ -248,7 +228,7 @@
+           <TabsContent value="curriculum"><CurriculumAdminTab /></TabsContent>
+           <TabsContent value="ingestion"><ContentIngestionTab /></TabsContent>
+           <TabsContent value="manage"><ManagePrintablePapersTab /></TabsContent>
+-          <TabsContent value="users"><UsersTab /></TabsContent>
++          <TabsContent value="users"><UsersTab session={verified} /></TabsContent>
+           <TabsContent value="purchases"><PurchaseEventsTab /></TabsContent>
+           <TabsContent value="branding"><BrandingGenerationTab /></TabsContent>
+           <TabsContent value="activity"><UserActivityTab /></TabsContent>
+@@ -692,7 +672,11 @@
+ const MathsTab = () => <AdminMathsUpload embedded />;
+ const NVRTab = () => <AdminNVRUpload embedded />;
+ 
+-const UsersTab = () => {
++const UsersTab = ({ session }: { session: { token: string; revision: number } }) => {
++  // A verified admin render is not sufficient for callbacks retained from an
++  // earlier tab-session lifetime. Bind all account actions to this exact proof.
++  const guard = useMemo(() => bindVerifiedAdminSession(session.token, session.revision),
++    [session.token, session.revision]);
+   const [users, setUsers] = useState<AdminUser[]>([]);
+   const [loading, setLoading] = useState(true);
+   const [error, setError] = useState(false);
+@@ -748,7 +732,7 @@
+   };
+ 
+   const submitAdminReset = async () => {
+-    if (!resetUser) return;
++    if (!guard.isCurrent() || !resetUser) return;
+     setResetError("");
+     if (resetPwd.length < 8) {
+       setResetError("Password must be at least 8 characters.");
+@@ -765,9 +749,11 @@
+         throw new Error("User record is missing a resettable user id.");
+       }
+       await adminResetUserPassword(String(userId), resetPwd);
++      if (!guard.isCurrent()) return;
+       toast.success(`Password reset for ${resetUser.email}`);
+       closeResetModal();
+     } catch (err: any) {
++      if (!guard.isCurrent()) return;
+       const detail = err?.response?.data?.detail;
+       const message =
+         (typeof detail === "string" && detail) ||
+@@ -778,11 +764,12 @@
+         "Could not reset password.";
+       setResetError(message);
+     } finally {
+-      setResetting(false);
++      if (guard.isCurrent()) setResetting(false);
+     }
+   };
+ 
+   const submitBulkReset = async () => {
++    if (!guard.isCurrent()) return;
+     const targetUsers = users.filter((user) => selectedUserEmails.includes(user.email));
+     const targetUserIds = targetUsers
+       .map((user) => user.user_id)
+@@ -805,17 +792,20 @@
+     setBulkResetting(true);
+     try {
+       await adminBulkResetUserPasswords(targetUserIds, bulkResetPwd);
++      if (!guard.isCurrent()) return;
+       toast.success(`Password reset for ${targetUserIds.length} selected students`);
+       closeBulkResetModal();
+       setSelectedUserEmails([]);
+     } catch (err: any) {
++      if (!guard.isCurrent()) return;
+       setBulkResetError(err?.message || "Could not reset passwords.");
+     } finally {
+-      setBulkResetting(false);
++      if (guard.isCurrent()) setBulkResetting(false);
+     }
+   };
+ 
+   const handleExportCSV = () => {
++    if (!guard.isCurrent()) return;
+     const rows = users.filter((u) => u.role !== "admin");
+     const header = "Name,Email,Account Type,Created At";
+     const lines = rows.map((u) => [
+@@ -836,26 +826,30 @@
+   };
+ 
+   const fetchUsers = useCallback(async () => {
++    if (!guard.isCurrent()) return;
+     setLoading(true);
+     setError(false);
+     try {
+       const res = await apiFetch(`${API_BASE}/admin/users`);
++      if (!guard.isCurrent()) return;
+       if (!res.ok) throw new Error();
+       const data = await res.json();
++      if (!guard.isCurrent()) return;
+       setUsers(Array.isArray(data) ? data : data.users ?? []);
+     } catch {
++      if (!guard.isCurrent()) return;
+       setError(true);
+       toast.error("Could not load users");
+     } finally {
+-      setLoading(false);
++      if (guard.isCurrent()) setLoading(false);
+     }
+-  }, []);
++  }, [guard]);
+ 
+   useEffect(() => { fetchUsers(); }, [fetchUsers]);
+ 
+   useEffect(() => {
+-    setSelectedUserEmails((prev) => prev.filter((email) => users.some((user) => user.email === email)));
+-  }, [users]);
++    if (guard.isCurrent()) setSelectedUserEmails((prev) => prev.filter((email) => users.some((user) => user.email === email)));
++  }, [users, guard]);
+ 
+   const closeAssignSheet = () => {
+     setAssignUser(null);
+@@ -865,36 +859,44 @@
+   };
+ 
+   const loadAppCatalog = useCallback(async () => {
++    if (!guard.isCurrent()) return;
+     setLoadingCatalog(true);
+     try {
+       const res = await apiFetch(`${API_BASE}/admin/app-catalog`);
++      if (!guard.isCurrent()) return;
+       if (!res.ok) throw new Error();
+       const data = await res.json();
++      if (!guard.isCurrent()) return;
+       setAppCatalog(Array.isArray(data) ? data : data.apps ?? []);
+     } catch {
++      if (!guard.isCurrent()) return;
+       toast.error("Could not load product catalog");
+     } finally {
+-      setLoadingCatalog(false);
++      if (guard.isCurrent()) setLoadingCatalog(false);
+     }
+-  }, []);
++  }, [guard]);
+ 
+   useEffect(() => {
+     loadAppCatalog();
+   }, [loadAppCatalog]);
+ 
+   const openAssignSheet = async (user: AdminUser) => {
++    if (!guard.isCurrent()) return;
+     setAssignUser(user);
+     setSelectedApps(user.apps ?? []);
+     setLoadingAssignments(true);
+     try {
+       const res = await apiFetch(`${API_BASE}/admin/user-apps?email=${encodeURIComponent(user.email)}`);
++      if (!guard.isCurrent()) return;
+       if (!res.ok) throw new Error();
+       const data = await res.json();
++      if (!guard.isCurrent()) return;
+       setSelectedApps(Array.isArray(data?.apps) ? data.apps : []);
+     } catch {
++      if (!guard.isCurrent()) return;
+       toast.error("Could not load current product assignments");
+     } finally {
+-      setLoadingAssignments(false);
++      if (guard.isCurrent()) setLoadingAssignments(false);
+     }
+   };
+ 
+@@ -908,7 +910,7 @@
+   };
+ 
+   const saveAssignments = async () => {
+-    if (!assignUser) return;
++    if (!guard.isCurrent() || !assignUser) return;
+     setSavingAssignments(true);
+     try {
+       const res = await apiFetch(`${API_BASE}/admin/set-user-apps`, {
+@@ -919,8 +921,10 @@
+           apps: selectedApps,
+         }),
+       });
++      if (!guard.isCurrent()) return;
+       if (!res.ok) {
+         const payload = await res.json().catch(() => null);
++        if (!guard.isCurrent()) return;
+         throw new Error(describeApiError(payload, "Could not update products"));
+       }
+ 
+@@ -934,9 +938,10 @@
+       toast.success(`Updated products for ${assignUser.email}`);
+       closeAssignSheet();
+     } catch (err: any) {
++      if (!guard.isCurrent()) return;
+       toast.error(err?.message || "Could not update products");
+     } finally {
+-      setSavingAssignments(false);
++      if (guard.isCurrent()) setSavingAssignments(false);
+     }
+   };
+ 
+@@ -959,6 +964,7 @@
+   };
+ 
+   const saveBulkAssignments = async () => {
++    if (!guard.isCurrent()) return;
+     const targetUsers = users
+       .filter((user) => selectedUserEmails.includes(user.email))
+       .map((user) => ({ member_id: user.member_id, email: user.email }));
+@@ -971,6 +977,7 @@
+     setBulkAssignSaving(true);
+     try {
+       await adminBulkSetUserApps(targetUsers, bulkSelectedApps, bulkAssignMode);
++      if (!guard.isCurrent()) return;
+       setUsers((prev) =>
+         prev.map((user) => {
+           if (!selectedUserEmails.includes(user.email)) return user;
+@@ -986,13 +993,15 @@
+       closeBulkAssignSheet();
+       setSelectedUserEmails([]);
+     } catch (err: any) {
++      if (!guard.isCurrent()) return;
+       toast.error(err?.message || "Could not update products");
+     } finally {
+-      setBulkAssignSaving(false);
++      if (guard.isCurrent()) setBulkAssignSaving(false);
+     }
+   };
+ 
+   const toggleRole = async (user: AdminUser) => {
++    if (!guard.isCurrent()) return;
+     const newRole = user.role === "admin" ? "student" : "admin";
+     setTogglingEmail(user.email);
+     try {
+@@ -1000,30 +1009,35 @@
+         method: "POST",
+         body: JSON.stringify({ email: user.email, role: newRole }),
+       });
++      if (!guard.isCurrent()) return;
+       if (!res.ok) throw new Error();
+       setUsers(prev => prev.map(u => u.email === user.email ? { ...u, role: newRole } : u));
+       toast.success("Role updated");
+     } catch {
++      if (!guard.isCurrent()) return;
+       toast.error("Role update failed");
+     } finally {
+-      setTogglingEmail(null);
++      if (guard.isCurrent()) setTogglingEmail(null);
+     }
+   };
+ 
+   const fixAccess = async (user: AdminUser) => {
++    if (!guard.isCurrent()) return;
+     setFixingEmail(user.email);
+     try {
+       const res = await apiFetch(`${API_BASE}/admin/fix-user-access`, {
+         method: "POST",
+         body: JSON.stringify({ email: user.email }),
+       });
++      if (!guard.isCurrent()) return;
+       if (!res.ok) throw new Error();
+       toast.success("Access fixed successfully");
+       fetchUsers();
+     } catch {
++      if (!guard.isCurrent()) return;
+       toast.error("Failed to fix access");
+     } finally {
+-      setFixingEmail(null);
++      if (guard.isCurrent()) setFixingEmail(null);
+     }
+   };
+ 
+@@ -1709,6 +1723,12 @@
    </div>
  );
  

@@ -15,7 +15,7 @@ const pins = {
   "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "e1cddb606494c32c51ac015c7042701d3a80ac32"],
   "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "0f64c4762a8c712576d38e07f7f2d55200b758a5"],
   "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "53901dbe10d5a85ed0c277a6db055343ba506884"],
-  "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "6530dceadaa197cdf59c426e96645f54f75342bd"],
+  "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "d2eb9e8c45f4ae5b9ddbccf59424d8132b913c37"],
   "src/pages/AdminComprehensionUpload.tsx": ["f10ea91e28d27c1711f8fe9f941a71c4860d9b39", "87fc7a200732ae055001ddc20b64a4d97891f9aa"],
   "src/pages/AdminGrammarUpload.tsx": ["ba804dfeaddddc8853ac9805c498ed0972e3e5b6", "087ec123ca531dda46626e986d50e4dd156db483"],
   "src/pages/AdminMathsUpload.tsx": ["9107302408df483f706951d6c6f0440e60a50499", "76e88457acde83124164bf65a9a948d98b7c7e4d"],
@@ -3032,4 +3032,140 @@ for(const next of [async()=>identity("student"),async()=>identity("admin","diffe
   active=false;d.resolve(identity("student"));assert.equal(await pending,null);
   assert.equal(p.a.getSessionRevision(),rev);assert.equal(p.b.isAdmin(),true);repair++;
 }
+const usersActionNames = ["submitAdminReset","submitBulkReset","handleExportCSV","fetchUsers","loadAppCatalog","openAssignSheet","saveAssignments","saveBulkAssignments","toggleRole","fixAccess"];
+const usersTabPerson = {email:"learner@example.invalid",name:"Synthetic learner",role:"student",apps:["spelling"],member_id:"test-member",user_id:101};
+function usersTabHarness(src,p,session) {
+  const page=src["src/pages/Admin.tsx"];
+  const start=page.indexOf("  const closeResetModal = ");
+  const end=page.indexOf("  const filtered = users.filter",start);
+  assert.ok(start>=0&&end>start,"exact UsersTab handler block");
+  const effects=[],downloads=[],notices=[];
+  const set=name=>value=>effects.push(name);
+  const c={guard:p.b.bindVerifiedAdminSession(session.token,session.revision),
+    users:[usersTabPerson],selectedUserEmails:[usersTabPerson.email],resetUser:usersTabPerson,assignUser:usersTabPerson,
+    resetPwd:"synthetic-only",resetConfirm:"synthetic-only",bulkResetPwd:"synthetic-only",bulkResetConfirm:"synthetic-only",
+    selectedApps:["spelling"],bulkSelectedApps:["spelling"],bulkAssignMode:"add",
+    API_BASE:p.api.API_BASE,apiFetch:p.api.apiFetch,adminResetUserPassword:p.api.adminResetUserPassword,
+    adminBulkResetUserPasswords:p.api.adminBulkResetUserPasswords,adminBulkSetUserApps:p.api.adminBulkSetUserApps,
+    toast:{success:()=>notices.push("success"),error:()=>notices.push("error")},
+    useCallback:fn=>fn,useEffect:()=>{},encodeURIComponent,Date,Blob,
+    fmtDate:()=>"",csvCell:v=>String(v),describeApiError:()=>"synthetic error",
+    URL:{createObjectURL:()=>{downloads.push("created");return "blob:synthetic";},revokeObjectURL:()=>{}},
+    document:{createElement:()=>({click:()=>downloads.push("clicked")})},
+  };
+  for(const name of ["ResetUser","ResetPwd","ResetConfirm","ResetError","Resetting","BulkResetOpen","BulkResetPwd","BulkResetConfirm","BulkResetError","BulkResetting","BulkAssignOpen","BulkSelectedApps","BulkAssignSaving","BulkAssignMode","SelectedUserEmails","Loading","Error","Users","AssignUser","SelectedApps","LoadingAssignments","SavingAssignments","LoadingCatalog","AppCatalog","TogglingEmail","FixingEmail"]){
+    c["set"+name]=set(name);
+  }
+  const actions=vm.runInNewContext(stripTypeScriptTypes(page.slice(start,end)+"\n({"+usersActionNames.join(",")+"})"),c);
+  return {actions,effects,downloads,notices};
+}
+async function usersAdmin(p) {
+  seed(p);
+  assert.equal(await p.b.verifyAdminSession(p.a.getToken(),async()=>identity("admin")),true);
+  return {token:p.a.getToken(),revision:p.a.getSessionRevision()};
+}
+function usersInvoke(h,name) {
+  return ["openAssignSheet","toggleRole","fixAccess"].includes(name)?h.actions[name](usersTabPerson):h.actions[name]();
+}
+
+// Users & Entitlements was embedded behind a verified parent render, but its
+// callbacks could survive the old view until the new session remounted. Keep
+// its exact existing API payloads while binding every operation to the proof.
+{
+  const page=patched["src/pages/Admin.tsx"];
+  assert.ok(page.includes("<UsersTab session={verified} />"));
+  assert.ok(page.includes("useMemo(() => bindVerifiedAdminSession(session.token, session.revision),"));
+  assert.ok(page.includes("[session.token, session.revision]"));
+}
+async function usersRevoke(p,mode,session) {
+  if(mode==="logout")p.a.logout();
+  else if(mode==="quarantine"){
+    p.storage.removeItem=()=>{throw Error("synthetic blocked storage");};
+    assert.throws(()=>p.a.logout(),/blocked storage/);
+  }else if(mode==="same-token-ABA"){
+    p.dispatchStorage("access_token","other-synthetic-token");
+    p.dispatchStorage("access_token",session.token);
+    assert.equal(await p.b.verifyAdminSession(session.token,async()=>identity("admin")),true);
+  }else{
+    p.a.storeToken("replacement-synthetic-token");
+    assert.equal((await p.b.verifyUatSessionIdentity(p.a.getToken(),async()=>identity(mode))).role,mode);
+  }
+  assert.equal(p.b.bindVerifiedAdminSession(session.token,session.revision).isCurrent(),false);
+}
+for(const mode of ["admin","student","teacher","logout","quarantine","same-token-ABA"]){
+  const p=await load(future,origin,()=>assert.fail("stale admin work must not send requests"));
+  const session=await usersAdmin(p),h=usersTabHarness(patched,p,session);
+  await usersRevoke(p,mode,session);
+  for(const name of usersActionNames){
+    await usersInvoke(h,name);
+    assert.deepEqual(h.effects,[]);assert.deepEqual(h.notices,[]);assert.deepEqual(h.downloads,[]);
+    repair++;
+  }
+}
+
+// Current verified admin behavior must preserve the exact existing request
+// payloads. Compare the original handlers and patched handlers on the same
+// synthetic transport, without contacting any real account or database.
+for(const name of usersActionNames){
+  const observations=[];
+  for(const src of [original,patched]){
+    const calls=[];
+    const p=await load(future,origin,async(target,o)=>{
+      calls.push([target,o.method??"GET",o.body??null,new Headers(o.headers).get("Authorization")]);
+      return {ok:true,json:async()=>({users:[usersTabPerson],apps:["spelling"]})};
+    });
+    const h=usersTabHarness(src,p,await usersAdmin(p));
+    await usersInvoke(h,name);await tick();
+    assert.ok(calls.every(c=>c[3]==="Bearer old-synthetic-token"));
+    assert.deepEqual(h.notices.filter(x=>x==="error"),[]);
+    observations.push({calls,downloads:h.downloads,effects:h.effects,notices:h.notices});
+  }
+  assert.deepEqual(observations[0],observations[1]);
+  if(name==="handleExportCSV")assert.deepEqual(observations[1].downloads,["created","clicked"]);
+  else assert.equal(observations[1].calls.length,name==="fixAccess"?2:1);
+  repair++;
+}
+
+// Any in-flight first operation might have reached the server. Suppress stale
+// UI delivery, errors, success notices and follow-up requests, not a fictional
+// rollback. Repeat for both successful and failed transport responses.
+for(const name of usersActionNames.filter(n=>n!=="handleExportCSV")){
+  for(const outcome of ["success","failure"]){
+    const d=deferred(),calls=[];
+    const p=await load(future,origin,async(target,o)=>{
+      calls.push([target,new Headers(o.headers).get("Authorization")]);
+      assert.equal(calls.length,1,"no second call using replacement admin");
+      return d.promise;
+    });
+    const session=await usersAdmin(p),h=usersTabHarness(patched,p,session);
+    const active=usersInvoke(h,name);
+    assert.equal(calls.length,1);assert.equal(calls[0][1],"Bearer old-synthetic-token");
+    const count=h.effects.length;
+    await usersRevoke(p,"admin",session);
+    if(outcome==="success")d.resolve({ok:true,json:async()=>({users:[usersTabPerson],apps:["spelling"]})});
+    else d.reject(Error("synthetic outage"));
+    await active;await tick();
+    assert.equal(calls.length,1);assert.equal(h.effects.length,count);
+    assert.deepEqual(h.notices,[]);assert.deepEqual(h.downloads,[]);
+    repair++;
+  }
+}
+
+// A response can arrive while a different account takes over before its
+// asynchronous JSON body resolves. Cover all three read paths and error body.
+for(const name of ["fetchUsers","loadAppCatalog","openAssignSheet","saveAssignments"]){
+  const d=deferred();let bodies=0,calls=0;
+  const p=await load(future,origin,async()=>{
+    calls++;return {ok:name!=="saveAssignments",json:()=>{bodies++;return d.promise;}};
+  });
+  const session=await usersAdmin(p),h=usersTabHarness(patched,p,session);
+  const active=usersInvoke(h,name);await tick();assert.equal(bodies,1);
+  const count=h.effects.length;
+  await usersRevoke(p,"same-token-ABA",session);
+  d.resolve({users:[usersTabPerson],apps:["spelling"],detail:"synthetic error"});
+  await active;await tick();
+  assert.equal(calls,1);assert.equal(h.effects.length,count);assert.deepEqual(h.notices,[]);
+  repair++;
+}
+
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");
