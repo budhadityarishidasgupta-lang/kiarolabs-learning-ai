@@ -17,7 +17,7 @@ class IsolationTests(unittest.TestCase):
         verify_environment({'KIARO_UAT_HOST_MODE':'isolated-host-only'})
 
     def test_credentials_fail_closed(self):
-        for name in ('DATABASE_URL','POSTGRES_URL','PGHOST','JWT_SECRET','OPENAI_API_KEY','STRIPE_KEY','SMTP_PASSWORD'):
+        for name in ('DATABASE_URL','POSTGRES_URL','PGHOST','JWT_SECRET','OPENAI_API_KEY','ANTHROPIC_API_KEY','AI_GATEWAY_API_KEY','GEMINI_API_KEY','SUPABASE_SERVICE_ROLE_KEY','REDIS_URL','ai_gateway_api_key','STRIPE_KEY','SMTP_PASSWORD'):
             with self.subTest(name=name), self.assertRaises(RuntimeError):
                 verify_environment({'KIARO_UAT_HOST_MODE':'isolated-host-only',name:'test-placeholder'})
 
