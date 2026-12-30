@@ -184,9 +184,18 @@ def _student_delivery_boundary(lessons) -> int:
     # Separate from provider admission: current learner authorization and
     # callback integrity must hold throughout the entire response lifecycle.
     cases = 0
+    class EqualText(str):
+        # Synthetic malformed callback value; not model or fixture input.
+        def __eq__(self, _other):
+            return True
+
+        def __ne__(self, _other):
+            return False
+
     for lesson in lessons:
         scope = (lesson.subject, lesson.lesson_id, lesson.items[0].question_id, Mode.HINT)
-        for scenario in ("provider_revoked", "review_revoked", "provider_mutated", "review_mutated"):
+        for scenario in ("provider_revoked", "review_revoked", "provider_mutated", "review_mutated",
+                         "provider_untyped_context", "review_untyped_context", "review_untyped_reply"):
             permitted = True
             events = []
 
@@ -205,6 +214,8 @@ def _student_delivery_boundary(lessons) -> int:
                     permitted = False
                 if scenario == "provider_mutated":
                     object.__setattr__(context, "question_id", "synthetic-other")
+                if scenario == "provider_untyped_context":
+                    object.__setattr__(context, "subject", scope[0].value)
                 return CoachReply(context.mode, context.question_id, _STUB_TEXT)
 
             def review(context, reply):
@@ -214,6 +225,10 @@ def _student_delivery_boundary(lessons) -> int:
                     permitted = False
                 if scenario == "review_mutated":
                     object.__setattr__(reply, "message", "unreviewed synthetic content")
+                if scenario == "review_untyped_context":
+                    object.__setattr__(context, "authoritative_grading_available", 0)
+                if scenario == "review_untyped_reply":
+                    object.__setattr__(reply, "message", EqualText("different synthetic reviewed text"))
                 return True
 
             result = request_student_reply(*scope, enabled=True, authorize=authorize,
@@ -616,7 +631,7 @@ def run_offline_acceptance() -> dict:
             ("student_outage", _student_outage, 16, "Absent/throwing provider test doubles; neutral fallback."),
             ("student_call_admission", _student_call_admission, 12, "Separate synthetic operation admission before provider and reviewer; mid-request revocation blocks review."),
             ("student_context_delivery", _student_context_delivery, 24, "Direct pre-grade context requires current exact learner scope before read and delivery."),
-            ("student_delivery_boundary", _student_delivery_boundary, 16, "Revoked synthetic learner scope or callback mutation blocks provider/reviewer/delivery; exact original scope retained."),
+            ("student_delivery_boundary", _student_delivery_boundary, 28, "Revoked synthetic learner scope or callback mutation, including equal but untyped envelopes, blocks provider/reviewer/delivery; exact original scope retained."),
             ("student_denials", _student_denials, 12, "Denied before read/provider/reviewer; synthetic decisions only."),
             ("teacher_delivery_boundary", _teacher_delivery_boundary, 14, "Current synthetic teacher scope required at delivery; mutated verifier scope denied before fixture read."),
             ("teacher_review", _teacher_review, 4, "Four scoped read-only course snapshots."),

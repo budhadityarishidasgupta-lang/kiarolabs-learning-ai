@@ -19,7 +19,7 @@ MODULE = "coach_foundation.uat_offline_acceptance"
 PRINT_AVAILABLE = bool(find_spec("reportlab") and find_spec("pypdf"))
 COUNTS = {
     "approved_inventory": 28, "student_pregrade": 56, "student_outage": 16,
-    "student_denials": 12, "student_call_admission": 12, "student_delivery_boundary": 16, "student_context_delivery": 24, "teacher_review": 4, "teacher_delivery_boundary": 14, "maths_exam_draft": 10,
+    "student_denials": 12, "student_call_admission": 12, "student_delivery_boundary": 28, "student_context_delivery": 24, "teacher_review": 4, "teacher_delivery_boundary": 14, "maths_exam_draft": 10,
     "maths_print": 3, "teacher_denials": 33, "grammar_csv_preview": 7, "maths_csv_preview": 10, "admin_csv_review": 18, "admin_print_review": 20,
 }
 

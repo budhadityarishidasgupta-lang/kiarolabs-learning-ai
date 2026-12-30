@@ -228,6 +228,80 @@ class StudentReplyTests(unittest.TestCase):
                 self.assert_fallback(result)
                 self.assertEqual(proposal.message, "Think carefully about the question.")
 
+    def test_provider_rejects_equal_but_untyped_context_mutations(self):
+        # Raw strings compare equal to str Enum values, and 0 == False.
+        # Neither is a valid typed coaching envelope. A custom str subclass
+        # can also compare equal while presenting different text.
+        class EqualText(str):
+            def __eq__(self, _other):
+                return True
+            def __ne__(self, _other):
+                return False
+
+        for subject, lesson_id in (
+            (Subject.SPELLING, "869"), (Subject.SYNONYMS, "1"),
+            (Subject.MATHS, "4"), (Subject.GRAMMAR, "10"),
+        ):
+            item = load_recovered_lesson(subject, lesson_id).items[0]
+            for mode in (Mode.HINT, Mode.EXPLAIN):
+                scope = (subject, lesson_id, item.question_id, mode)
+                for field, value in (
+                    ("subject", subject.value), ("mode", mode.value),
+                    ("authoritative_grading_available", 0), ("visual_evidence_available", 0),
+                    ("lesson_id", EqualText("other")), ("question_id", EqualText("other")),
+                    ("verified_context", EqualText("different synthetic context")),
+                ):
+                    with self.subTest(subject=subject, mode=mode, field=field):
+                        proposal = CoachReply(mode, scope[2], "Think carefully about the question.")
+                        def provider(context):
+                            object.__setattr__(context, field, value)
+                            return proposal
+                        reviewer, admission = Mock(return_value=True), Mock(return_value=True)
+                        result = invoke(scope, provider=provider, review=reviewer, admit_call=admission)
+                        self.assert_fallback(result, scope)
+                        reviewer.assert_not_called()
+                        admission.assert_called_once_with(ProviderCallStage.COACH, *scope)
+
+    def test_reviewer_rejects_equal_but_untyped_context_or_reply_mutations(self):
+        class EqualText(str):
+            def __eq__(self, _other):
+                return True
+            def __ne__(self, _other):
+                return False
+
+        for subject, lesson_id in (
+            (Subject.SPELLING, "869"), (Subject.SYNONYMS, "1"),
+            (Subject.MATHS, "4"), (Subject.GRAMMAR, "10"),
+        ):
+            item = load_recovered_lesson(subject, lesson_id).items[0]
+            for mode in (Mode.HINT, Mode.EXPLAIN):
+                scope = (subject, lesson_id, item.question_id, mode)
+                for target, field, value in (
+                    ("context", "subject", subject.value), ("context", "mode", mode.value),
+                    ("context", "authoritative_grading_available", 0),
+                    ("context", "visual_evidence_available", 0),
+                    ("context", "verified_context", EqualText("different synthetic context")),
+                    ("reply", "mode", mode.value),
+                    ("reply", "source_question_id", EqualText("other")),
+                    ("reply", "message", EqualText("Different synthetic reviewed text.")),
+                    ("reply", "follow_up_question", EqualText("Different synthetic follow-up.")),
+                    ("reply", "refusal_reason", EqualText("Different synthetic refusal.")),
+                ):
+                    with self.subTest(subject=subject, mode=mode, target=target, field=field):
+                        proposal = CoachReply(mode, scope[2], "Think carefully about the question.")
+                        def reviewer(context, reply):
+                            object.__setattr__(context if target == "context" else reply, field, value)
+                            return True
+                        reviewer = Mock(side_effect=reviewer)
+                        admission = Mock(return_value=True)
+                        result = invoke(scope, provider=Mock(return_value=proposal), review=reviewer,
+                                        admit_call=admission)
+                        self.assert_fallback(result, scope)
+                        reviewer.assert_called_once()
+                        self.assertEqual([x.args for x in admission.call_args_list], [
+                            (ProviderCallStage.COACH, *scope), (ProviderCallStage.SAFETY_REVIEW, *scope)])
+                        self.assertEqual(proposal.message, "Think carefully about the question.")
+
     def test_returned_reply_is_not_callback_owned_object(self):
         proposal = CoachReply(Mode.HINT, "932", "Think carefully about the question.")
         captured = []

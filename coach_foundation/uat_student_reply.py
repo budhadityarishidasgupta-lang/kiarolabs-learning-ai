@@ -16,7 +16,7 @@ from types import MethodType
 import re
 import unicodedata
 
-from coach_foundation.contracts import CoachContext, CoachReply, Mode, Subject, validate_reply
+from coach_foundation.contracts import CoachContext, CoachReply, Mode, Subject, validate_context, validate_reply
 from coach_foundation.uat_curriculum import CurriculumItem
 from coach_foundation.uat_student_context import _authorized_student_material
 
@@ -261,6 +261,10 @@ def request_student_reply(
         # malicious code with arbitrary access to this process.
         provider_context = replace(context)
         proposal = provider(provider_context)
+        # Equality alone does not establish that the received envelope is still
+        # typed: str Enums equal raw strings, 0 equals False, and a str subclass
+        # may override comparison. Validate before any equality comparison.
+        validate_context(provider_context)
         if provider_context != context or type(proposal) is not CoachReply:
             return _fallback(context)
         reply = replace(proposal)
@@ -273,8 +277,13 @@ def request_student_reply(
                 or authorize(*scope) is not True):
             return _fallback(context)
         review_context, review_reply = replace(context), replace(reply)
-        if (safety_review(review_context, review_reply) is not True
-                or review_context != context or review_reply != reply
+        if safety_review(review_context, review_reply) is not True:
+            return _fallback(context)
+        # Validate both callback-owned envelopes before checking equality.
+        # A reviewer may approve only the same typed context and reply that
+        # would be delivered, not a coerced or comparison-spoofing copy.
+        validate_reply(review_context, review_reply)
+        if (review_context != context or review_reply != reply
                 or authorize(*scope) is not True):
             return _fallback(context)
     except Exception:
