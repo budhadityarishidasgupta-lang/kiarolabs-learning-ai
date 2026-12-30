@@ -11,11 +11,12 @@ import { stripTypeScriptTypes } from "node:module";
 import vm from "node:vm";
 
 const pins = {
+  "src/components/admin/CurriculumAdminTab.tsx": ["2e034a870041139dcaa4458e247b57789b603630", "aba3b14cae0e125afb627e3feb1a5fd5b06400f8"],
   "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "ba458bcfb884495ef814ae38a134cfb76933bcd6"],
   "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "e1cddb606494c32c51ac015c7042701d3a80ac32"],
   "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "0f64c4762a8c712576d38e07f7f2d55200b758a5"],
   "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "53901dbe10d5a85ed0c277a6db055343ba506884"],
-  "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "d2eb9e8c45f4ae5b9ddbccf59424d8132b913c37"],
+  "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "95f72c343ac79086677f893efaea2083d5424a25"],
   "src/pages/AdminComprehensionUpload.tsx": ["f10ea91e28d27c1711f8fe9f941a71c4860d9b39", "87fc7a200732ae055001ddc20b64a4d97891f9aa"],
   "src/pages/AdminGrammarUpload.tsx": ["ba804dfeaddddc8853ac9805c498ed0972e3e5b6", "087ec123ca531dda46626e986d50e4dd156db483"],
   "src/pages/AdminMathsUpload.tsx": ["9107302408df483f706951d6c6f0440e60a50499", "76e88457acde83124164bf65a9a948d98b7c7e4d"],
@@ -3165,6 +3166,195 @@ for(const name of ["fetchUsers","loadAppCatalog","openAssignSheet","saveAssignme
   d.resolve({users:[usersTabPerson],apps:["spelling"],detail:"synthetic error"});
   await active;await tick();
   assert.equal(calls,1);assert.equal(h.effects.length,count);assert.deepEqual(h.notices,[]);
+  repair++;
+}
+
+const curriculumPath="src/components/admin/CurriculumAdminTab.tsx";
+const curriculumActions=["handleSaveAnswer","handleSaveMathQuestion","handleSaveLessonMeta"];
+function curriculumHarness(src,p,session,module="spelling",lessonId=1,ready=true) {
+  const page=src[curriculumPath];
+  const start=page.indexOf("  async function handleSaveAnswer(");
+  const end=page.indexOf('\n  return (\n    <div className="space-y-6">',start);
+  assert.ok(start>=0&&end>start,"exact curriculum action block");
+  const effects=[],notices=[],readEffects=[];
+  const item={item_id:101,prompt:"Synthetic security-test prompt",answer:"original"};
+  const snapshot={lesson_id:lessonId,lesson_name:"Synthetic lesson",items:[item]};
+  const lessonScope={module,lessonId},lessonScopeRef={current:lessonScope},moduleScope={module},moduleScopeRef={current:moduleScope},mountedRef={current:true};
+  const guard=p.b.bindVerifiedAdminSession(session.token,session.revision);
+  const state={LessonContent:snapshot,AnswerDrafts:{101:"edited answer"},MathDrafts:{101:{options:{A:"edited answer",B:"b",C:"c",D:"d",E:"e"},correct_option:"A"}},LessonMetaDrafts:{[module]:{lesson_name:"edited name",display_name:"edited display"}},Lessons:{[module]:[{lesson_id:lessonId,lesson_name:"old name"}]}};
+  const c={guard,lessonScope,lessonScopeRef,moduleScope,moduleScopeRef,mountedRef,activeModule:module,activeSelectedLessonId:lessonId,activeSelectedLesson:{lesson_id:lessonId},lessonContent:snapshot,contentScope:ready?lessonScope:null,metaScope:ready?lessonScope:null,
+    answerDrafts:state.AnswerDrafts,mathDrafts:state.MathDrafts,lessonMetaDrafts:state.LessonMetaDrafts,selectedLessonIds:{[module]:lessonId},
+    API_BASE:p.api.API_BASE,apiFetch:p.api.apiFetch,toast:{success:v=>notices.push("success"),error:v=>notices.push("error")},
+    MODULE_LABELS:{spelling:"Spelling",words:"Words",maths:"Maths"},useEffect:fn=>readEffects.push(fn),
+  };
+  for(const name of ["LessonContent","AnswerDrafts","MathDrafts","LessonMetaDrafts","Lessons","SavingItemId","SavingLessonMeta","Modules","LoadingModules","Courses","SelectedLessonIds","LoadingLessons","ContentScope","MetaScope","LoadingLessonContent"]){
+    c["set"+name]=v=>{effects.push(name);state[name]=typeof v==="function"?v(state[name]):v;};
+  }
+  const guardStart=page.indexOf("  const isMountedSession = ");
+  let code=page.slice(start,end), names=curriculumActions;
+  if(guardStart>=0){
+    const readStart=page.indexOf("async function getJson<T>");
+    const readEnd=page.indexOf("type LessonScope",readStart);
+    assert.ok(readStart>=0&&readEnd>readStart);
+    code=page.slice(readStart,readEnd)+page.slice(guardStart,end);
+    names=[...curriculumActions,"refreshModules","refreshActiveModuleData","hasCurrentContent","hasCurrentMeta"];
+  }
+  const actions=vm.runInNewContext(stripTypeScriptTypes(code+"\n({"+names.join(",")+"})"),c);
+  return {actions,state,effects,notices,lessonScope,lessonScopeRef,moduleScope,moduleScopeRef,mountedRef,readEffects,context:c};
+}
+function curriculumInvoke(h,name) {
+  return h.actions[name](name==="handleSaveLessonMeta"?h.context.activeModule:101);
+}
+function curriculumResponse(name) {
+  return {ok:true,json:async()=>({data:name==="handleSaveLessonMeta"?{lesson_id:1,lesson_name:"updated name",display_name:"updated display"}:{item_id:101,answer:"updated answer",options:{A:"updated answer"},correct_option:"A"}})};
+}
+const originalCurriculum=readFileSync(resolve(process.argv[2],curriculumPath),"utf8");
+const curriculumOriginal={...original,[curriculumPath]:originalCurriculum};
+for(const name of curriculumActions){
+  const calls=[];
+  const p=await load(future,origin,async(target,o)=>{
+    calls.push([target,new Headers(o.headers).get("Authorization")]);return curriculumResponse(name);
+  });
+  const session=await usersAdmin(p),h=curriculumHarness(curriculumOriginal,p,session,name==="handleSaveMathQuestion"?"maths":"spelling");
+  await usersRevoke(p,"admin",session);
+  await curriculumInvoke(h,name);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0][1],"Bearer replacement-synthetic-token");
+  baseline++;
+}
+for(const module of ["words","spelling"]){
+  const d=deferred(),calls=[];
+  const p=await load(future,origin,async(target,o)=>{calls.push(target);return d.promise;});
+  const session=await usersAdmin(p),h=curriculumHarness(curriculumOriginal,p,session);
+  const pending=curriculumInvoke(h,"handleSaveAnswer");
+  assert.equal(calls.length,1);
+  h.lessonScopeRef.current={module,lessonId:2};
+  h.state.LessonContent={lesson_id:2,items:[{item_id:101,answer:"distinct answer"}]};
+  h.state.AnswerDrafts={101:"distinct draft"};
+  d.resolve(curriculumResponse("handleSaveAnswer"));
+  await pending;
+  assert.equal(h.state.LessonContent.items[0].answer,"updated answer");
+  assert.equal(h.state.AnswerDrafts[101],"updated answer");
+  baseline++;
+}
+const curr=patched[curriculumPath];
+assert.match(patched["src/pages/Admin.tsx"],/<CurriculumAdminTab key=\{verified.revision\} session=\{verified\}/);
+assert.match(curr,/useLayoutEffect\(\(\) => \{\n    lessonScopeRef.current = lessonScope;/);
+assert.match(curr,/useLayoutEffect\(\(\) => \{\n    moduleScopeRef.current = moduleScope;/);
+assert.match(curr,/contentScope !== lessonScope \|\| !lessonContent/);
+assert.match(curr,/metaScope !== lessonScope/);
+assert.match(curr,/orderedModules.filter\(\(module\) => module === activeModule\)/);
+repair+=6;
+
+for(const name of curriculumActions){
+  const module=name==="handleSaveMathQuestion"?"maths":"spelling";
+  for(const mode of ["admin","student","teacher","logout","quarantine","same-token-ABA"]){
+    const p=await load(future,origin,()=>assert.fail("stale curriculum admin must not send requests"));
+    const session=await usersAdmin(p),h=curriculumHarness(patched,p,session,module);
+    await usersRevoke(p,mode,session);
+    await curriculumInvoke(h,name);
+    assert.deepEqual(h.effects,[]);assert.deepEqual(h.notices,[]);
+    repair++;
+  }
+  for(const mode of ["subject","lesson","same-id-ABA","unmount","unready"]){
+    const p=await load(future,origin,()=>assert.fail("stale curriculum scope must not send requests"));
+    const session=await usersAdmin(p),h=curriculumHarness(patched,p,session,module,1,mode!=="unready");
+    if(mode==="unmount")h.mountedRef.current=false;
+    else if(mode!=="unready")h.lessonScopeRef.current={module:mode==="subject"?"words":module,lessonId:mode==="lesson"?2:1};
+    await curriculumInvoke(h,name);
+    assert.deepEqual(h.effects,[]);assert.deepEqual(h.notices,[]);
+    repair++;
+  }
+  // Current scope retains exact legacy method, URL, body and bearer.
+  {
+    const results=[];
+    for(const src of [curriculumOriginal,patched]){
+      const calls=[];
+      const p=await load(future,origin,async(target,o)=>{
+        calls.push([target,o.method,o.body,new Headers(o.headers).get("Authorization")]);return curriculumResponse(name);
+      });
+      const session=await usersAdmin(p),h=curriculumHarness(src,p,session,module);
+      await curriculumInvoke(h,name);
+      assert.equal(calls.length,1);assert.equal(calls[0][1],"PATCH");assert.deepEqual(h.notices,["success"]);
+      results.push(calls);
+    }
+    assert.deepEqual(results[0],results[1]);repair++;
+  }
+  // Request already sent: reject stale response, error, and delayed JSON delivery.
+  for(const transition of ["subject","lesson","same-id-ABA","unmount","admin","same-token-ABA"]){
+    for(const phase of ["transport-success","transport-error","body"]){
+      const d=deferred();let calls=0,bodies=0;
+      const p=await load(future,origin,async(target,o)=>{
+        assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+        calls++;
+        return phase==="body"?{ok:true,json:()=>{bodies++;return d.promise;}}:d.promise;
+      });
+      const session=await usersAdmin(p),h=curriculumHarness(patched,p,session,module);
+      const pending=curriculumInvoke(h,name);
+      assert.equal(calls,1);await tick();if(phase==="body")assert.equal(bodies,1);
+      const count=h.effects.length;
+      if(transition==="admin"||transition==="same-token-ABA")await usersRevoke(p,transition,session);
+      else if(transition==="unmount")h.mountedRef.current=false;
+      else h.lessonScopeRef.current={module:transition==="subject"?"words":module,lessonId:transition==="lesson"?2:1};
+      h.state.LessonContent={lesson_id:2,items:[{item_id:101,answer:"distinct answer"}]};
+      h.state.AnswerDrafts={101:"distinct draft"};
+      if(phase==="transport-error")d.reject(Error("synthetic transport error"));
+      else if(phase==="body")d.resolve(await curriculumResponse(name).json());
+      else d.resolve(curriculumResponse(name));
+      await pending;
+      assert.equal(calls,1);assert.equal(h.effects.length,count);assert.deepEqual(h.notices,[]);
+      assert.equal(h.state.LessonContent.items[0].answer,"distinct answer");assert.equal(h.state.AnswerDrafts[101],"distinct draft");
+      repair++;
+    }
+  }
+  // Wrong returned item/lesson ID must not be used, even under current session.
+  {
+    const p=await load(future,origin,async()=>({ok:true,json:async()=>({data:{lesson_id:999,item_id:999,answer:"wrong",lesson_name:"wrong"}})}));
+    const session=await usersAdmin(p),h=curriculumHarness(patched,p,session,module);
+    await curriculumInvoke(h,name);
+    assert.deepEqual(h.effects,name==="handleSaveLessonMeta"?["SavingLessonMeta","SavingLessonMeta"]:["SavingItemId","SavingItemId"]);
+    assert.deepEqual(h.notices,["error"]);repair++;
+  }
+}
+for(const [name,module,arg] of [["handleSaveAnswer","maths",101],["handleSaveMathQuestion","words",101],["handleSaveAnswer","spelling",999],["handleSaveMathQuestion","maths",999],["handleSaveLessonMeta","words","spelling"]]){
+  const p=await load(future,origin,()=>assert.fail("wrong subject/item"));
+  const session=await usersAdmin(p),h=curriculumHarness(patched,p,session,module);
+  await h.actions[name](arg);assert.deepEqual(h.effects,[]);assert.deepEqual(h.notices,[]);repair++;
+}
+
+// Read continuation guards execute the real component effect and read helper.
+for(const effect of ["overview","structure","content"]){
+  const effectName={overview:0,structure:1,content:2}[effect];
+  for(const outcome of ["success","failure","body"]){
+    for(const change of ["admin","unmount",...(effect==="overview"?[]:["subject","ABA"])]){
+      const d=deferred();let calls=0,bodies=0;
+      const p=await load(future,origin,async(target,o)=>{
+        calls++;assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+        return outcome==="body"?{ok:true,json:()=>{bodies++;return d.promise;}}:d.promise;
+      });
+      const session=await usersAdmin(p),h=curriculumHarness(patched,p,session);
+      assert.equal(h.readEffects.length,4);
+      h.readEffects[effectName]();await tick();
+      assert.equal(calls,effect==="structure"?2:1);if(outcome==="body")assert.equal(bodies,calls);
+      const count=h.effects.length;
+      if(change==="admin")await usersRevoke(p,"admin",session);
+      else if(change==="unmount")h.mountedRef.current=false;
+      else {h.moduleScopeRef.current={module:change==="subject"?"words":"spelling"};h.lessonScopeRef.current={module:change==="subject"?"words":"spelling",lessonId:1};}
+      const data=effect==="content"?{lesson_id:1,items:[]}:[{lesson_id:1}];
+      if(outcome==="failure")d.reject(Error("synthetic error"));
+      else if(outcome==="body")d.resolve({data});else d.resolve({ok:true,json:async()=>({data})});
+      await tick();await tick();
+      assert.equal(h.effects.length,count);assert.deepEqual(h.notices,[]);repair++;
+    }
+  }
+}
+for(const correct of [true,false]){
+  const p=await load(future,origin,async()=>({ok:true,json:async()=>({data:{lesson_id:correct?1:2,items:[{item_id:101,answer:"read answer"}]}})}));
+  const session=await usersAdmin(p),h=curriculumHarness(patched,p,session);
+  h.readEffects[2]();await tick();await tick();
+  assert.equal(h.state.ContentScope===h.lessonScope,correct);
+  if(correct)assert.equal(h.state.AnswerDrafts[101],"read answer");
+  else {assert.equal(h.state.LessonContent,null);assert.deepEqual(h.notices,["error"]);}
   repair++;
 }
 

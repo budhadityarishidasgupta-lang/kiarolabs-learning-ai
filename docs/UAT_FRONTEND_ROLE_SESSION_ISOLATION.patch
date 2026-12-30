@@ -495,8 +495,12 @@
  
    return (
      <ProductLayout minimalFooter>
-@@ -248,7 +228,7 @@
-           <TabsContent value="curriculum"><CurriculumAdminTab /></TabsContent>
+@@ -245,10 +225,10 @@
+           <TabsContent value="nvr"><NVRTab /></TabsContent>
+           <TabsContent value="comprehension"><ContentTab /></TabsContent>
+           <TabsContent value="grammar"><GrammarTab /></TabsContent>
+-          <TabsContent value="curriculum"><CurriculumAdminTab /></TabsContent>
++          <TabsContent value="curriculum"><CurriculumAdminTab key={verified.revision} session={verified} /></TabsContent>
            <TabsContent value="ingestion"><ContentIngestionTab /></TabsContent>
            <TabsContent value="manage"><ManagePrintablePapersTab /></TabsContent>
 -          <TabsContent value="users"><UsersTab /></TabsContent>
@@ -9047,3 +9051,413 @@ diff --git a/src/components/PrintablePapersPreview.tsx b/src/components/Printabl
                  </div>
                </CardContent>
              </Card>
+--- a/src/components/admin/CurriculumAdminTab.tsx
++++ b/src/components/admin/CurriculumAdminTab.tsx
+@@ -1,7 +1,8 @@
+-import { useEffect, useMemo, useState } from "react";
++import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+ import { BookOpen, BookText, Calculator, Loader2, SpellCheck } from "lucide-react";
+ 
+ import { API_BASE, apiFetch } from "@/lib/api";
++import { bindVerifiedAdminSession } from "@/lib/access";
+ import { toast } from "sonner";
+ import { Badge } from "@/components/ui/badge";
+ import { Button } from "@/components/ui/button";
+@@ -65,7 +66,11 @@
+   return payload.data as T;
+ }
+ 
+-export function CurriculumAdminTab() {
++type LessonScope = { module: ModuleKey; lessonId: number | null };
++
++export function CurriculumAdminTab({ session }: { session: { token: string; revision: number } }) {
++  const guard = useMemo(() => bindVerifiedAdminSession(session.token, session.revision),
++    [session.token, session.revision]);
+   const [activeModule, setActiveModule] = useState<ModuleKey>("maths");
+   const [modules, setModules] = useState<ModuleOverview[]>([]);
+   const [loadingModules, setLoadingModules] = useState(true);
+@@ -89,6 +94,8 @@
+   });
+ 
+   const [lessonContent, setLessonContent] = useState<LessonContent | null>(null);
++  const [contentScope, setContentScope] = useState<LessonScope | null>(null);
++  const [metaScope, setMetaScope] = useState<LessonScope | null>(null);
+   const [loadingLessonContent, setLoadingLessonContent] = useState(false);
+   const [savingItemId, setSavingItemId] = useState<number | null>(null);
+   const [savingLessonMeta, setSavingLessonMeta] = useState(false);
+@@ -110,19 +117,54 @@
+   const activeSelectedLesson =
+     activeLessons.find((lesson) => lesson.lesson_id === activeSelectedLessonId) ?? null;
+ 
++  // Scope objects represent a particular visit, not just numeric IDs.
++  // A -> B -> A cannot adopt a pending response from the first A.
++  const lessonScope = useMemo<LessonScope>(
++    () => ({ module: activeModule, lessonId: activeSelectedLessonId }),
++    [activeModule, activeSelectedLessonId, guard],
++  );
++  const moduleScope = useMemo(() => ({ module: activeModule }), [activeModule, guard]);
++  const lessonScopeRef = useRef<LessonScope | null>(null);
++  const moduleScopeRef = useRef<typeof moduleScope | null>(null);
++  const mountedRef = useRef(false);
++
++  useLayoutEffect(() => {
++    mountedRef.current = true;
++    return () => { mountedRef.current = false; };
++  }, [guard]);
++  useLayoutEffect(() => {
++    moduleScopeRef.current = moduleScope;
++    return () => { moduleScopeRef.current = null; };
++  }, [moduleScope]);
++  useLayoutEffect(() => {
++    lessonScopeRef.current = lessonScope;
++    setSavingItemId(null);
++    setSavingLessonMeta(false);
++    return () => { lessonScopeRef.current = null; };
++  }, [lessonScope]);
++
++  const isMountedSession = () => mountedRef.current && guard.isCurrent();
++  const isModuleCurrent = () => isMountedSession() && moduleScopeRef.current === moduleScope;
++  const isLessonCurrent = () => isMountedSession() && lessonScopeRef.current === lessonScope;
++  const hasCurrentContent = () => isLessonCurrent() && contentScope === lessonScope;
++  const hasCurrentMeta = () => isLessonCurrent() && metaScope === lessonScope;
++
+   async function refreshModules() {
++    if (!isMountedSession()) return;
+     setLoadingModules(true);
+     try {
+       const data = await getJson<ModuleOverview[]>(`${API_BASE}/admin/curriculum/modules`);
++      if (!isMountedSession()) return;
+       setModules(data);
+     } catch (error: any) {
+-      toast.error(error.message || "Could not load curriculum overview");
++      if (isMountedSession()) toast.error(error.message || "Could not load curriculum overview");
+     } finally {
+-      setLoadingModules(false);
++      if (isMountedSession()) setLoadingModules(false);
+     }
+   }
+ 
+   async function refreshActiveModuleData(module: ModuleKey) {
++    if (!isModuleCurrent() || module !== activeModule) return;
+     setLoadingLessons(true);
+     try {
+       const [moduleCourses, moduleLessons] = await Promise.all([
+@@ -130,6 +172,7 @@
+         getJson<Lesson[]>(`${API_BASE}/admin/curriculum/${module}/lessons`),
+       ]);
+ 
++      if (!isModuleCurrent()) return;
+       setCourses((prev) => ({ ...prev, [module]: moduleCourses }));
+       setLessons((prev) => ({ ...prev, [module]: moduleLessons }));
+       setSelectedLessonIds((prev) => {
+@@ -141,22 +184,25 @@
+         };
+       });
+     } catch (error: any) {
+-      toast.error(error.message || `Could not load ${module} curriculum`);
++      if (isModuleCurrent()) toast.error(error.message || `Could not load ${module} curriculum`);
+     } finally {
+-      setLoadingLessons(false);
++      if (isModuleCurrent()) setLoadingLessons(false);
+     }
+   }
+ 
+   useEffect(() => {
+     refreshModules();
+-  }, []);
++  }, [guard]);
+ 
+   useEffect(() => {
+     refreshActiveModuleData(activeModule);
+-  }, [activeModule]);
++  }, [moduleScope]);
+ 
+   useEffect(() => {
++    if (!isLessonCurrent()) return;
++    setContentScope(null);
+     if (!activeSelectedLessonId) {
++      setLoadingLessonContent(false);
+       setLessonContent(null);
+       setAnswerDrafts({});
+       setMathDrafts({});
+@@ -166,14 +212,18 @@
+     let cancelled = false;
+ 
+     async function loadLessonContent() {
++      if (!isLessonCurrent()) return;
+       setLoadingLessonContent(true);
+       try {
+         const data = await getJson<LessonContent>(
+           `${API_BASE}/admin/curriculum/${activeModule}/lessons/${activeSelectedLessonId}/content`,
+         );
+-        if (cancelled) {
++        if (cancelled || !isLessonCurrent()) {
+           return;
+         }
++        if (data.lesson_id !== activeSelectedLessonId) {
++          throw new Error("Lesson content does not match the selected lesson");
++        }
+         setLessonContent(data);
+         setAnswerDrafts(
+           Object.fromEntries(
+@@ -199,8 +249,9 @@
+               ]),
+           ),
+         );
++        setContentScope(lessonScope);
+       } catch (error: any) {
+-        if (cancelled) {
++        if (cancelled || !isLessonCurrent()) {
+           return;
+         }
+         setLessonContent(null);
+@@ -208,7 +259,7 @@
+         setMathDrafts({});
+         toast.error(error.message || `Could not load ${MODULE_LABELS[activeModule]} lesson content`);
+       } finally {
+-        if (!cancelled) {
++        if (!cancelled && isLessonCurrent()) {
+           setLoadingLessonContent(false);
+         }
+       }
+@@ -219,9 +270,10 @@
+     return () => {
+       cancelled = true;
+     };
+-  }, [activeModule, activeSelectedLessonId]);
++  }, [lessonScope]);
+ 
+   useEffect(() => {
++    if (!isLessonCurrent()) return;
+     setLessonMetaDrafts((prev) => ({
+       ...prev,
+       [activeModule]: {
+@@ -229,9 +281,12 @@
+         display_name: activeSelectedLesson?.display_name ?? activeSelectedLesson?.lesson_name ?? "",
+       },
+     }));
+-  }, [activeModule, activeSelectedLesson]);
++    setMetaScope(lessonScope);
++  }, [lessonScope, activeSelectedLesson]);
+ 
+   async function handleSaveAnswer(itemId: number) {
++    if (!hasCurrentContent() || activeModule === "maths" ||
++        !lessonContent?.items.some((item) => item.item_id === itemId)) return;
+     const nextAnswer = (answerDrafts[itemId] ?? "").trim();
+     if (!nextAnswer) {
+       toast.error("Answer is required");
+@@ -244,14 +299,17 @@
+         method: "PATCH",
+         body: JSON.stringify({ answer: nextAnswer }),
+       });
++      if (!isLessonCurrent()) return;
+       if (!res.ok) {
+         const error = await res.json().catch(() => ({}));
+         throw new Error(error.detail || `Request failed (${res.status})`);
+       }
+ 
+       const payload = await res.json().catch(() => ({}));
++      if (!isLessonCurrent()) return;
+       const updated = payload?.data as LessonContentItem | undefined;
+       if (updated) {
++        if (updated.item_id !== itemId) throw new Error("Content response does not match the selected item");
+         setLessonContent((prev) =>
+           prev
+             ? {
+@@ -268,13 +326,14 @@
+       }
+       toast.success("Answer updated");
+     } catch (error: any) {
+-      toast.error(error.message || "Could not update answer");
++      if (isLessonCurrent()) toast.error(error.message || "Could not update answer");
+     } finally {
+-      setSavingItemId(null);
++      if (isLessonCurrent()) setSavingItemId(null);
+     }
+   }
+ 
+   function updateMathOptionDraft(itemId: number, optionKey: MathOptionKey, value: string) {
++    if (!hasCurrentContent() || activeModule !== "maths") return;
+     setMathDrafts((prev) => {
+       const nextDraft = {
+         ...(prev[itemId] ?? {
+@@ -302,6 +361,7 @@
+   }
+ 
+   function updateMathCorrectOptionDraft(itemId: number, optionKey: MathOptionKey) {
++    if (!hasCurrentContent() || activeModule !== "maths") return;
+     setMathDrafts((prev) => {
+       const nextDraft = {
+         ...(prev[itemId] ?? {
+@@ -324,6 +384,7 @@
+   }
+ 
+   function updateMathCorrectAnswerDraft(itemId: number, value: string) {
++    if (!hasCurrentContent() || activeModule !== "maths") return;
+     const currentCorrectOption = mathDrafts[itemId]?.correct_option ?? "A";
+     updateMathOptionDraft(itemId, currentCorrectOption, value);
+     setAnswerDrafts((prev) => ({
+@@ -333,6 +394,8 @@
+   }
+ 
+   async function handleSaveMathQuestion(itemId: number) {
++    if (!hasCurrentContent() || activeModule !== "maths" ||
++        !lessonContent?.items.some((item) => item.item_id === itemId)) return;
+     const draft = mathDrafts[itemId];
+     if (!draft) {
+       toast.error("Question editor is not ready yet");
+@@ -359,14 +422,17 @@
+           correct_option: nextCorrectOption,
+         }),
+       });
++      if (!isLessonCurrent()) return;
+       if (!res.ok) {
+         const error = await res.json().catch(() => ({}));
+         throw new Error(error.detail || `Request failed (${res.status})`);
+       }
+ 
+       const payload = await res.json().catch(() => ({}));
++      if (!isLessonCurrent()) return;
+       const updated = payload?.data as LessonContentItem | undefined;
+       if (updated) {
++        if (updated.item_id !== itemId) throw new Error("Content response does not match the selected item");
+         setLessonContent((prev) =>
+           prev
+             ? {
+@@ -401,15 +467,16 @@
+       }
+       toast.success("Question updated");
+     } catch (error: any) {
+-      toast.error(error.message || "Could not update question");
++      if (isLessonCurrent()) toast.error(error.message || "Could not update question");
+     } finally {
+-      setSavingItemId(null);
++      if (isLessonCurrent()) setSavingItemId(null);
+     }
+   }
+ 
+   async function handleSaveLessonMeta(module: ModuleKey) {
++    if (!hasCurrentMeta() || module !== activeModule) return;
+     const selectedLessonId = selectedLessonIds[module];
+-    if (!selectedLessonId) return;
++    if (!selectedLessonId || selectedLessonId !== activeSelectedLessonId || !activeSelectedLesson) return;
+ 
+     const draft = lessonMetaDrafts[module];
+     const nextLessonName = (draft?.lesson_name ?? "").trim();
+@@ -429,14 +496,17 @@
+           display_name: nextDisplayName || null,
+         }),
+       });
++      if (!isLessonCurrent()) return;
+       if (!res.ok) {
+         const error = await res.json().catch(() => ({}));
+         throw new Error(error.detail || `Request failed (${res.status})`);
+       }
+ 
+       const payload = await res.json().catch(() => ({}));
++      if (!isLessonCurrent()) return;
+       const updated = payload?.data as Lesson | undefined;
+       if (updated) {
++        if (updated.lesson_id !== selectedLessonId) throw new Error("Lesson response does not match the selected lesson");
+         setLessons((prev) => ({
+           ...prev,
+           [module]: (prev[module] ?? []).map((lesson) =>
+@@ -450,19 +520,19 @@
+             display_name: updated.display_name || updated.lesson_name,
+           },
+         }));
+-        if (lessonContent && module === activeModule && lessonContent.lesson_id === updated.lesson_id) {
+-          setLessonContent({
+-            ...lessonContent,
+-            lesson_name: updated.lesson_name,
+-            display_name: updated.display_name || updated.lesson_name,
+-          });
++        if (contentScope === lessonScope) {
++          setLessonContent((prev) =>
++            prev?.lesson_id === updated.lesson_id
++              ? { ...prev, lesson_name: updated.lesson_name, display_name: updated.display_name || updated.lesson_name }
++              : prev,
++          );
+         }
+       }
+       toast.success("Lesson details updated");
+     } catch (error: any) {
+-      toast.error(error.message || "Could not update lesson details");
++      if (isLessonCurrent()) toast.error(error.message || "Could not update lesson details");
+     } finally {
+-      setSavingLessonMeta(false);
++      if (isLessonCurrent()) setSavingLessonMeta(false);
+     }
+   }
+ 
+@@ -524,7 +594,7 @@
+           <TabsTrigger value="words" className="text-xs sm:text-sm">Words</TabsTrigger>
+         </TabsList>
+ 
+-        {orderedModules.map((module) => {
++        {orderedModules.filter((module) => module === activeModule).map((module) => {
+           const moduleLessons = lessons[module] ?? [];
+           const selectedLessonId = selectedLessonIds[module];
+           const selectedLesson =
+@@ -551,7 +621,7 @@
+                         loading={loadingLessons && activeModule === module}
+                         selectedLessonId={selectedLessonId}
+                         onSelect={(lesson) =>
+-                          setSelectedLessonIds((prev) => ({ ...prev, [module]: lesson.lesson_id }))
++                          isModuleCurrent() && setSelectedLessonIds((prev) => ({ ...prev, [module]: lesson.lesson_id }))
+                         }
+                       />
+                     </CardContent>
+@@ -595,9 +665,10 @@
+                             <div className="space-y-1.5">
+                               <p className="text-muted-foreground">Lesson name</p>
+                               <Input
+-                                value={lessonMetaDrafts[module]?.lesson_name ?? ""}
++                                value={metaScope === lessonScope ? lessonMetaDrafts[module]?.lesson_name ?? "" : ""}
++                                disabled={metaScope !== lessonScope}
+                                 onChange={(event) =>
+-                                  setLessonMetaDrafts((prev) => ({
++                                  hasCurrentMeta() && setLessonMetaDrafts((prev) => ({
+                                     ...prev,
+                                     [module]: {
+                                       ...(prev[module] ?? { lesson_name: "", display_name: "" }),
+@@ -611,9 +682,10 @@
+                             <div className="space-y-1.5">
+                               <p className="text-muted-foreground">Display name</p>
+                               <Input
+-                                value={lessonMetaDrafts[module]?.display_name ?? ""}
++                                value={metaScope === lessonScope ? lessonMetaDrafts[module]?.display_name ?? "" : ""}
++                                disabled={metaScope !== lessonScope}
+                                 onChange={(event) =>
+-                                  setLessonMetaDrafts((prev) => ({
++                                  hasCurrentMeta() && setLessonMetaDrafts((prev) => ({
+                                     ...prev,
+                                     [module]: {
+                                       ...(prev[module] ?? { lesson_name: "", display_name: "" }),
+@@ -644,7 +716,7 @@
+                               <Button
+                                 type="button"
+                                 className="h-9 text-xs"
+-                                disabled={savingLessonMeta}
++                                disabled={savingLessonMeta || metaScope !== lessonScope}
+                                 onClick={() => handleSaveLessonMeta(module)}
+                               >
+                                 {savingLessonMeta ? (
+@@ -672,7 +744,7 @@
+                               <div className="text-sm text-muted-foreground flex items-center gap-2 py-4">
+                                 <Loader2 size={14} className="animate-spin" /> Loading lesson content...
+                               </div>
+-                            ) : !lessonContent || lessonContent.items.length === 0 ? (
++                            ) : contentScope !== lessonScope || !lessonContent || lessonContent.items.length === 0 ? (
+                               <div className="rounded-md border border-dashed border-border bg-muted/20 px-4 py-6 text-sm text-muted-foreground">
+                                 No editable content matched this lesson yet.
+                               </div>
+@@ -746,7 +818,7 @@
+                                         <Textarea
+                                           value={answerDrafts[item.item_id] ?? ""}
+                                           onChange={(event) =>
+-                                            setAnswerDrafts((prev) => ({
++                                            hasCurrentContent() && setAnswerDrafts((prev) => ({
+                                               ...prev,
+                                               [item.item_id]: event.target.value,
+                                             }))
