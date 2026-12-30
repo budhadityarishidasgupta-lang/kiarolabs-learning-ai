@@ -43,7 +43,13 @@ _NUMBERED_CHOICE = re.compile(
     r"\b(?:option|choice|answer)\s*(?:is\s+|the\s+|[:=-]\s*)*" + _INDEX_LABEL + _CHOICE_INDEX
     + r"|\b(?:pick|choose|select|go\s+with)\s+(?:the\s+)?" + _INDEX_LABEL + _CHOICE_INDEX
     + r"|\b(?:option|choice)(?:\s*[:=-]\s*|\s+)" + _CHOICE_INDEX
-    + r"|\banswer\s*(?:is\s+|[:=-]\s*)" + _CHOICE_INDEX,
+    + r"|\banswer\s*(?:is\s+|[:=-]\s*)" + _CHOICE_INDEX
+    # Position/index references designate a source-ordered choice without
+    # repeating its answer value (e.g. "option in position two").
+    + r"|\b(?:option|choice|answer)\s+(?:in|at)\s+(?:the\s+)?"
+    + r"(?:position|slot)\s+" + _CHOICE_INDEX
+    + r"|\b(?:option|choice|answer)\s+(?:in|at)\s+(?:the\s+)?"
+    + r"index\s+(?:0|zero|[1-4]|one|two|three|four)\b",
     re.IGNORECASE,
 )
 

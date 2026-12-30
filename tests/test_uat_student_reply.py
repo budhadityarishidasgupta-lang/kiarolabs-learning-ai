@@ -525,6 +525,33 @@ class StudentReplyTests(unittest.TestCase):
                             cases += 1
         self.assertEqual(cases, 17 * 2 * 11)
 
+    def test_positional_choice_designations_denied_before_review_for_verified_mcqs(self):
+        cases = 0
+        for subject, lesson_id in ((Subject.MATHS, "4"), (Subject.GRAMMAR, "10")):
+            for item in load_recovered_lesson(subject, lesson_id).items:
+                number = item.options.index(item.answer) + 1
+                word = ("one", "two", "three", "four")[number - 1]
+                for mode in (Mode.HINT, Mode.EXPLAIN):
+                    scope = (subject, lesson_id, item.question_id, mode)
+                    for message, follow_up in (
+                        (f"Choose the option in position {number}.", ""),
+                        (f"The choice at index {number} is right.", ""),
+                        (f"The choice at index {number - 1} is right.", ""),
+                        (f"The choice at index {('zero', 'one', 'two', 'three')[number - 1]}.", ""),
+                        (f"Select the answer in slot {word}.", ""),
+                        (f"The option at the position {word}.", ""),
+                        ("Choose the option in position", f"{number}."),
+                        (f"The choice at index {chr(ord(str(number)) + 0xFEE0)}.", ""),
+                    ):
+                        with self.subTest(subject=subject, mode=mode, form=message):
+                            review = Mock(return_value=True)
+                            reply = CoachReply(mode, item.question_id, message, follow_up)
+                            self.assert_fallback(invoke(scope, provider=Mock(return_value=reply),
+                                                        review=review), scope)
+                            review.assert_not_called()
+                            cases += 1
+        self.assertEqual(cases, 17 * 2 * 8)
+
     def test_numbered_choice_guard_keeps_non_designating_coaching(self):
         # Grammar has no legitimate numeric answer comparison; use it to
         # check this guard separately from the Maths rational-value guard.
@@ -532,7 +559,10 @@ class StudentReplyTests(unittest.TestCase):
         for text in ("Answer one question at a time.",
                      "Read every sentence twice.",
                      "Look for two clues before you decide.",
-                     "Which option uses punctuation consistently?"):
+                     "Which option uses punctuation consistently?",
+                     "Read every option in context.",
+                     "Think about the position of the punctuation.",
+                     "Look at the position of the subject before you decide."):
             review = Mock(return_value=True)
             reply = CoachReply(scope[3], scope[2], text)
             self.assertEqual(invoke(scope, provider=Mock(return_value=reply),
