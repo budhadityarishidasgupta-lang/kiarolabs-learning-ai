@@ -18,7 +18,7 @@ const pins = {
   "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "e1cddb606494c32c51ac015c7042701d3a80ac32"],
   "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "0f64c4762a8c712576d38e07f7f2d55200b758a5"],
   "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "53901dbe10d5a85ed0c277a6db055343ba506884"],
-  "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "3e17b24ad098f224454f31f685f2f483d049e9c8"],
+  "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "b70af7aa1d650cc0c7fd052684f9ee7c69cc8258"],
   "src/pages/AdminComprehensionUpload.tsx": ["f10ea91e28d27c1711f8fe9f941a71c4860d9b39", "87fc7a200732ae055001ddc20b64a4d97891f9aa"],
   "src/pages/AdminGrammarUpload.tsx": ["ba804dfeaddddc8853ac9805c498ed0972e3e5b6", "087ec123ca531dda46626e986d50e4dd156db483"],
   "src/pages/AdminMathsUpload.tsx": ["9107302408df483f706951d6c6f0440e60a50499", "76e88457acde83124164bf65a9a948d98b7c7e4d"],
@@ -3745,6 +3745,165 @@ for(const subject of ["maths","verbal-reasoning"]){
     const allowed=["empty","partial","objects"].includes(outcome);
     assert.equal(h.state.EditingKey,allowed);assert.equal(h.state.AnswerScope===h.paperScope,allowed);
     assert.equal(h.state.Answers.length,allowed?2:0);assert.deepEqual(h.notices,allowed?[]:["error"]);
+    repair++;
+  }
+}
+const progressPath="src/pages/Admin.tsx";
+const progressTabs=[["UserActivityTab","load","Users"],["MasteryTab","fetchData","Rows"]];
+function progressHarness(src,p,session,tab,options={}){
+  const [component,action,data]=tab, page=src[progressPath];
+  const componentStart=page.indexOf("const "+component+" = ");
+  const handlerStart=page.indexOf("  const "+action+" = useCallback",componentStart);
+  const end=page.indexOf("  useEffect(",handlerStart);
+  assert.ok(componentStart>=0&&handlerStart>componentStart&&end>handlerStart);
+  const effects=[],notices=[],cleanups=[],state={[data]:options.initial??[]};
+  const guardStart=page.indexOf("function useVerifiedAdminProgressRead(");
+  let code=page.slice(handlerStart,end);
+  if(guardStart>=0){
+    const guardEnd=page.indexOf("const UserActivityTab = ",guardStart);
+    assert.ok(guardEnd>guardStart);
+    code=page.slice(guardStart,guardEnd)+"\nconst beginRead=useVerifiedAdminProgressRead(session);\n"+code;
+  }
+  const c={session,bindVerifiedAdminSession:p.b.bindVerifiedAdminSession,useMemo:fn=>fn(),useRef:x=>({current:x}),useLayoutEffect:fn=>cleanups.push(fn()),useCallback:fn=>fn,
+    API_BASE:p.api.API_BASE,apiFetch:p.api.apiFetch,toast:{error:()=>notices.push("error")},
+  };
+  for(const name of ["Users","Rows","Loading","Error"]){
+    c["set"+name]=v=>{effects.push(name);state[name]=typeof v==="function"?v(state[name]):v;};
+  }
+  const handler=vm.runInNewContext(stripTypeScriptTypes(code+"\n"+action),c);
+  return {handler,effects,notices,state,data,unmount:()=>{for(const cleanup of cleanups)cleanup?.();}};
+}
+function progressData(tab,id){
+  return tab[2]==="Users"?[{user_id:id,name:"Synthetic security test",email:"test@example.invalid",last_login:null,registered_at:null,usage:{math_sprint:0,word_sprint:0,nvr_sprint:0,vr_papers:0,english_papers:0,math_papers:0,spelling_sprint:0}}]:
+    [{user_id:id,name:"Synthetic security test",email:"test@example.invalid",module:"spelling",lesson:"security-test-only",attempts:1,accuracy:0,mastery_level:"beginner",serving_difficulty:"easy"}];
+}
+function progressResponse(tab,id){return {ok:true,json:async()=>progressData(tab,id)};}
+for(const tab of progressTabs){
+  {
+    const calls=[];
+    const p=await load(future,origin,async(target,o)=>{calls.push([target,new Headers(o.headers).get("Authorization")]);return progressResponse(tab,1);});
+    const session=await usersAdmin(p),h=progressHarness(original,p,session,tab);
+    await usersRevoke(p,"admin",session);await h.handler();
+    assert.equal(calls.length,1);assert.equal(calls[0][1],"Bearer replacement-synthetic-token");baseline++;
+  }
+  {
+    const d=deferred();let bodies=0;
+    const p=await load(future,origin,async()=>({ok:true,json:()=>{bodies++;return d.promise;}}));
+    const session=await usersAdmin(p),h=progressHarness(original,p,session,tab);
+    const pending=h.handler();await tick();assert.equal(bodies,1);
+    await usersRevoke(p,"admin",session);
+    const count=h.effects.length;d.resolve(progressData(tab,1));await pending;
+    assert.ok(h.effects.length>count);assert.equal(h.state[h.data][0].user_id,1);baseline++;
+  }
+  {
+    const d=deferred();let calls=0;
+    const p=await load(future,origin,async()=>++calls===1?d.promise:progressResponse(tab,2));
+    const session=await usersAdmin(p),h=progressHarness(original,p,session,tab);
+    const pending=h.handler();await h.handler();assert.equal(h.state[h.data][0].user_id,2);
+    d.resolve(progressResponse(tab,1));await pending;
+    assert.equal(h.state[h.data][0].user_id,1);baseline++;
+  }
+  {
+    const p=await load(future,origin,async()=>({ok:true,json:async()=>tab[2]==="Users"?{bad:"not an array"}:{rows:{bad:"not an array"}}}));
+    const session=await usersAdmin(p),h=progressHarness(original,p,session,tab);
+    await h.handler();assert.equal(Array.isArray(h.state[h.data]),false);baseline++;
+  }
+}
+{
+  const tab=progressTabs[0];
+  const p=await load(future,origin,async()=>{throw Error("synthetic transport outage");});
+  const session=await usersAdmin(p),h=progressHarness(original,p,session,tab,{initial:progressData(tab,1)});
+  await h.handler();assert.equal(h.state.Users.length,1);assert.deepEqual(h.notices,["error"]);baseline++;
+}
+const progressPage=patched[progressPath];
+for(const [component] of progressTabs){
+  assert.ok(progressPage.includes("<"+component+" key={verified.revision} session={verified} />"));repair++;
+}
+assert.match(progressPage,/Activity unavailable/);repair++;
+assert.match(progressPage,/requestRef.current === request/);repair++;
+assert.match(progressPage,/viewRef.current === view/);repair++;
+for(const tab of progressTabs){
+  for(const mode of ["admin","student","teacher","logout","quarantine","same-token-ABA","unmount"]){
+    const p=await load(future,origin,()=>assert.fail("revoked progress read must not send"));
+    const session=await usersAdmin(p),h=progressHarness(patched,p,session,tab);
+    if(mode==="unmount")h.unmount();else await usersRevoke(p,mode,session);
+    await h.handler();assert.deepEqual(h.effects,[]);assert.deepEqual(h.notices,[]);repair++;
+  }
+  {
+    const calls=[];
+    for(const src of [original,patched]){
+      const one=[];
+      const p=await load(future,origin,async(target,o)=>{one.push([target,o.method??"GET",new Headers(o.headers).get("Authorization")]);return progressResponse(tab,1);});
+      const session=await usersAdmin(p),h=progressHarness(src,p,session,tab);
+      await h.handler();
+      assert.equal(h.state[h.data][0].user_id,1);assert.equal(h.state.Loading,false);assert.deepEqual(h.notices,[]);calls.push(one);
+    }
+    assert.deepEqual(calls[0],calls[1]);repair++;
+  }
+  for(const transition of ["admin","student","teacher","logout","quarantine","same-token-ABA","unmount"]){
+    for(const phase of ["headers","body","transport-error","body-error","http-error"]){
+      const d=deferred();let calls=0,bodies=0;
+      const p=await load(future,origin,async(target,o)=>{
+        calls++;assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+        return phase.startsWith("body")?{ok:true,json:()=>{bodies++;return d.promise;}}:d.promise;
+      });
+      const session=await usersAdmin(p),h=progressHarness(patched,p,session,tab);
+      const pending=h.handler();await tick();assert.equal(calls,1);
+      if(phase.startsWith("body"))assert.equal(bodies,1);
+      const count=h.effects.length;
+      if(transition==="unmount")h.unmount();else await usersRevoke(p,transition,session);
+      if(phase.endsWith("error")&&phase!=="http-error")d.reject(Error("synthetic transport outage"));
+      else if(phase==="http-error")d.resolve({ok:false,status:403,json:async()=>({detail:"forbidden"})});
+      else if(phase==="body")d.resolve(progressData(tab,1));else d.resolve(progressResponse(tab,1));
+      await pending;
+      assert.equal(h.effects.length,count);assert.deepEqual(h.notices,[]);assert.equal(h.state[h.data].length,0);assert.equal(calls,1);repair++;
+    }
+  }
+  // Old refresh completion cannot overwrite a newer success/failure, clear
+  // loading while the latest request is pending, or report a stale error.
+  for(const phase of ["old-success","old-body","old-error","old-http-error"]){
+    for(const newest of ["success","failure","pending"]){
+      const d=deferred(),latest=deferred();let calls=0;
+      const p=await load(future,origin,async()=>{
+        calls++;
+        if(calls===1)return phase==="old-body"?{ok:true,json:()=>d.promise}:d.promise;
+        return newest==="success"?progressResponse(tab,2):newest==="failure"?{ok:false,status:403}:latest.promise;
+      });
+      const session=await usersAdmin(p),h=progressHarness(patched,p,session,tab);
+      const old=h.handler();await tick();
+      const next=h.handler();await tick();if(newest!=="pending")await next;
+      const count=h.effects.length,notices=h.notices.length;
+      if(phase==="old-error")d.reject(Error("synthetic outage"));
+      else if(phase==="old-http-error")d.resolve({ok:false,status:403});
+      else if(phase==="old-body")d.resolve(progressData(tab,1));else d.resolve(progressResponse(tab,1));
+      await old;
+      assert.equal(calls,2);assert.equal(h.effects.length,count);assert.equal(h.notices.length,notices);
+      if(newest==="pending"){assert.equal(h.state.Loading,true);latest.resolve(progressResponse(tab,2));await next;}
+      if(newest!=="failure"){assert.equal(h.state[h.data][0].user_id,2);assert.equal(h.state.Error,null);}
+      else{assert.equal(h.state[h.data].length,0);assert.ok(h.state.Error);}
+      assert.equal(h.state.Loading,false);repair++;
+    }
+  }
+  for(const kind of ["403","transport","body","malformed","null","empty",...(tab[2]==="Rows"?["envelope"]:[])]){
+    const p=await load(future,origin,async()=>{
+      if(kind==="403")return {ok:false,status:403};
+      if(kind==="transport")throw Error("synthetic outage");
+      return {ok:true,json:async()=>{
+        if(kind==="body")throw Error("synthetic JSON parse error");
+        if(kind==="malformed")return tab[2]==="Rows"?{rows:{bad:1}}:{bad:1};
+        if(kind==="null")return null;
+        if(kind==="envelope")return {rows:progressData(tab,2)};
+        return [];
+      }};
+    });
+    const session=await usersAdmin(p),h=progressHarness(patched,p,session,tab,{initial:progressData(tab,1)});
+    await h.handler();
+    const allowed=["empty","envelope"].includes(kind);
+    assert.equal(h.state.Loading,false);
+    assert.equal(h.state[h.data].length,kind==="envelope"?1:0);
+    if(kind==="envelope")assert.equal(h.state[h.data][0].user_id,2);
+    assert.equal(h.state.Error===null,allowed);
+    assert.deepEqual(h.notices,tab[2]==="Users"&&!allowed?["error"]:[]);
     repair++;
   }
 }

@@ -419,7 +419,7 @@
 +++ b/src/pages/Admin.tsx
 @@ -1,4 +1,4 @@
 -import { useState, useEffect, useCallback, useRef } from "react";
-+import { useState, useEffect, useCallback, useMemo, useRef, useSyncExternalStore } from "react";
++import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useSyncExternalStore } from "react";
  import { useNavigate } from "react-router-dom";
  import { ProductLayout } from "@/components/layouts/ProductLayout";
  import { CompactPageHeader } from "@/components/layouts/CompactPageHeader";
@@ -495,7 +495,7 @@
  
    return (
      <ProductLayout minimalFooter>
-@@ -245,12 +225,12 @@
+@@ -245,14 +225,14 @@
            <TabsContent value="nvr"><NVRTab /></TabsContent>
            <TabsContent value="comprehension"><ContentTab /></TabsContent>
            <TabsContent value="grammar"><GrammarTab /></TabsContent>
@@ -509,10 +509,14 @@
 +          <TabsContent value="users"><UsersTab session={verified} /></TabsContent>
            <TabsContent value="purchases"><PurchaseEventsTab /></TabsContent>
 -          <TabsContent value="branding"><BrandingGenerationTab /></TabsContent>
+-          <TabsContent value="activity"><UserActivityTab /></TabsContent>
+-          <TabsContent value="mastery"><MasteryTab /></TabsContent>
 +          <TabsContent value="branding"><BrandingGenerationTab key={verified.revision} session={verified} /></TabsContent>
-           <TabsContent value="activity"><UserActivityTab /></TabsContent>
-           <TabsContent value="mastery"><MasteryTab /></TabsContent>
++          <TabsContent value="activity"><UserActivityTab key={verified.revision} session={verified} /></TabsContent>
++          <TabsContent value="mastery"><MasteryTab key={verified.revision} session={verified} /></TabsContent>
          </Tabs>
+       </div>
+     </ProductLayout>
 @@ -692,7 +672,11 @@
  const MathsTab = () => <AdminMathsUpload embedded />;
  const NVRTab = () => <AdminNVRUpload embedded />;
@@ -769,7 +773,91 @@
      }
    };
  
-@@ -1709,6 +1723,12 @@
+@@ -1586,24 +1600,57 @@
+   catch { return "—"; }
+ };
+ 
+-const UserActivityTab = () => {
++// Progress data belongs to the exact verified admin and latest request in
++// this mounted tab. An old request must not publish after logout, account
++// replacement, unmount or a later refresh (even within the same account).
++function useVerifiedAdminProgressRead(session: { token: string; revision: number }) {
++  const guard = useMemo(() => bindVerifiedAdminSession(session.token, session.revision),
++    [session.token, session.revision]);
++  const viewRef = useRef<object | null>(null);
++  const requestRef = useRef(0);
++  useLayoutEffect(() => {
++    const view = {};
++    viewRef.current = view;
++    return () => { if (viewRef.current === view) viewRef.current = null; };
++  }, [guard]);
++  return useMemo(() => () => {
++    const view = viewRef.current;
++    if (!view || !guard.isCurrent()) return null;
++    const request = ++requestRef.current;
++    return () => viewRef.current === view && requestRef.current === request && guard.isCurrent();
++  }, [guard]);
++}
++
++const UserActivityTab = ({ session }: { session: { token: string; revision: number } }) => {
++  const beginRead = useVerifiedAdminProgressRead(session);
+   const [users, setUsers] = useState<ActivityUser[]>([]);
+   const [loading, setLoading] = useState(true);
++  const [error, setError] = useState<string | null>(null);
+   const [search, setSearch] = useState("");
+   const [sortBy, setSortBy] = useState<"last_login" | "total_usage">("last_login");
+ 
+   const load = useCallback(async () => {
++    const current = beginRead();
++    if (!current) return;
+     setLoading(true);
++    setError(null);
+     try {
+       const res = await apiFetch(`${API_BASE}/admin/user-activity`);
++      if (!current()) return;
+       if (!res.ok) throw new Error();
+-      setUsers(await res.json());
++      const data = await res.json();
++      if (!current()) return;
++      if (!Array.isArray(data)) throw new Error("Invalid activity response");
++      setUsers(data);
+     } catch {
++      if (!current()) return;
++      setUsers([]);
++      setError("Failed to load user activity");
+       toast.error("Failed to load user activity");
+     } finally {
+-      setLoading(false);
++      if (current()) setLoading(false);
+     }
+-  }, []);
++  }, [beginRead]);
+ 
+   useEffect(() => { load(); }, [load]);
+ 
+@@ -1628,7 +1675,9 @@
+       <div className="flex flex-wrap items-center justify-between gap-3">
+         <div>
+           <h2 className="text-base font-bold">User Activity</h2>
+-          <p className="text-xs text-muted-foreground">{totalActive} logged in · {totalNever} never logged in · {users.length} total</p>
++          <p className="text-xs text-muted-foreground">
++            {loading ? "Loading activity…" : error ? "Activity unavailable" : `${totalActive} logged in · ${totalNever} never logged in · ${users.length} total`}
++          </p>
+         </div>
+         <div className="flex gap-2">
+           <div className="relative">
+@@ -1650,6 +1699,10 @@
+ 
+       {loading ? (
+         <div className="flex justify-center py-12"><Loader2 className="animate-spin" /></div>
++      ) : error ? (
++        <div className="flex items-center gap-2 text-destructive text-sm px-4 py-6">
++          <AlertCircle size={16} /> {error}
++        </div>
+       ) : (
+         <div className="rounded-md border border-border overflow-x-auto">
+           <Table>
+@@ -1709,6 +1762,12 @@
    </div>
  );
  
@@ -782,6 +870,48 @@
  export default Admin;
  
  /* ═══════════════════ MASTERY TAB ═══════════════════ */
+@@ -1724,26 +1783,35 @@
+   serving_difficulty: string;
+ }
+ 
+-const MasteryTab = () => {
++const MasteryTab = ({ session }: { session: { token: string; revision: number } }) => {
++  const beginRead = useVerifiedAdminProgressRead(session);
+   const [rows, setRows] = useState<MasteryRow[]>([]);
+   const [loading, setLoading] = useState(false);
+   const [error, setError] = useState<string | null>(null);
+   const [search, setSearch] = useState("");
+ 
+   const fetchData = useCallback(async () => {
++    const current = beginRead();
++    if (!current) return;
+     setLoading(true);
+     setError(null);
+     try {
+       const res = await apiFetch(`${API_BASE}/admin/student-mastery`);
++      if (!current()) return;
+       if (!res.ok) throw new Error(`HTTP ${res.status}`);
+       const data = await res.json();
+-      setRows(Array.isArray(data) ? data : data.rows ?? []);
+-    } catch (e: any) {
+-      setError(e.message ?? "Failed to load mastery data");
++      if (!current()) return;
++      const result = Array.isArray(data) ? data : data?.rows;
++      if (!Array.isArray(result)) throw new Error("Invalid mastery response");
++      setRows(result);
++    } catch {
++      if (!current()) return;
++      setRows([]);
++      setError("Failed to load mastery data");
+     } finally {
+-      setLoading(false);
++      if (current()) setLoading(false);
+     }
+-  }, []);
++  }, [beginRead]);
+ 
+   useEffect(() => { fetchData(); }, [fetchData]);
+ 
 --- a/src/pages/AdminComprehensionUpload.tsx
 +++ b/src/pages/AdminComprehensionUpload.tsx
 @@ -1,4 +1,4 @@
