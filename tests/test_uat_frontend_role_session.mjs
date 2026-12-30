@@ -12,7 +12,7 @@ import vm from "node:vm";
 
 const pins = {
   "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "e3c87219eed24363b4b2322c98627896fbb50de6"],
-  "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "ee874305738a75e376ec3be0e7349134e3b350e6"],
+  "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "e1cddb606494c32c51ac015c7042701d3a80ac32"],
   "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "0f64c4762a8c712576d38e07f7f2d55200b758a5"],
   "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "53901dbe10d5a85ed0c277a6db055343ba506884"],
   "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "6530dceadaa197cdf59c426e96645f54f75342bd"],
@@ -300,6 +300,95 @@ for(const operation of ["storeToken","logout"]){
   p.storage[method]=()=>{throw Error("synthetic blocked storage");};
   assert.throws(()=>p.a[operation](bearer),/blocked storage/);
   assert.equal(p.a.getSessionRevision(),revision+1);assert.equal(notified,1);repair++;
+}
+
+// A failed token-alias mutation must not turn old or partial storage into
+// a new authenticated lifetime. Exercise each alias and both mutation paths.
+for (const operation of ["storeToken", "logout"]) {
+  for (const failedKey of ["access_token", "kiarolabs_token", "token"]) {
+    const p = await load(patched); seed(p);
+    const old = p.a.getToken(), revision = p.a.getSessionRevision();
+    assert.equal(await p.b.verifyAdminSession(old, async () => identity("admin")), true);
+    const oldAdmin = p.b.bindVerifiedAdminSession(old, revision);
+    const oldLearner = p.a.bindUatSession(old, revision);
+    const seen = [], removed = [];
+    p.a.subscribeSessionRevision(() => seen.push([p.a.getSessionRevision(), p.a.getToken()]));
+    const remove = p.storage.removeItem, write = p.storage.setItem;
+    p.storage.removeItem = key => {
+      removed.push(key);
+      // Cleanup itself can also fail; the bearer may remain physically stored.
+      if (key === failedKey) throw Error("synthetic blocked remove");
+      return remove(key);
+    };
+    if (operation === "storeToken") {
+      p.storage.setItem = (key, value) => {
+        if (key === failedKey) throw Error("synthetic blocked write");
+        return write(key, value);
+      };
+    }
+    assert.throws(() => p.a[operation](bearer), /synthetic blocked (remove|write)/);
+    assert.deepEqual(seen, [[revision + 1, null]]);
+    assert.ok(removed.includes("access_token") && removed.includes("kiarolabs_token") &&
+      removed.includes("token") && removed.includes("kiarolabs_user_email") &&
+      removed.includes("kiarolabs_user_role"));
+    assert.notEqual(p.storage.getItem(failedKey), null);
+    assert.equal(p.a.getToken(), null);
+    assert.equal(p.a.isAuthenticated(), false);
+    assert.equal(p.b.isAdmin(), false);
+    assert.equal(oldAdmin.isCurrent(), false);
+    assert.equal(oldLearner.isCurrent(), false);
+    for (const candidate of [old, bearer]) {
+      assert.equal(await p.b.verifyAdminSession(candidate, async () => assert.fail("no identity request")), false);
+    }
+    // A cross-tab write/clear cannot promote a quarantined storage lifetime.
+    p.dispatchStorage("access_token", old);
+    p.dispatchStorage(null, null);
+    p.dispatchStorage("token", bearer);
+    assert.equal(p.a.getToken(), null);
+    assert.equal(await p.b.verifyAdminSession(bearer, async () => assert.fail("no identity request")), false);
+    repair++;
+    // Repair storage, authenticate a new verified student, and ensure the
+    // previous admin/learner guards stay revoked even if the token is reused.
+    p.storage.removeItem = remove; p.storage.setItem = write;
+    const fresh = await p.b.authenticateUatPersona(email, "test-only", signin, async () => identity("student"));
+    assert.equal(fresh.identity.role, "student");
+    assert.equal(p.a.getToken(), bearer); assert.equal(p.b.isAdmin(), false);
+    assert.equal(oldAdmin.isCurrent(), false); assert.equal(oldLearner.isCurrent(), false);
+    p.a.logout(); assertCleared(p);
+    p.dispatchStorage("access_token", old);
+    assert.equal(p.a.getToken(), old); // Normal post-clean-logout cross-tab behavior.
+    assert.equal(p.b.isAdmin(), false); repair++;
+  }
+}
+
+// Failed store with successful cleanup still cannot be repromoted by events;
+// a subsequent successful explicit store restores legacy compatibility.
+{
+  const p = await load(patched); seed(p);
+  const write = p.storage.setItem;
+  p.storage.setItem = (key, value) => {
+    if (key === "kiarolabs_token") throw Error("synthetic blocked write");
+    return write(key, value);
+  };
+  assert.throws(() => p.a.storeToken(bearer), /blocked write/);
+  assertCleared(p);
+  p.dispatchStorage("access_token", bearer); assert.equal(p.a.getToken(), null);
+  p.storage.setItem = write; p.a.storeToken(bearer);
+  assert.equal(p.a.getToken(), bearer); assert.equal(p.b.isAdmin(), false);
+  repair++;
+}
+
+// A contradiction in an already verified identity must revoke even when
+// physical removal fails; a fresh /me may not authorize the leftover bearer.
+{
+  const p = await load(patched); seed(p);
+  const token = p.a.getToken();
+  assert.equal(await p.b.verifyAdminSession(token, async () => identity("admin")), true);
+  p.storage.removeItem = () => { throw Error("synthetic blocked remove"); };
+  assert.equal(await p.b.verifyUatSessionIdentity(token, async () => identity("student")), null);
+  assert.equal(p.a.getToken(), null); assert.equal(p.b.isAdmin(), false);
+  assert.equal(await p.b.verifyAdminSession(token, async () => assert.fail("no identity request")), false);
+  repair++;
 }
 
 // Delayed stale /me response after a cross-tab token ABA must not authorize.

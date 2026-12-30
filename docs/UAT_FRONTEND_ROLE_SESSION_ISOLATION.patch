@@ -1,11 +1,15 @@
 --- a/src/lib/auth.ts
 +++ b/src/lib/auth.ts
-@@ -1,24 +1,68 @@
+@@ -1,24 +1,94 @@
  const PRIMARY_TOKEN_KEY = "access_token";
  const LEGACY_TOKEN_KEYS = ["kiarolabs_token", "token"] as const;
  
 +// Invalidate outstanding identity checks whenever the active session changes.
 +let sessionRevision = 0;
++// If a storage mutation fails, never reuse a stale/partially written bearer
++// in this running tab. A successful explicit store or complete logout can
++// restore storage use; storage events alone cannot clear a failed mutation.
++let storageQuarantined = false;
 +const sessionListeners = new Set<() => void>();
 +export function getSessionRevision(): number { return sessionRevision; }
 +export function subscribeSessionRevision(listener: () => void): () => void {
@@ -31,13 +35,35 @@
 +  });
 +}
 +
++function removeStoredSession() {
++  let failed = false;
++  let firstError: unknown;
++  for (const key of [PRIMARY_TOKEN_KEY, ...LEGACY_TOKEN_KEYS]) {
++    try { localStorage.removeItem(key); }
++    catch (error) {
++      if (!failed) firstError = error;
++      failed = true;
++    }
++  }
++  try { localStorage.removeItem("kiarolabs_user_email"); } catch {}
++  try { localStorage.removeItem("kiarolabs_user_role"); } catch {}
++  if (failed) throw firstError;
++}
++
  export function storeToken(token: string) {
 -  localStorage.setItem(PRIMARY_TOKEN_KEY, token);
 -  LEGACY_TOKEN_KEYS.forEach((key) => localStorage.setItem(key, token));
 +  sessionRevision++;
++  storageQuarantined = true;
 +  try {
 +    localStorage.setItem(PRIMARY_TOKEN_KEY, token);
 +    LEGACY_TOKEN_KEYS.forEach((key) => localStorage.setItem(key, token));
++    storageQuarantined = false;
++  } catch (error) {
++    // Cleanup every alias even if one fails. Preserve the original failure
++    // and quarantine rather than promoting an incomplete sign-in.
++    try { removeStoredSession(); } catch {}
++    throw error;
 +  } finally { publishSessionRevision(); }
  }
  
@@ -47,6 +73,7 @@
 -    LEGACY_TOKEN_KEYS.map((key) => localStorage.getItem(key)).find(Boolean) ??
 -    null
 -  );
++  if (storageQuarantined) return null;
 +  try {
 +    return (
 +      localStorage.getItem(PRIMARY_TOKEN_KEY) ??
@@ -71,11 +98,10 @@
 -  try { localStorage.removeItem("kiarolabs_user_email"); } catch {}
 -  try { localStorage.removeItem("kiarolabs_user_role"); } catch {}
 +  sessionRevision++;
++  storageQuarantined = true;
 +  try {
-+    localStorage.removeItem(PRIMARY_TOKEN_KEY);
-+    LEGACY_TOKEN_KEYS.forEach((key) => localStorage.removeItem(key));
-+    try { localStorage.removeItem("kiarolabs_user_email"); } catch {}
-+    try { localStorage.removeItem("kiarolabs_user_role"); } catch {}
++    removeStoredSession();
++    storageQuarantined = false;
 +  } finally { publishSessionRevision(); }
  }
  
