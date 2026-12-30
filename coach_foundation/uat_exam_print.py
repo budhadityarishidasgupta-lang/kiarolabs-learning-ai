@@ -402,6 +402,44 @@ def _verify_print_layout(page, document: ExamPrintDocument, lines: list[str]) ->
             text_index == len(lines) == len(placements) and stroke_index == len(strokes))
 
 
+def _verify_internal_object_frames(data: bytes, offset: int, trailer_end: int, pages: int) -> None:
+    """Reject unindexed gaps and objects in the current invariant PDF renderer.
+
+    The inspected ReportLab format has a fixed header, six fixed objects plus
+    two per page, sequential generation-zero offsets, and one classic xref
+    and trailer. A PDF reader can ignore unindexed bytes while exposing the
+    expected text and layout. Bind the raw envelope as well as parsed content.
+    This narrow check is not a general PDF sanitizer or an external upload
+    contract; a renderer-format change must be independently reviewed.
+    """
+    header = b"%PDF-1.3\n%\x93\x8c\x8b\x9e ReportLab Generated PDF document (opensource)\n"
+    count = 6 + 2 * pages
+    # Match the exact observed table/trailer shape, not PDF parser repair.
+    # The invariant writer repeats the same 32-hex document identifier.
+    table = re.fullmatch(
+        rb"xref\n0 " + str(count + 1).encode("ascii") + rb"\n0000000000 65535 f \n"
+        rb"((?:[0-9]{10} 00000 n \n)+)trailer\n<<\n/ID \n"
+        rb"\[<([0-9a-f]{32})><\2>\]\n"
+        rb"% ReportLab generated PDF document -- digest \(opensource\)\n\n"
+        rb"/Info [0-9]{1,2} 0 R\n/Root [0-9]{1,2} 0 R\n/Size "
+        + str(count + 1).encode("ascii") + rb"\n>>",
+        data[offset:trailer_end],
+    )
+    if not data.startswith(header) or table is None:
+        raise FixtureError("unexpected print object framing")
+    offsets = tuple(int(line[:10]) for line in table.group(1).splitlines())
+    if (len(offsets) != count or offsets[0] != len(header)
+            or any(not 0 < start < end <= offset
+                   for start, end in zip(offsets, (*offsets[1:], offset), strict=True))):
+        raise FixtureError("unexpected print object framing")
+    for number, (start, end) in enumerate(zip(offsets, (*offsets[1:], offset), strict=True), 1):
+        block = data[start:end]
+        if (not block.startswith(f"{number} 0 obj\n".encode("ascii"))
+                or not block.endswith(b"\nendobj\n")
+                or block.count(b"\nendobj\n") != 1):
+            raise FixtureError("unexpected print object framing")
+
+
 def review_admin_fraction_pdf(
     subject: Subject, course_id: str, lesson_id: str, question_ids: tuple[str, ...],
     document: ExamPrintDocument, data: bytes, *, enabled: bool = False,
@@ -447,6 +485,9 @@ def review_admin_fraction_pdf(
     offset = int(framing.group(1))
     if offset >= framing.start() or data[offset:offset + 5] != b"xref\n":
         raise FixtureError("unexpected print file framing")
+    pages = ((len(question_ids) + 4) // 5
+             if document is ExamPrintDocument.STUDENT_PAPER else 1)
+    _verify_internal_object_frames(data, offset, framing.start(), pages)
     lesson = load_recovered_lesson(subject, lesson_id)
     require_current_admin()
     items = tuple(lesson.question(q) for q in question_ids)

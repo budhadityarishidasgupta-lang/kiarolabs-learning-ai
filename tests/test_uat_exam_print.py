@@ -253,11 +253,26 @@ class LocalPdfProofTests(unittest.TestCase):
             self.assertEqual(re.findall(r"FRAC_Q\d+", key_text), list(ids))
 
 
-# Framing-only synthetic bytes for dependency-order probes: these are not a
-# valid document and contain no curriculum. They pass only the new raw framing
-# boundary, so source/optional parser failures remain independently exercised.
-_FRAMED_PROBE = (b"%PDF-1.3\nxref\n0 1\n0000000000 65535 f \ntrailer\n"
-                 b"<< /Size 1 >>\nstartxref\n9\n%%EOF\n")
+# Framing-only synthetic bytes for dependency-order probes: not a real PDF
+# and no curriculum. Match the observed ten-object/two-page raw envelope so
+# fixture integrity and unavailable optional parser still have distinct tests.
+def _framing_only_probe():
+    data = b"%PDF-1.3\n%\x93\x8c\x8b\x9e ReportLab Generated PDF document (opensource)\n"
+    offsets = []
+    for number in range(1, 11):
+        offsets.append(len(data))
+        data += f"{number} 0 obj\n<< >>\nendobj\n".encode("ascii")
+    xref = len(data)
+    data += b"xref\n0 11\n0000000000 65535 f \n"
+    data += b"".join(f"{offset:010d} 00000 n \n".encode("ascii") for offset in offsets)
+    digest = b"0" * 32
+    return (data + b"trailer\n<<\n/ID \n[<" + digest + b"><" + digest + b">]\n"
+            b"% ReportLab generated PDF document -- digest (opensource)\n\n"
+            b"/Info 7 0 R\n/Root 6 0 R\n/Size 11\n>>\nstartxref\n"
+            + str(xref).encode("ascii") + b"\n%%EOF\n")
+
+
+_FRAMED_PROBE = _framing_only_probe()
 
 
 class AdminPrintBoundaryTests(unittest.TestCase):
@@ -403,6 +418,52 @@ class AdminPrintReviewTests(unittest.TestCase):
                     read.assert_not_called()
                     parser.assert_not_called()
                     auth.assert_called_once_with(Subject.MATHS, "qc-course", "4", ids, doc)
+
+    def test_hidden_unindexed_object_gaps_and_noncanonical_table_are_denied(self):
+        def insert_before_xref(data, xref, where, payload):
+            # Preserve the reader-visible document with correctly shifted
+            # xref offsets and startxref. No real answer or private data.
+            def adjust(match):
+                offset = int(match.group(1))
+                shifted = offset + (len(payload) if offset >= where else 0)
+                return f"{shifted:010d} 00000 n \n".encode("ascii")
+            trailer = re.sub(rb"(?m)^([0-9]{10}) 00000 n \n", adjust, data[xref:])
+            trailer = re.sub(rb"\nstartxref\n[0-9]+\n%%EOF\n\Z",
+                             b"\nstartxref\n" + str(xref + len(payload)).encode("ascii")
+                             + b"\n%%EOF\n", trailer)
+            return data[:where] + payload + data[where:xref] + trailer
+
+        marker = b"% SYNTHETIC_UNINDEXED_MARKER\n"
+        for doc in ExamPrintDocument:
+            for ids in (IDS[:1], IDS):
+                data = self.render(doc, ids)
+                self.assertEqual(self.review(doc, data, ids).question_count, len(ids))
+                xref = int(re.search(rb"\nstartxref\n([0-9]+)\n%%EOF\n\Z", data).group(1))
+                trailer = data.index(b"trailer\n", xref)
+                info = data.index(b"/Info ", trailer)
+                first = data.index(b"1 0 obj\n")
+                second = data.index(b"2 0 obj\n")
+                cases = (
+                    insert_before_xref(data, xref, xref, marker),
+                    insert_before_xref(data, xref, xref, b"99 0 obj\n(SYNTHETIC_MARKER)\nendobj\n"),
+                    insert_before_xref(data, xref, second, marker),
+                    insert_before_xref(data, xref, first, marker),
+                    data[:trailer] + marker + data[trailer:],
+                    data[:info] + marker + data[info:],
+                    data[:xref] + data[xref:].replace(b"0000000000 65535 f ", b"0000000000 00000 f ", 1),
+                    data[:xref] + re.sub(rb"(?m)^[0-9]{10} 00000 n \n",
+                                         b"0000000001 00000 n \n", data[xref:], count=1),
+                )
+                for tampered in cases:
+                    auth = Mock(return_value=True)
+                    with self.subTest(doc=doc, count=len(ids), size=len(tampered)), patch(
+                        "coach_foundation.uat_exam_print.load_recovered_lesson"
+                    ) as read, patch("coach_foundation.uat_exam_print._review_pdf_reader") as parser:
+                        with self.assertRaisesRegex(FixtureError, "^unexpected print object framing$"):
+                            self.review(doc, tampered, ids, auth)
+                        read.assert_not_called()
+                        parser.assert_not_called()
+                        auth.assert_called_once_with(Subject.MATHS, "qc-course", "4", ids, doc)
 
     def test_extractable_but_unreadable_print_layout_is_rejected(self):
         from coach_foundation import uat_exam_print as module

@@ -538,6 +538,19 @@ def _admin_print_review(lessons) -> int:
                                                              authorize_admin=decision), AdminPrintReviewDenied)
             cases += 1
             _require(read.call_count == parser.call_count == 0)
+        # An ignored raw gap can hide data while the parsed text and layout
+        # stay identical. Use only a synthetic marker and adjust startxref.
+        end = data.rindex(b"\nstartxref\n")
+        xref = int(data[end + len(b"\nstartxref\n"):].splitlines()[0])
+        marker = b"% SYNTHETIC_UNINDEXED_MARKER\n"
+        damaged_frame = (data[:xref] + marker + data[xref:end] + b"\nstartxref\n"
+                         + str(xref + len(marker)).encode("ascii") + b"\n%%EOF\n")
+        with patch("coach_foundation.uat_exam_print.load_recovered_lesson") as read, \
+             patch("coach_foundation.uat_exam_print._review_pdf_reader") as parser:
+            _expect_denied(lambda: review_admin_fraction_pdf(*scope, damaged_frame, enabled=True,
+                                                             authorize_admin=decision), FixtureError)
+            _require(read.call_count == parser.call_count == 0)
+        cases += 1
         # Exact text alone cannot establish that the document is printable.
         from coach_foundation import uat_exam_print as print_module
         renderer_name = ("_render_paper" if document is ExamPrintDocument.STUDENT_PAPER else "_render_key")
@@ -640,7 +653,7 @@ def run_offline_acceptance() -> dict:
             ("maths_csv_preview", _maths_csv_preview, 10, "Exact Maths source rows; required topic/difficulty headers omitted; upload disallowed."),
             ("admin_csv_review", _admin_csv_review, 18, "Current exact admin scope before source read, inspection and delivery; revoked or malformed decision denies; non-publishable summary only."),
             ("maths_print", _maths_print, 3, "Exact approved question/choice text and independently recalculated key in separate A4 PDFs; visual QC remains separate."),
-            ("admin_print_review", _admin_print_review, 20, "Current exact admin scope before source read, PDF parse and delivery for each document; off-page layouts denied; non-publishable summary only."),
+            ("admin_print_review", _admin_print_review, 22, "Current exact admin scope before source read, PDF parse and delivery for each document; off-page layouts denied; non-publishable summary only."),
             ("teacher_denials", _teacher_denials, 33, "Denied before fixture read/render; synthetic scope probes only."),
         ):
             checks.append(_run_check(name, test, lessons, expected_count, evidence))
