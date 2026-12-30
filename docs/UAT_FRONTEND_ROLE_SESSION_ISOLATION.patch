@@ -501,10 +501,11 @@
            <TabsContent value="grammar"><GrammarTab /></TabsContent>
 -          <TabsContent value="curriculum"><CurriculumAdminTab /></TabsContent>
 -          <TabsContent value="ingestion"><ContentIngestionTab /></TabsContent>
+-          <TabsContent value="manage"><ManagePrintablePapersTab /></TabsContent>
+-          <TabsContent value="users"><UsersTab /></TabsContent>
 +          <TabsContent value="curriculum"><CurriculumAdminTab key={verified.revision} session={verified} /></TabsContent>
 +          <TabsContent value="ingestion"><ContentIngestionTab key={verified.revision} session={verified} /></TabsContent>
-           <TabsContent value="manage"><ManagePrintablePapersTab /></TabsContent>
--          <TabsContent value="users"><UsersTab /></TabsContent>
++          <TabsContent value="manage"><ManagePrintablePapersTab key={verified.revision} session={verified} /></TabsContent>
 +          <TabsContent value="users"><UsersTab session={verified} /></TabsContent>
            <TabsContent value="purchases"><PurchaseEventsTab /></TabsContent>
 -          <TabsContent value="branding"><BrandingGenerationTab /></TabsContent>
@@ -9991,3 +9992,464 @@ diff --git a/src/components/PrintablePapersPreview.tsx b/src/components/Printabl
          </div>
        </div>
    );
+--- a/src/components/admin/ManagePrintablePapersTab.tsx
++++ b/src/components/admin/ManagePrintablePapersTab.tsx
+@@ -1,4 +1,4 @@
+-import { useState, useEffect, useRef, useMemo, useCallback } from "react";
++import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from "react";
+ import { Card, CardHeader, CardTitle, CardContent, CardDescription } from "@/components/ui/card";
+ import { Button } from "@/components/ui/button";
+ import { Input } from "@/components/ui/input";
+@@ -10,6 +10,7 @@
+   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter, DialogClose,
+ } from "@/components/ui/dialog";
+ import { API_BASE, apiFetch } from "@/lib/api";
++import { bindVerifiedAdminSession } from "@/lib/access";
+ import { toast } from "sonner";
+ import {
+   Loader2, FileText, KeyRound, Trash2, AlertTriangle, CheckCircle, RefreshCw, Eye,
+@@ -81,11 +82,6 @@
+     ? `${API_BASE}/admin/verbal-reasoning/printable/answers/update`
+     : `${API_BASE}/admin/ingestion/maths/answer-key`;
+ 
+-const deleteEndpoint = (subject: PrintableSubject) =>
+-  subject === "verbal-reasoning"
+-    ? `${API_BASE}/admin/verbal-reasoning/printable/delete`
+-    : `${API_BASE}/admin/math/printable/delete`;
+-
+ const normalizeAnswer = (val: string) => {
+   const trimmed = val.trim();
+   if (/^[a-zA-Z]+$/.test(trimmed)) return trimmed.toUpperCase();
+@@ -118,18 +114,25 @@
+   }
+ };
+ 
+-export const ManagePrintablePapersTab = () => {
++type SubjectScope = { subject: PrintableSubject };
++type PaperScope = { subjectScope: SubjectScope; paperCode: string };
++
++export const ManagePrintablePapersTab = ({ session }: { session: { token: string; revision: number } }) => {
++  const guard = useMemo(() => bindVerifiedAdminSession(session.token, session.revision),
++    [session.token, session.revision]);
+   const [subject, setSubject] = useState<PrintableSubject>("maths");
+-  const [papers, setPapers] = useState<PrintablePaper[]>([]);
++  const [paperList, setPapers] = useState<PrintablePaper[]>([]);
++  const [papersScope, setPapersScope] = useState<SubjectScope | null>(null);
+   const [loadingPapers, setLoadingPapers] = useState(true);
+   const [paperCode, setPaperCode] = useState("");
+ 
+   // Meta
+-  const [meta, setMeta] = useState<{
++  const [paperMeta, setMeta] = useState<{
+     questions: number;
+     answers: number;
+     ready?: boolean;
+   } | null>(null);
++  const [metaScope, setMetaScope] = useState<PaperScope | null>(null);
+   const [loadingMeta, setLoadingMeta] = useState(false);
+   const [metaError, setMetaError] = useState<string | null>(null);
+ 
+@@ -140,22 +143,66 @@
+ 
+   // Answer key edit
+   const [editingKey, setEditingKey] = useState(false);
++  const [answerScope, setAnswerScope] = useState<PaperScope | null>(null);
+   const [answers, setAnswers] = useState<string[]>([]);
+   const [savingKey, setSavingKey] = useState(false);
+   const [saveError, setSaveError] = useState<string | null>(null);
+   const answerRefs = useRef<Array<HTMLInputElement | null>>([]);
+ 
+-  // Delete
+-  const [confirmDelete, setConfirmDelete] = useState(false);
+-  const [deleting, setDeleting] = useState(false);
++  // Scope identities change on each visit, including subject/paper A -> B -> A.
++  const subjectScope = useMemo<SubjectScope>(() => ({ subject }), [subject, guard]);
++  const paperScope = useMemo<PaperScope>(() => ({ subjectScope, paperCode }), [subjectScope, paperCode]);
++  const mountedRef = useRef(false);
++  const subjectScopeRef = useRef<SubjectScope | null>(null);
++  const paperScopeRef = useRef<PaperScope | null>(null);
++  const papers = papersScope === subjectScope ? paperList : [];
++  const meta = metaScope === paperScope ? paperMeta : null;
++
++  useLayoutEffect(() => {
++    mountedRef.current = true;
++    return () => { mountedRef.current = false; };
++  }, [guard]);
++  useLayoutEffect(() => {
++    subjectScopeRef.current = subjectScope;
++    setPapersScope(null);
++    setLoadingPapers(true);
++    return () => { subjectScopeRef.current = null; };
++  }, [subjectScope]);
++  useLayoutEffect(() => {
++    paperScopeRef.current = paperScope;
++    setMetaScope(null);
++    setMeta(null);
++    setLoadingMeta(false);
++    setMetaError(null);
++    setQuestions(null);
++    setLoadingQuestions(false);
++    setShowQuestions(false);
++    setEditingKey(false);
++    setAnswerScope(null);
++    setAnswers([]);
++    setSavingKey(false);
++    setSaveError(null);
++    return () => { paperScopeRef.current = null; };
++  }, [paperScope]);
++
++  const isMountedSession = () => mountedRef.current && guard.isCurrent();
++  const isSubjectCurrent = () => isMountedSession() && subjectScopeRef.current === subjectScope;
++  const isPaperCurrent = () => isSubjectCurrent() && paperScopeRef.current === paperScope && !!paperCode;
++  const hasSelectedPaper = () => isPaperCurrent() && papersScope === subjectScope &&
++    papers.some((paper) => paper.paper_code === paperCode);
++  const hasCurrentMeta = () => hasSelectedPaper() && metaScope === paperScope && !!meta;
++  const canEditAnswers = () => hasCurrentMeta() && answerScope === paperScope && editingKey;
+ 
+   // Fetch papers (with counts where available)
+   const fetchPapers = useCallback(async () => {
++    if (!isSubjectCurrent()) return;
+     setLoadingPapers(true);
+     try {
+       const res = await apiFetch(getPapersEndpoint(subject));
++      if (!isSubjectCurrent()) return;
+       if (!res.ok) throw new Error();
+       const data = await res.json();
++      if (!isSubjectCurrent()) return;
+       const list: PrintablePaper[] = Array.isArray(data)
+         ? data
+             .map((p: any) => ({
+@@ -176,39 +223,32 @@
+             .filter((p) => p.paper_code)
+         : [];
+       setPapers(list);
++      setPapersScope(subjectScope);
+     } catch {
+-      toast.error("Could not load papers");
++      if (isSubjectCurrent()) toast.error("Could not load papers");
+     } finally {
+-      setLoadingPapers(false);
++      if (isSubjectCurrent()) setLoadingPapers(false);
+     }
+-  }, [subject]);
++  }, [subjectScope]);
+ 
+   useEffect(() => { fetchPapers(); }, [fetchPapers]);
+ 
+-  // Reset state when paper changes
+-  useEffect(() => {
+-    setMeta(null);
+-    setMetaError(null);
+-    setQuestions(null);
+-    setShowQuestions(false);
+-    setEditingKey(false);
+-    setAnswers([]);
+-    setSaveError(null);
+-  }, [paperCode, subject]);
+-
+   // Fetch meta when paper selected
+   const fetchMeta = useCallback(async (code: string) => {
++    if (!isPaperCurrent() || code !== paperCode) return;
+     setLoadingMeta(true);
+     setMetaError(null);
+     try {
+       const res = await apiFetch(
+         getMetaEndpoint(subject, code),
+       );
++      if (!isPaperCurrent()) return;
+       if (!res.ok) {
+         const body = await res.json().catch(() => ({}));
+         throw new Error(body?.detail || `Could not load paper details (${res.status})`);
+       }
+       const data: MetaResponse = await res.json();
++      if (!isPaperCurrent()) return;
+       const qCount = Number(data?.question_count ?? data?.questions_count ?? data?.count ?? 0);
+       const aCount = Number(data?.answer_count ?? data?.answers_count ?? 0);
+       setMeta({
+@@ -216,15 +256,18 @@
+         answers: aCount,
+         ready: typeof data?.ready === "boolean" ? data.ready : undefined,
+       });
++      setMetaScope(paperScope);
+     } catch (e) {
+-      setMeta({ questions: 0, answers: 0 });
++      if (!isPaperCurrent()) return;
++      setMeta(null);
++      setMetaScope(null);
+       const msg = e instanceof Error ? mapAdminError(e.message, "Could not load paper details") : "Could not load paper details";
+       setMetaError(msg);
+       toast.error(msg);
+     } finally {
+-      setLoadingMeta(false);
++      if (isPaperCurrent()) setLoadingMeta(false);
+     }
+-  }, [subject]);
++  }, [paperScope]);
+ 
+   useEffect(() => {
+     if (paperCode) fetchMeta(paperCode);
+@@ -232,7 +275,7 @@
+ 
+   // View questions
+   const handleViewQuestions = async () => {
+-    if (!paperCode) return;
++    if (!hasCurrentMeta() || !meta || meta.questions === 0) return;
+     setShowQuestions(true);
+     if (questions) return;
+     setLoadingQuestions(true);
+@@ -240,11 +283,13 @@
+       const res = await apiFetch(
+         getQuestionsEndpoint(subject, paperCode),
+       );
++      if (!isPaperCurrent()) return;
+       if (!res.ok) {
+         const body = await res.json().catch(() => ({}));
+         throw new Error(body?.detail || "Could not load questions");
+       }
+       const data = await res.json();
++      if (!isPaperCurrent()) return;
+       const list: QuestionItem[] = Array.isArray(data)
+         ? data
+         : Array.isArray(data?.questions)
+@@ -252,40 +297,46 @@
+           : [];
+       setQuestions(list);
+     } catch (e) {
++      if (!isPaperCurrent()) return;
+       const msg = e instanceof Error ? mapAdminError(e.message, "Could not load questions") : "Could not load questions";
+       toast.error(msg);
+       setQuestions([]);
+     } finally {
+-      setLoadingQuestions(false);
++      if (isPaperCurrent()) setLoadingQuestions(false);
+     }
+   };
+ 
+   // Edit answer key — initialize blank inputs sized to question count
+   const handleEditAnswers = async () => {
+-    if (!paperCode || !meta || meta.questions === 0) return;
++    if (!hasCurrentMeta() || !meta || meta.questions === 0) return;
+     setSaveError(null);
++    setEditingKey(false);
++    setAnswerScope(null);
+     try {
+-      const res = await apiFetch(
+-        getAnswersEndpoint(subject, paperCode),
+-      );
+-      if (res.ok) {
+-        const data = await res.json().catch(() => null);
+-        const existing: string[] = Array.isArray(data?.answers)
+-          ? data.answers.map((a: any) =>
+-              typeof a === "object" && a !== null && "correct_answer" in a
+-                ? String((a as { correct_answer: unknown }).correct_answer ?? "")
+-                : String(a ?? "")
+-            )
+-          : [];
+-        const seeded = Array(meta.questions).fill("").map((_, i) => existing[i] ?? "");
+-        setAnswers(seeded);
+-      } else {
+-        setAnswers(Array(meta.questions).fill(""));
++      const res = await apiFetch(getAnswersEndpoint(subject, paperCode));
++      if (!isPaperCurrent()) return;
++      if (!res.ok) throw new Error("Could not load answer key");
++      const data = await res.json().catch(() => null);
++      if (!isPaperCurrent()) return;
++      if (!Array.isArray(data?.answers) || data.answers.length > meta.questions) {
++        throw new Error("Invalid answer key response");
+       }
+-    } catch {
+-      setAnswers(Array(meta.questions).fill(""));
++      const existing: string[] = data.answers.map((a: any) =>
++        typeof a === "object" && a !== null && "correct_answer" in a
++          ? String((a as { correct_answer: unknown }).correct_answer ?? "")
++          : String(a ?? "")
++      );
++      const seeded = Array(meta.questions).fill("").map((_, i) => existing[i] ?? "");
++      setAnswers(seeded);
++      setAnswerScope(paperScope);
++      setEditingKey(true);
++    } catch (e) {
++      if (!isPaperCurrent()) return;
++      setAnswers([]);
++      const msg = e instanceof Error ? mapAdminError(e.message, "Could not load answer key") : "Could not load answer key";
++      setSaveError(msg);
++      toast.error(msg);
+     }
+-    setEditingKey(true);
+   };
+ 
+   const filledCount = useMemo(
+@@ -294,6 +345,7 @@
+   );
+ 
+   const updateAnswer = (idx: number, val: string) => {
++    if (!canEditAnswers() || idx < 0 || idx >= answers.length) return;
+     setAnswers((prev) => {
+       const next = [...prev];
+       next[idx] = val;
+@@ -304,7 +356,7 @@
+   const countMatches = meta && filledCount === meta.questions;
+ 
+   const saveAnswers = async () => {
+-    if (!paperCode || !meta) return;
++    if (!canEditAnswers() || !meta) return;
+     setSaveError(null);
+     const normalized = answers.map(normalizeAnswer);
+     const emptyIdx = normalized.findIndex((a) => a.length === 0);
+@@ -337,45 +389,31 @@
+             : { paper_code: paperCode, answers: normalized }
+         ),
+       });
++      if (!isPaperCurrent()) return;
+       if (!res.ok) {
+         const body = await res.json().catch(() => ({}));
+         throw new Error(body?.detail || `Failed (${res.status})`);
+       }
+       toast.success("Answer key saved successfully");
+       setEditingKey(false);
++      setAnswerScope(null);
+       fetchMeta(paperCode);
+       fetchPapers();
+     } catch (e) {
++      if (!isPaperCurrent()) return;
+       const msg = e instanceof Error ? mapAdminError(e.message, "Failed to save answer key") : "Failed to save answer key";
+       setSaveError(msg);
+       toast.error(msg);
+     } finally {
+-      setSavingKey(false);
++      if (isPaperCurrent()) setSavingKey(false);
+     }
+   };
+ 
+-  const deletePaper = async () => {
+-    if (!paperCode) return;
+-    setDeleting(true);
+-      try {
+-        const res = await apiFetch(deleteEndpoint(subject), {
+-          method: "POST",
+-          body: JSON.stringify({ paper_code: paperCode }),
+-        });
+-      if (!res.ok) {
+-        const body = await res.json().catch(() => ({}));
+-        throw new Error(body?.detail || `Failed (${res.status})`);
+-      }
+-      toast.success("Paper deleted");
+-      setConfirmDelete(false);
+-      setPaperCode("");
+-      fetchPapers();
+-    } catch (e) {
+-      const msg = e instanceof Error ? mapAdminError(e.message, "Failed to delete paper") : "Failed to delete paper";
+-      toast.error(msg);
+-    } finally {
+-      setDeleting(false);
+-    }
++  // The existing delete endpoint is not verified to preserve append-only
++  // attempts. No destructive request is permitted in isolated UAT.
++  const deletePaper = () => {
++    if (!isPaperCurrent()) return;
++    toast.error("Paper deletion is disabled in isolated UAT: attempt retention is unverified.");
+   };
+ 
+   // Status info per paper (from list) — fallback to current meta when same paper
+@@ -422,6 +460,7 @@
+               <Select
+                 value={subject}
+                 onValueChange={(value: PrintableSubject) => {
++                  if (!isSubjectCurrent()) return;
+                   setSubject(value);
+                   setPaperCode("");
+                 }}
+@@ -438,7 +477,9 @@
+ 
+             <div className="space-y-2">
+               <Label className="text-xs">Select {subjectLabel(subject)} Paper</Label>
+-              <Select value={paperCode} onValueChange={setPaperCode} disabled={loadingPapers}>
++              <Select value={paperCode} onValueChange={(value) => {
++                if (isSubjectCurrent() && papersScope === subjectScope && papers.some(p => p.paper_code === value)) setPaperCode(value);
++              }} disabled={loadingPapers || papersScope !== subjectScope}>
+               <SelectTrigger className="h-9 text-sm">
+                 <SelectValue placeholder={loadingPapers ? "Loading papers…" : "Choose a paper"} />
+               </SelectTrigger>
+@@ -563,14 +604,16 @@
+                   variant="outline"
+                   size="sm"
+                   className="gap-1.5 text-xs h-9 text-destructive border-destructive/30 hover:bg-destructive/5 hover:text-destructive ml-auto"
+-                  onClick={() => setConfirmDelete(true)}
++                  onClick={deletePaper}
++                  disabled
++                  title="Deletion disabled in isolated UAT until attempt retention is verified"
+                 >
+-                  <Trash2 size={14} /> Delete Paper
++                  <Trash2 size={14} /> Delete unavailable in UAT
+                 </Button>
+               </div>
+ 
+               {/* Inline answer-key editor */}
+-              {editingKey && meta && meta.questions > 0 && (
++              {editingKey && answerScope === paperScope && meta && meta.questions > 0 && (
+                 <div className="border-t border-border pt-4 mt-2 space-y-3">
+                   <div className="flex items-start justify-between gap-2">
+                     <div>
+@@ -646,7 +689,7 @@
+                       variant="ghost"
+                       size="sm"
+                       className="text-xs h-9"
+-                      onClick={() => { setEditingKey(false); setSaveError(null); }}
++                      onClick={() => { if (!isPaperCurrent()) return; setEditingKey(false); setAnswerScope(null); setSaveError(null); }}
+                       disabled={savingKey}
+                     >
+                       Cancel
+@@ -660,7 +703,7 @@
+       </Card>
+ 
+       {/* Questions viewer dialog */}
+-      <Dialog open={showQuestions} onOpenChange={setShowQuestions}>
++      <Dialog open={showQuestions && metaScope === paperScope} onOpenChange={(open) => { if (isPaperCurrent()) setShowQuestions(open); }}>
+         <DialogContent className="max-w-2xl">
+           <DialogHeader>
+             <DialogTitle className="text-base">
+@@ -706,43 +749,7 @@
+         </DialogContent>
+       </Dialog>
+ 
+-      {/* Delete confirm dialog */}
+-      <Dialog open={confirmDelete} onOpenChange={setConfirmDelete}>
+-        <DialogContent className="max-w-sm">
+-          <DialogHeader>
+-            <DialogTitle className="text-base flex items-center gap-2">
+-              <AlertTriangle size={16} className="text-destructive" /> Delete paper?
+-            </DialogTitle>
+-            <DialogDescription className="text-sm">
+-              Are you sure you want to delete <span className="font-semibold text-foreground">{paperCode}</span>?
+-              This will remove its questions and answer key. This cannot be undone.
+-            </DialogDescription>
+-          </DialogHeader>
+-          <DialogFooter className="gap-2">
+-            <Button
+-              variant="ghost"
+-              size="sm"
+-              className="text-xs h-9"
+-              onClick={() => setConfirmDelete(false)}
+-              disabled={deleting}
+-            >
+-              Cancel
+-            </Button>
+-            <Button
+-              size="sm"
+-              className="text-xs h-9 gap-1.5 bg-destructive text-destructive-foreground hover:bg-destructive/90"
+-              onClick={deletePaper}
+-              disabled={deleting}
+-            >
+-              {deleting ? (
+-                <><Loader2 size={14} className="animate-spin" /> Deleting…</>
+-              ) : (
+-                <><Trash2 size={14} /> Delete</>
+-              )}
+-            </Button>
+-          </DialogFooter>
+-        </DialogContent>
+-      </Dialog>
++
+     </div>
+   );
+ };

@@ -11,13 +11,14 @@ import { stripTypeScriptTypes } from "node:module";
 import vm from "node:vm";
 
 const pins = {
+  "src/components/admin/ManagePrintablePapersTab.tsx": ["61294a1bc24857bacb9bda39dfbaef368b41b858", "b7c27b046f7484af0c0c35b1d6e423da9a0de5af"],
   "src/components/admin/ContentIngestionTab.tsx": ["fd145df0afd3a2bb8b567a413b12476b642d9cec", "8346a75ed4e333d8a382a4e7edd58e670d311a4e"],
   "src/components/admin/CurriculumAdminTab.tsx": ["2e034a870041139dcaa4458e247b57789b603630", "aba3b14cae0e125afb627e3feb1a5fd5b06400f8"],
   "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "ba458bcfb884495ef814ae38a134cfb76933bcd6"],
   "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "e1cddb606494c32c51ac015c7042701d3a80ac32"],
   "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "0f64c4762a8c712576d38e07f7f2d55200b758a5"],
   "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "53901dbe10d5a85ed0c277a6db055343ba506884"],
-  "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "8ef168e7c4859ba4936f25bb9dd81ac48bd36506"],
+  "src/pages/Admin.tsx": ["074f19e07425829370067956aa63bfdf211da1fd", "3e17b24ad098f224454f31f685f2f483d049e9c8"],
   "src/pages/AdminComprehensionUpload.tsx": ["f10ea91e28d27c1711f8fe9f941a71c4860d9b39", "87fc7a200732ae055001ddc20b64a4d97891f9aa"],
   "src/pages/AdminGrammarUpload.tsx": ["ba804dfeaddddc8853ac9805c498ed0972e3e5b6", "087ec123ca531dda46626e986d50e4dd156db483"],
   "src/pages/AdminMathsUpload.tsx": ["9107302408df483f706951d6c6f0440e60a50499", "76e88457acde83124164bf65a9a948d98b7c7e4d"],
@@ -3584,4 +3585,167 @@ for(const transition of ["admin","same-token-ABA","unmount"]){
   }
 }
 
+const managePath="src/components/admin/ManagePrintablePapersTab.tsx";
+const manageActions=["fetchPapers","fetchMeta","handleViewQuestions","handleEditAnswers","saveAnswers","deletePaper"];
+function manageHarness(src,p,session,subject="maths",options={}){
+  const page=src[managePath];
+  const helperStart=page.indexOf("const subjectLabel = "),helperEnd=page.indexOf("const toneClass = ",helperStart);
+  let start=page.indexOf("  const isMountedSession = ");
+  if(start<0) start=page.indexOf("  // Fetch papers (with counts");
+  const end=page.indexOf("  // Status info per paper",start);
+  assert.ok(helperStart>=0&&helperEnd>helperStart&&start>=0&&end>start);
+  const scope={subject},paperScope={subjectScope:scope,paperCode:"same-security-id"};
+  const guard=p.b.bindVerifiedAdminSession(session.token,session.revision);
+  const scopeRef={current:scope},paperScopeRef={current:paperScope},mountedRef={current:true};
+  const effects=[],notices=[],state={Papers:[{paper_code:"same-security-id"}],Meta:{questions:2,answers:2},Answers:["a","b"],Questions:null,PaperCode:"same-security-id"};
+  const c={API_BASE:p.api.API_BASE,apiFetch:p.api.apiFetch,guard,subject,paperCode:"same-security-id",papers:state.Papers,meta:state.Meta,answers:state.Answers,questions:null,
+    subjectScope:scope,subjectScopeRef:scopeRef,paperScope,paperScopeRef,mountedRef,
+    papersScope:options.noPapers?null:scope,metaScope:options.noMeta?null:paperScope,answerScope:options.noAnswers?null:paperScope,editingKey:true,
+    answerRefs:{current:[]},useCallback:fn=>fn,useMemo:fn=>fn(),useEffect:()=>{},useLayoutEffect:()=>{},
+    mapAdminError:(message,fallback)=>fallback,
+    toast:{success:v=>notices.push("success"),error:v=>notices.push("error")},
+  };
+  for(const name of ["LoadingPapers","Papers","PapersScope","Meta","MetaScope","LoadingMeta","MetaError","Questions","LoadingQuestions","ShowQuestions","EditingKey","Answers","AnswerScope","SavingKey","SaveError","ConfirmDelete","Deleting","PaperCode"]){
+    c["set"+name]=v=>{effects.push(name);state[name]=typeof v==="function"?v(state[name]):v;};
+  }
+  const actions=vm.runInNewContext(stripTypeScriptTypes(page.slice(helperStart,helperEnd)+page.slice(start,end)+"\n({"+manageActions.join(",")+",updateAnswer})"),c);
+  return {actions,state,effects,notices,subjectScope:scope,subjectScopeRef:scopeRef,paperScope,paperScopeRef,mountedRef,context:c};
+}
+function manageInvoke(h,name){return name==="fetchMeta"?h.actions[name]("same-security-id"):h.actions[name]();}
+function manageResponse(name){
+  const data=name==="fetchPapers"?[{paper_code:"same-security-id"}]:name==="fetchMeta"?{question_count:2,answer_count:2}:name==="handleViewQuestions"?[{question_text:"synthetic test"}]:name==="handleEditAnswers"?{answers:["A","B"]}:{};
+  return {ok:true,json:async()=>data};
+}
+const originalManage=readFileSync(resolve(process.argv[2],managePath),"utf8");
+const manageOriginal={...original,[managePath]:originalManage};
+for(const name of manageActions){
+  const calls=[];
+  const p=await load(future,origin,async(target,o)=>{calls.push([target,new Headers(o.headers).get("Authorization")]);return manageResponse(name);});
+  const session=await usersAdmin(p),h=manageHarness(manageOriginal,p,session);
+  await usersRevoke(p,"admin",session);
+  await manageInvoke(h,name);await tick();
+  assert.ok(calls.length>=1);assert.equal(calls[0][1],"Bearer replacement-synthetic-token");baseline++;
+}
+for(const name of ["fetchPapers","fetchMeta","handleViewQuestions","handleEditAnswers"]){
+  const d=deferred();let calls=0;
+  const p=await load(future,origin,async()=>{calls++;return d.promise;});
+  const session=await usersAdmin(p),h=manageHarness(manageOriginal,p,session);
+  const pending=manageInvoke(h,name);await tick();assert.equal(calls,1);
+  h.subjectScopeRef.current={subject:"verbal-reasoning"};h.paperScopeRef.current={subjectScope:h.subjectScopeRef.current,paperCode:"same-security-id"};
+  const count=h.effects.length;
+  d.resolve(manageResponse(name));await pending;
+  assert.ok(h.effects.length>count);baseline++;
+}
+{
+  const d=deferred(),calls=[];
+  const p=await load(future,origin,async(target,o)=>{calls.push([target,new Headers(o.headers).get("Authorization")]);return calls.length===1?d.promise:manageResponse("fetchMeta");});
+  const session=await usersAdmin(p),h=manageHarness(manageOriginal,p,session);
+  const pending=h.actions.saveAnswers();await tick();await usersRevoke(p,"admin",session);d.resolve(manageResponse("saveAnswers"));await pending;await tick();
+  assert.equal(calls.length,3);assert.ok(calls.slice(1).every(x=>x[1]==="Bearer replacement-synthetic-token"));baseline++;
+}
+{
+  const p=await load(future,origin,async()=>({ok:false,status:403,json:async()=>({detail:"forbidden"})}));
+  const session=await usersAdmin(p),h=manageHarness(manageOriginal,p,session);
+  await h.actions.handleEditAnswers();
+  assert.equal(h.state.EditingKey,true);assert.equal(h.state.Answers.length,2);assert.ok(h.state.Answers.every(a=>a===""));baseline++;
+}
+const manage=patched[managePath];
+assert.match(patched["src/pages/Admin.tsx"],/<ManagePrintablePapersTab key=\{verified.revision\} session=\{verified\}/);repair++;
+assert.match(manage,/subjectScopeRef.current = subjectScope;/);repair++;
+assert.match(manage,/paperScopeRef.current = paperScope;/);repair++;
+assert.match(manage,/papersScope === subjectScope \? paperList : \[\]/);repair++;
+assert.match(manage,/metaScope === paperScope \? paperMeta : null/);repair++;
+assert.match(manage,/editingKey && answerScope === paperScope/);repair++;
+assert.doesNotMatch(manage,/\/admin\/(?:math|verbal-reasoning)\/printable\/delete/);repair++;
+assert.match(manage,/Delete unavailable in UAT/);repair++;
+
+for(const subject of ["maths","verbal-reasoning"]){
+  for(const name of manageActions){
+    for(const mode of ["admin","student","teacher","logout","quarantine","same-token-ABA","unmount","subject","subject-ABA",...(name==="fetchPapers"?[]:["paper","paper-ABA"])]){
+      const p=await load(future,origin,()=>assert.fail("revoked/stale printable admin work must not send"));
+      const session=await usersAdmin(p),h=manageHarness(patched,p,session,subject);
+      if(mode==="unmount")h.mountedRef.current=false;
+      else if(mode.startsWith("subject")){h.subjectScopeRef.current={subject:mode==="subject"?(subject==="maths"?"verbal-reasoning":"maths"):subject};h.paperScopeRef.current={subjectScope:h.subjectScopeRef.current,paperCode:"same-security-id"};}
+      else if(mode.startsWith("paper"))h.paperScopeRef.current={subjectScope:h.subjectScope,paperCode:mode==="paper"?"different-security-id":"same-security-id"};
+      else await usersRevoke(p,mode,session);
+      await manageInvoke(h,name);
+      assert.deepEqual(h.effects,[]);assert.deepEqual(h.notices,[]);repair++;
+    }
+    if(name==="deletePaper"){
+      const p=await load(future,origin,()=>assert.fail("unverified destructive endpoint"));
+      const session=await usersAdmin(p),h=manageHarness(patched,p,session,subject);
+      await h.actions.deletePaper();
+      assert.deepEqual(h.effects,[]);assert.deepEqual(h.notices,["error"]);repair++;
+      continue;
+    }
+    // Preserve all permitted exact request methods, subjects, paper codes,
+    // answer normalization and save refresh contracts under the current identity.
+    {
+      const results=[];
+      for(const src of [manageOriginal,patched]){
+        const calls=[];
+        const p=await load(future,origin,async(target,o)=>{
+          calls.push([target,o.method??"GET",o.body??null,new Headers(o.headers).get("Authorization")]);
+          return manageResponse(calls.length===1?name:target.includes("/questions/meta?")?"fetchMeta":"fetchPapers");
+        });
+        const session=await usersAdmin(p),h=manageHarness(src,p,session,subject);
+        await manageInvoke(h,name);await tick();await tick();
+        assert.equal(calls.length,name==="saveAnswers"?3:1);
+        assert.deepEqual(h.notices,name==="saveAnswers"?["success"]:[]);
+        results.push(calls);
+      }
+      assert.deepEqual(results[0],results[1]);repair++;
+    }
+    for(const transition of ["admin","same-token-ABA","unmount","subject","subject-ABA",...(name==="fetchPapers"?[]:["paper","paper-ABA"])]){
+      for(const phase of ["transport-success","transport-error",...(name==="saveAnswers"?["error-body"]:name==="handleEditAnswers"||name==="fetchPapers"?["body"]:["body","error-body"])]){
+        const d=deferred();let calls=0,bodies=0;
+        const p=await load(future,origin,async(target,o)=>{
+          calls++;assert.equal(new Headers(o.headers).get("Authorization"),"Bearer old-synthetic-token");
+          assert.equal(calls,1,"stale follow-up forbidden");
+          return phase.endsWith("body")?{ok:phase==="body",status:phase==="body"?200:403,json:()=>{bodies++;return d.promise;}}:d.promise;
+        });
+        const session=await usersAdmin(p),h=manageHarness(patched,p,session,subject);
+        const pending=manageInvoke(h,name);await tick();
+        assert.equal(calls,1);if(phase.endsWith("body"))assert.equal(bodies,1);
+        const count=h.effects.length;
+        if(transition==="unmount")h.mountedRef.current=false;
+        else if(transition.startsWith("subject")){h.subjectScopeRef.current={subject:transition==="subject"?(subject==="maths"?"verbal-reasoning":"maths"):subject};h.paperScopeRef.current={subjectScope:h.subjectScopeRef.current,paperCode:"same-security-id"};}
+        else if(transition.startsWith("paper"))h.paperScopeRef.current={subjectScope:h.subjectScope,paperCode:transition==="paper"?"different-security-id":"same-security-id"};
+        else await usersRevoke(p,transition,session);
+        h.state.Meta={questions:6,answers:5};h.state.Answers=["distinct-answer"];h.state.PaperCode="new-selection";
+        if(phase==="transport-error")d.reject(Error("synthetic transport error"));
+        else if(phase==="transport-success")d.resolve(manageResponse(name));
+        else d.resolve(phase==="body"?await manageResponse(name).json():{detail:"synthetic error"});
+        await pending;await tick();
+        assert.equal(calls,1);assert.equal(h.effects.length,count);assert.deepEqual(h.notices,[]);
+        assert.deepEqual(h.state.Answers,["distinct-answer"]);assert.equal(h.state.PaperCode,"new-selection");assert.equal(h.state.Meta.questions,6);repair++;
+      }
+    }
+  }
+  for(const options of [{noPapers:true},{noMeta:true},{noAnswers:true}]){
+    const p=await load(future,origin,()=>assert.fail("unverified draft cannot be saved"));
+    const session=await usersAdmin(p),h=manageHarness(patched,p,session,subject,options);
+    await h.actions.saveAnswers();h.actions.updateAnswer(0,"not allowed");
+    assert.deepEqual(h.effects,[]);assert.deepEqual(h.notices,[]);repair++;
+  }
+  {
+    const p=await load(future,origin,()=>assert.fail("wrong paper code"));
+    const session=await usersAdmin(p),h=manageHarness(patched,p,session,subject);
+    await h.actions.fetchMeta("other-security-id");
+    assert.deepEqual(h.effects,[]);repair++;
+  }
+  for(const outcome of ["403","transport","malformed","too-long","empty","partial","objects"]){
+    const p=await load(future,origin,async()=>{
+      if(outcome==="transport")throw Error("synthetic outage");
+      if(outcome==="403")return {ok:false,status:403,json:async()=>({detail:"forbidden"})};
+      return {ok:true,json:async()=>outcome==="malformed"?{}:{answers:outcome==="too-long"?["A","B","C"]:outcome==="empty"?[]:outcome==="partial"?["A"]:[{correct_answer:"A"},{correct_answer:"B"}]}};
+    });
+    const session=await usersAdmin(p),h=manageHarness(patched,p,session,subject);
+    await h.actions.handleEditAnswers();
+    const allowed=["empty","partial","objects"].includes(outcome);
+    assert.equal(h.state.EditingKey,allowed);assert.equal(h.state.AnswerScope===h.paperScope,allowed);
+    assert.equal(h.state.Answers.length,allowed?2:0);assert.deepEqual(h.notices,allowed?[]:["error"]);
+    repair++;
+  }
+}
 console.log("PASS: "+baseline+" baseline defect reproductions and "+repair+" repair cases (no network, no browser/real identity)");
