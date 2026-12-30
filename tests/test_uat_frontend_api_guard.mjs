@@ -23,12 +23,12 @@ try {
   execFileSync("git", ["apply", patch], {cwd:root});
   patched = readFileSync(join(root, "src/lib/api.ts"), "utf8");
 } finally { rmSync(root, {recursive:true, force:true}); }
-assert.equal(blob(patched), "e3c87219eed24363b4b2322c98627896fbb50de6");
+assert.equal(blob(patched), "ba458bcfb884495ef814ae38a134cfb76933bcd6");
 
 const sentinel = "https://uat-api-not-configured.invalid";
 const simulated = "https://isolated-uat.example.invalid";
 let cases = 0;
-async function load(src, configured) {
+async function load(src, configured, activeToken = "synthetic-token") {
   const calls = [], logs = [], redirects = [];
   let reads = 0;
   const context = vm.createContext({
@@ -42,7 +42,7 @@ async function load(src, configured) {
     }
   });
   const auth = new vm.SyntheticModule(["getToken"], function() {
-    this.setExport("getToken", () => { reads++; return "synthetic-token"; });
+    this.setExport("getToken", () => { reads++; return activeToken; });
   }, {context});
   const module = new vm.SourceTextModule(stripTypeScriptTypes(src), {
     context, initializeImportMeta(meta) { meta.env={VITE_UAT_API_BASE_URL:configured}; }
@@ -135,5 +135,52 @@ assert.deepEqual(identityProbe.calls.map(c=>new URL(c.target).pathname),["/login
 assert.equal(identityProbe.calls[0].options.credentials,"omit");
 assert.equal(identityProbe.calls[1].options.headers.Authorization,"Bearer synthetic-token");
 cases+=3;
+
+
+// Authenticated transport must not let caller-provided headers select another
+// persona's bearer. A mismatch denies the request, never silently substitutes
+// the current account and executes a queued action on its behalf.
+const current = await load(future, simulated, "current-synthetic-token");
+const candidates = [
+  {Authorization:"Bearer old-synthetic-token"},
+  {authorization:"Bearer old-synthetic-token"},
+  new Headers({Authorization:"Bearer old-synthetic-token"}),
+  [["Authorization","Bearer current-synthetic-token"],["authorization","Bearer old-synthetic-token"]],
+  {Authorization:"Basic synthetic"},
+  {Authorization:""},
+];
+for (const headers of candidates) {
+  for (const redirectOnMissingAuth of [true,false]) {
+    await assert.rejects(()=>current.api.apiFetch(simulated+"/practice/spelling/submit",{
+      method:"POST",body:"{}",headers,redirectOnMissingAuth
+    }), /UAT request session changed/);
+    cases++;
+  }
+}
+assert.equal(current.calls.length,0);
+for (const headers of [undefined,{"aUtHoRiZaTiOn":"Bearer current-synthetic-token"},new Headers({Authorization:"Bearer current-synthetic-token"})]) {
+  const count=current.calls.length;
+  await current.api.apiFetch(simulated+"/practice/spelling/courses",{headers});
+  assert.equal(current.calls.length,count+1);
+  assert.equal(current.calls.at(-1).options.headers.get("Authorization"),"Bearer current-synthetic-token");
+  assert.equal(current.calls.at(-1).options.credentials,"omit");
+  assert.equal(current.calls.at(-1).options.redirect,"error");
+  cases++;
+}
+const noSession=await load(future,simulated,null);
+await assert.rejects(()=>noSession.api.apiFetch(simulated+"/practice/spelling/submit",{
+  method:"POST",body:"{}",redirectOnMissingAuth:false,headers:{Authorization:"Bearer old-synthetic-token"}
+}), /UAT request session changed/);
+assert.equal(noSession.calls.length,0); assert.equal(noSession.redirects.length,0); cases++;
+await assert.rejects(()=>noSession.api.apiFetch(simulated+"/practice/spelling/courses"),/Not authenticated/);
+assert.equal(noSession.calls.length,0); assert.deepEqual(noSession.redirects,["/login"]); cases++;
+// Preserve anonymous requests when explicitly requested, without credentials.
+await noSession.api.apiFetch(simulated+"/practice/spelling/courses",{redirectOnMissingAuth:false});
+assert.equal(noSession.calls.at(-1).options.headers.has("Authorization"),false);cases++;
+// The dedicated /me proof must still work before login stores its candidate;
+// permission promotion is handled by authenticateUatPersona, not fetchMe.
+await noSession.api.fetchMe("candidate-synthetic-token");
+assert.equal(noSession.calls.at(-1).target,simulated+"/me");
+assert.equal(noSession.calls.at(-1).options.headers.Authorization,"Bearer candidate-synthetic-token");cases++;
 
 console.log("PASS: "+cases+" offline cases (including 6 baseline defect reproductions; no network)");

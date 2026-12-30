@@ -11,7 +11,7 @@ import { stripTypeScriptTypes } from "node:module";
 import vm from "node:vm";
 
 const pins = {
-  "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "e3c87219eed24363b4b2322c98627896fbb50de6"],
+  "src/lib/api.ts": ["3ab6823b386d255c2e6877a60e115a6c8ffdd630", "ba458bcfb884495ef814ae38a134cfb76933bcd6"],
   "src/lib/auth.ts": ["0806bb572dcd80339a5c442102366f98196a18d4", "e1cddb606494c32c51ac015c7042701d3a80ac32"],
   "src/lib/access.ts": ["e13ee04c5b784ddd9480a2c553e58aba8fdfe639", "0f64c4762a8c712576d38e07f7f2d55200b758a5"],
   "src/pages/Login.tsx": ["3478596a700c2c3fe20f74b4d0562ab3f045c284", "53901dbe10d5a85ed0c277a6db055343ba506884"],
@@ -475,6 +475,46 @@ for(const role of ["student","teacher","admin"]){
   assert.equal(p.a.getToken(),bearer);assert.equal(p.b.getUserRole(),role);
   assert.equal(p.b.isAdmin(),role==="admin");repair++;
 }
+// The shared authenticated transport must reject a stale explicit bearer even
+// if a caller misses its view guard. Exercise real staged auth storage, the
+// synthetic future-origin gate, and replacement/logged-out/quarantined states.
+for(const role of ["student","teacher","admin"]){
+  for(const mode of ["replacement","logout","quarantined"]){
+    const events=[];
+    const p=await load(future,origin,async(target,o)=>{
+      events.push([target,new Headers(o.headers).get("Authorization")]);
+      return {ok:true,json:async()=>({ok:true})};
+    });
+    seed(p);
+    const old=p.a.getToken(),rev=p.a.getSessionRevision();
+    assert.equal(await p.b.verifyAdminSession(old,async()=>identity("admin")),true);
+    const oldGuard=p.b.bindVerifiedAdminSession(old,rev);
+    if(mode==="replacement"){
+      p.a.storeToken("replacement-synthetic-token");
+      const fresh=await p.b.verifyUatSessionIdentity(p.a.getToken(),async()=>identity(role));
+      assert.equal(fresh.role,role);
+    }else if(mode==="logout")p.a.logout();
+    else{
+      p.storage.removeItem=()=>{throw Error("synthetic blocked storage");};
+      assert.throws(()=>p.a.logout(),/blocked storage/);
+    }
+    assert.equal(oldGuard.isCurrent(),false);
+    for(const headers of [{Authorization:"Bearer "+old},new Headers({authorization:"Bearer "+old})]){
+      await assert.rejects(()=>p.api.apiFetch(origin+"/practice/spelling/submit",{
+        method:"POST",body:"{}",redirectOnMissingAuth:false,headers
+      }),/UAT request session changed/);
+      assert.equal(events.length,0);
+    }
+    if(mode==="replacement"){
+      await p.api.apiFetch(origin+"/practice/spelling/courses",{
+        headers:{Authorization:"Bearer replacement-synthetic-token"}
+      });
+      assert.deepEqual(events,[[origin+"/practice/spelling/courses","Bearer replacement-synthetic-token"]]);
+    }else assert.equal(p.a.getToken(),null);
+    repair++;
+  }
+}
+
 function extractHandler(source,name){
   const marker=new RegExp("^([ ]*)const "+name+" = ","m").exec(source);
   assert.ok(marker,name);
